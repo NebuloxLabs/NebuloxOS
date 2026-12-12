@@ -9,3 +9,7 @@ Für den vollständigen Funktionsumfang von NEBULØX Network Shield 2.0 wird Nin
 Prüfe Datum und Uhrzeit sowohl in Hekate als auch in den Nintendo-Switch-Systemeinstellungen. Stelle dort auch die korrekte Zeitzone ein. Falsche Werte können HTTPS-Verbindungen und Zertifikatsprüfungen, Downloads für MissionControl und Overclocking, DNS-Schutzprüfungen, Network-Shield-Statusmeldungen und Update-Abfragen beeinträchtigen.
 
 Auf echter Hardware funktionierten die beanstandeten Netzwerkfunktionen wieder, nachdem die Konsole von Firmware 21.2.0 auf 23.0.0 aktualisiert und das auf 2019 stehende Systemdatum korrigiert worden war. Die genaue interne Ursache der Network-Shield-Statusmeldung wurde nicht abschließend nachgewiesen. Prüfe bei Netzwerk- oder Downloadproblemen zuerst Firmware-Version, Datum, Uhrzeit und Zeitzone.
+
+### Hardwarebefund vom 12.12.2026 · Atmosphère 1.12.3
+
+**HARDWARE-PASS für den Start.** NEBULØX OS 1.0.6 Genesis Edition startete auf der vorhandenen Test-microSD mit Atmosphère 1.12.3 und Nintendo Switch Firmware 23.0.0. Weitere Funktionen wurden für diese Kombination nicht bestätigt. Atmosphère 1.12.3 ist damit ein zusätzlich bestätigter Startfall. Für die dokumentierte Installationsbasis gilt weiterhin Atmosphère 1.12.2.
