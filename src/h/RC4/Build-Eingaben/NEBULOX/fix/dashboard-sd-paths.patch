@@ -1,0 +1,199 @@
+diff --git a/source/game_data.cpp b/source/game_data.cpp
+index eb17e31..47114de 100644
+--- a/source/game_data.cpp
++++ b/source/game_data.cpp
+@@ -1,3 +1,4 @@
++#include "sd_paths.hpp"
+ #include "game_data.hpp"
+ 
+ #include <switch.h>
+@@ -23,7 +24,7 @@ constexpr std::uint64_t MaxArchiveSize = 0xFFFFFFFF;
+ constexpr std::uint8_t End = 0, Folder = 1, File = 2;
+ constexpr unsigned MaxDepth = 24;
+ constexpr std::string_view SdDevice = "sdmc:";
+-constexpr std::string_view BackupRoot = "sdmc:/NEBULOX/save-backups";
++constexpr std::string_view BackupRoot = nebulox::sd::SaveBackups;
+ constexpr std::string_view DisabledSuffix = ".nebulox-disabled";
+ 
+ std::string hex(std::uint64_t value) {
+diff --git a/source/main.cpp b/source/main.cpp
+index 98230b1..4569ec2 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1,3 +1,4 @@
++#include "sd_paths.hpp"
+ #include "graphics.hpp"
+ #include "game_favorites.hpp"
+ #include "game_card_library.hpp"
+@@ -280,7 +281,7 @@ private:
+     polish::MenuSweep menuSweep_;
+     flow::DetailMotion detailMotion_;
+     std::array<float, 8> tileHighlight_{};
+-    game_favorites::Store favorites_{"sdmc:/config/NEBULOX_HOME_TEST/game-favorites"};
++    game_favorites::Store favorites_{nebulox::sd::layout().favorites};
+     std::vector<int> favoriteGames_;
+     size_t favoritePage_ = 0;
+     Section section_ = Section::Overview;
+@@ -897,7 +898,7 @@ private:
+     }
+ 
+     std::string screenshotPath() const {
+-        return "sdmc:/switch/NEBULOX/screenshots/" + titleId();
++        return std::string(nebulox::sd::layout().screenshots) + "/" + titleId();
+     }
+ 
+     void titleGallery() {
+diff --git a/source/management.cpp b/source/management.cpp
+index 3db2a28..502a43c 100644
+--- a/source/management.cpp
++++ b/source/management.cpp
+@@ -1,3 +1,4 @@
++#include "sd_paths.hpp"
+ #include "management.hpp"
+ #include "management_format.hpp"
+ 
+@@ -165,7 +166,9 @@ Report cheats(std::uint64_t application) {
+ 
+ Report updates(std::uint64_t application, const std::string& displayVersion, std::string_view sdRoot) {
+     Report report;
+-    const std::string path = std::string(sdRoot) + "/switch/NEBULOX/updates/" + hex(application);
++    const auto& paths = sdRoot == "sdmc:" ? nebulox::sd::layout() :
++        (nebulox::sd::centralLayout(sdRoot) ? nebulox::sd::Central : nebulox::sd::Legacy);
++    const auto path = nebulox::sd::onVolume(sdRoot, paths.updates) + "/" + hex(application);
+     const auto folder = readDirectory(path);
+     report.limited = folder.limited;
+     report.message = "Installiert: " + (displayVersion.empty() ? std::string("Version unbekannt") : displayVersion);
+diff --git a/source/premium_data.cpp b/source/premium_data.cpp
+index b1c93ec..3393ccf 100644
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -1,3 +1,4 @@
++#include "sd_paths.hpp"
+ #include "premium_data.hpp"
+ #include "premium_format.hpp"
+ #include "video_capture.hpp"
+@@ -17,9 +18,6 @@
+ 
+ namespace premium {
+ namespace {
+-constexpr const char* Settings = "sdmc:/config/NEBULOX_HOME_TEST/settings";
+-constexpr const char* Pending = "sdmc:/config/NEBULOX_HOME_TEST/settings.tmp";
+-constexpr const char* Backup = "sdmc:/config/NEBULOX_HOME_TEST/settings.bak";
+ using Stream = std::unique_ptr<FILE, decltype(&fclose)>;
+ 
+ std::string lower(std::string text) {
+@@ -85,13 +83,17 @@ std::optional<App> inspect(const File& entry) {
+ 
+ Preferences loadPreferences() {
+     Preferences settings;
+-    Stream file(fopen(Settings, "r"), fclose);
+-    if (!file) file.reset(fopen(Backup, "r"));
+-    if (!file) return settings;
++    const auto& paths = nebulox::sd::layout();
++    Stream file(nullptr, fclose);
+     int theme, motion, reflections, analog, custom, transparency, intensity, rounding, shadows, quick;
+-    if (fscanf(file.get(), "NBLX1 %3d %3d %3d %3d %3d %3d %3d %3d %3d %3d", &theme, &motion,
+-               &reflections, &analog, &custom, &transparency, &intensity, &rounding, &shadows, &quick) != 10)
+-        return settings;
++    for (const auto* path : {paths.settings, paths.settingsBackup}) {
++        file.reset(fopen(path, "r"));
++        if (file && fscanf(file.get(), "NBLX1 %3d %3d %3d %3d %3d %3d %3d %3d %3d %3d", &theme, &motion,
++                          &reflections, &analog, &custom, &transparency, &intensity, &rounding, &shadows, &quick) == 10)
++            break;
++        file.reset();
++    }
++    if (!file) return settings;
+     settings = {std::clamp(theme, 0, 4), motion == 1, reflections == 1, analog == 1, custom == 1,
+                 std::clamp(transparency, 50, 100), std::clamp(intensity, 50, 150),
+                 std::clamp(rounding, 0, 20), std::clamp(shadows, 0, 100), std::clamp(quick, 0, 1), {}};
+@@ -114,9 +116,9 @@ Preferences loadPreferences() {
+ }
+ 
+ bool savePreferences(const Preferences& s) {
+-    mkdir("sdmc:/config", 0777);
+-    mkdir("sdmc:/config/NEBULOX_HOME_TEST", 0777);
+-    FILE* file = fopen(Pending, "w");
++    const auto& paths = nebulox::sd::layout();
++    if (!nebulox::sd::ensureDirectory(paths.config)) return false;
++    FILE* file = fopen(paths.settingsPending, "w");
+     if (!file) return false;
+     const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\n",
+         s.theme, s.motion, s.reflections, s.analog, s.customBackground, s.transparency, s.intensity, s.rounding,
+@@ -124,12 +126,12 @@ bool savePreferences(const Preferences& s) {
+         static_cast<int>(s.language)) > 0;
+     const bool closed = fclose(file) == 0;
+     if (!wrote || !closed) return false;
+-    if (rename(Pending, Settings) == 0) return true;
++    if (rename(paths.settingsPending, paths.settings) == 0) return true;
+     if (errno != EEXIST) return false;
+-    if (remove(Backup) != 0 && errno != ENOENT) return false;
+-    if (rename(Settings, Backup) != 0) return false;
+-    if (rename(Pending, Settings) == 0) return true;
+-    rename(Backup, Settings);
++    if (remove(paths.settingsBackup) != 0 && errno != ENOENT) return false;
++    if (rename(paths.settings, paths.settingsBackup) != 0) return false;
++    if (rename(paths.settingsPending, paths.settings) == 0) return true;
++    rename(paths.settingsBackup, paths.settings);
+     return false;
+ }
+ 
+@@ -227,7 +229,7 @@ SDL_Texture* localImage(SDL_Renderer* renderer, const std::string& path, int max
+ }
+ 
+ std::vector<File> scanAlbum(bool& available) {
+-    auto recordings = listFiles(video::Directory, available);
++    auto recordings = listFiles(nebulox::sd::layout().videos, available);
+     std::erase_if(recordings, [](const File& item) { return !item.video; });
+     std::reverse(recordings.begin(), recordings.end());
+     DIR* dir = opendir("sdmc:/Nintendo/Album");
+diff --git a/source/video_capture.cpp b/source/video_capture.cpp
+index 3ec6027..2439d43 100644
+--- a/source/video_capture.cpp
++++ b/source/video_capture.cpp
+@@ -1,3 +1,4 @@
++#include "sd_paths.hpp"
+ #include "video_capture.hpp"
+ 
+ #include <turbojpeg.h>
+@@ -12,10 +13,6 @@
+ 
+ namespace video {
+ namespace {
+-bool ensureDirectory(const char* path) {
+-    return mkdir(path, 0777) == 0 || errno == EEXIST;
+-}
+-
+ std::uint32_t elapsedUs(u64 since) {
+     return static_cast<std::uint32_t>(armTicksToNs(armGetSystemTick() - since) / 1000);
+ }
+@@ -57,7 +54,8 @@ const char* DashboardRecorder::start(SDL_Renderer* renderer, std::uint32_t ticks
+         width_ < 16 || height_ < 16 || width_ > 1920 || height_ > 1080) {
+         return "Videoaufnahme für diese Bildgröße nicht verfügbar.";
+     }
+-    if (!ensureDirectory("sdmc:/switch") || !ensureDirectory("sdmc:/switch/NEBULOX") || !ensureDirectory(Directory))
++    const auto* directory = nebulox::sd::layout().videos;
++    if (!nebulox::sd::ensureDirectory(directory))
+         return "Video-Ordner auf microSD nicht beschreibbar.";
+ 
+     const auto now = std::time(nullptr);
+@@ -68,7 +66,7 @@ const char* DashboardRecorder::start(SDL_Renderer* renderer, std::uint32_t ticks
+     for (int i = 0; i < 100; ++i) {
+         char suffix[8]{};
+         std::snprintf(suffix, sizeof(suffix), "-%02d", i);
+-        finalPath_ = std::string(Directory) + "/NEBULOX-" + stamp + suffix + ".avi";
++        finalPath_ = std::string(directory) + "/NEBULOX-" + stamp + suffix + ".avi";
+         pendingPath_ = finalPath_ + ".part";
+         struct stat info{};
+         if (stat(finalPath_.c_str(), &info) == 0) continue;
+diff --git a/source/video_capture.hpp b/source/video_capture.hpp
+index dbba62a..dcd5a86 100644
+--- a/source/video_capture.hpp
++++ b/source/video_capture.hpp
+@@ -10,7 +10,6 @@
+ #include <string>
+ 
+ namespace video {
+-inline constexpr char Directory[] = "sdmc:/switch/NEBULOX/videos";
+ 
+ class DashboardRecorder {
+ public:

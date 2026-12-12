@@ -1,0 +1,269 @@
+diff --git a/source/cover_case.hpp b/source/cover_case.hpp
+index 6969288..054ec9b 100644
+--- a/source/cover_case.hpp
++++ b/source/cover_case.hpp
+@@ -7,6 +7,7 @@ inline constexpr float HalfWidth = 111;
+ inline constexpr float HalfHeight = 146;
+ inline constexpr float Radius = 6;
+ inline constexpr float Front = -12;
++inline constexpr float PrintRim = 4;
+ 
+ // Critically damped motion, integrated analytically so a new input retains velocity.
+ class Slide {
+@@ -43,11 +44,11 @@ struct Print {
+ };
+ 
+ inline Print fitPrint(int width, int height) {
+-    constexpr float AreaWidth = 2 * (HalfWidth - 3);
+-    constexpr float AreaHeight = 2 * (HalfHeight - 10);
++    constexpr float AreaWidth = 2 * (HalfWidth - PrintRim);
++    constexpr float AreaHeight = 2 * (HalfHeight - PrintRim);
+     const float scale = std::min(AreaWidth / std::max(1, width), AreaHeight / std::max(1, height));
+-    const float artWidth = std::max(1, width) * scale;
+-    const float artHeight = std::max(1, height) * scale;
+-    return {artWidth / 2, -artHeight / 2, artHeight / 2};
++    const float halfWidth = std::max(1, width) * scale / 2;
++    const float halfHeight = std::max(1, height) * scale / 2;
++    return {halfWidth, -halfHeight, halfHeight};
+ }
+ } // namespace home_case
+\ No newline at end of file
+diff --git a/source/coverflow.cpp b/source/coverflow.cpp
+index 2140852..5f28a4e 100644
+--- a/source/coverflow.cpp
++++ b/source/coverflow.cpp
+@@ -133,7 +133,7 @@ SDL_Color mix(SDL_Color from, SDL_Color to, float amount) {
+ }
+ 
+ void printOnCase(SDL_Renderer* renderer, const flow::CasePose& pose, SDL_Texture* texture,
+-                 const home_case::Print& print, SDL_Color tint, int strips, bool reflection) {
++                 const home_case::Print& print, SDL_Color tint, int strips, bool reflection, float floorY) {
+     constexpr int MaxStrips = 8;
+     std::array<SDL_Vertex, 2 * (MaxStrips + 1)> vertices{};
+     std::array<int, 6 * MaxStrips> indices{};
+@@ -144,9 +144,9 @@ void printOnCase(SDL_Renderer* renderer, const flow::CasePose& pose, SDL_Texture
+         const auto lower = pose.project(x, print.bottom, home_case::Front);
+         const int i = 2 * column;
+         if (reflection) {
+-            const auto edge = pose.project(x, home_case::HalfHeight, home_case::Front);
+-            const auto center = pose.project(0, home_case::HalfHeight, home_case::Front);
+-            const float floor = pose.floor() + (edge.y - center.y) * .25f;
++            const auto edge = pose.project(x, print.bottom, home_case::Front);
++            const auto center = pose.project(0, print.bottom, home_case::Front);
++            const float floor = floorY + (edge.y - center.y) * .25f;
+             const float length = (lower.y - upper.y) * .22f;
+             const float lateralFade = std::clamp(std::min(u, 1 - u) * 5, .30f, 1.0f);
+             vertices[i] = vertex({std::lerp(lower.x, upper.x, .28f), floor + length}, rgba(tint, 0), u, 0);
+@@ -184,19 +184,13 @@ void glazeCase(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::
+ }
+ } // namespace
+ 
+-Coverflow::Coverflow(SDL_Renderer* renderer) : renderer_(renderer) { updateShape(); }
++Coverflow::Coverflow(SDL_Renderer* renderer) : renderer_(renderer) {}
+ 
+ void Coverflow::setStyle(bool reflections, int rounding, int shadows, int pace) {
+     reflections_ = reflections;
+     shadows_ = shadows / 100.0f;
+     pace_ = pace / 100.0f;
+-    if (rounding == rounding_) return;
+     rounding_ = rounding;
+-    updateShape();
+-}
+-
+-void Coverflow::updateShape() {
+-    caseOutline_ = cover::outline(home_case::HalfWidth, home_case::HalfHeight, 0, rounding_ * .5f);
+ }
+ 
+ SDL_Rect Coverflow::stage() const {
+@@ -257,7 +251,7 @@ void Coverflow::background(const Title* selected, float seconds) {
+     shade(640, flow::FloorY, 620, 96, {24, 63, 85, 28});
+ }
+ 
+-void Coverflow::drawCase(const flow::CasePose& pose, const Title* title, float sharpness,
++flow::Quad Coverflow::drawCase(const flow::CasePose& pose, const Title* title, float sharpness,
+                          float opacity, polish::Light sweep, float strength, float floor) const {
+     const auto& palette = theme_->palette;
+     const auto base = uiColor(palette.smoke);
+@@ -265,29 +259,31 @@ void Coverflow::drawCase(const flow::CasePose& pose, const Title* title, float s
+     const auto ambient = title ? title->ambient : metal;
+     const auto ink = mix(metal, ambient, .44f);
+     const auto shine = uiColor(palette.shine);
+-    const auto width = home_case::HalfWidth;
+-    const auto height = home_case::HalfHeight;
+-    const float radius = rounding_ * .5f;
+-    const auto quad = pose.face(-width, -height, width, height, home_case::Front);
+-    const auto bottom = pose.project(0, height, home_case::Front);
+     auto* texture = title ? title->cover : nullptr;
+     int artWidth = 0, artHeight = 0;
+     if (texture && SDL_QueryTexture(texture, nullptr, nullptr, &artWidth, &artHeight) < 0) texture = nullptr;
+     const auto print = home_case::fitPrint(artWidth, artHeight);
++    const auto width = texture ? print.halfWidth + home_case::PrintRim : home_case::HalfWidth;
++    const auto height = texture ? print.bottom + home_case::PrintRim : home_case::HalfHeight;
++    const float radius = std::min({rounding_ * .5f, width, height});
++    const auto outline = cover::outline(width, height, 0, radius);
++    const auto quad = pose.face(-width, -height, width, height, home_case::Front);
++    const auto bottom = pose.project(0, height, home_case::Front);
++    const float floorY = pose.floor() + (bottom.y - pose.project(0, home_case::HalfHeight, home_case::Front).y) * .8f;
+     const bool reduced = budget_.reduced();
+     const float faceLight = std::lerp(.57f, 1.0f, sharpness);
+     const float screenWidth = quad[2].x - quad[3].x;
+ 
+     if (shadows_ > 0)
+-        shade(bottom.x, pose.floor() + 4, screenWidth * .73f, 23,
++        shade(bottom.x, floorY + 4, screenWidth * .73f, 23,
+               rgba({1, 4, 10, 132}, opacity * shadows_ * (.55f + .45f * sharpness)));
+     if (texture && floor > 0 && reflections_ && (!reduced || sharpness > .82f)) {
+         auto tint = mix(shine, SDL_Color{184, 194, 210, 255}, .70f);
+         tint.a = glass::byte(46 * (.22f + .78f * sharpness));
+-        printOnCase(renderer_, pose, texture, print, rgba(tint, opacity * floor), 3, true);
++        printOnCase(renderer_, pose, texture, print, rgba(tint, opacity * floor), 3, true, floorY);
+     }
+ 
+-    shell(renderer_, pose, caseOutline_, opacity, &palette);
++    shell(renderer_, pose, outline, opacity, &palette);
+     const auto edge = mix(ink, shine, .24f + .20f * sharpness);
+     plate(renderer_, pose, width, height, radius,
+           rgba(edge, opacity), rgba(mix(base, ink, .30f), opacity));
+@@ -297,16 +293,17 @@ void Coverflow::drawCase(const flow::CasePose& pose, const Title* title, float s
+     if (texture) {
+         const auto light = glass::byte(255 * faceLight);
+         const int strips = sharpness > .98f ? 1 : (reduced ? 4 : 8);
+-        printOnCase(renderer_, pose, texture, print, rgba({light, light, light, 255}, opacity), strips, false);
++        printOnCase(renderer_, pose, texture, print, rgba({light, light, light, 255}, opacity), strips, false, floorY);
+     }
+     if (reflections_ && (!reduced || sharpness > .7f)) {
+         auto glaze = mix(shine, SDL_Color{238, 245, 255, 255}, .76f);
+         glaze.a = glass::byte(29 + 24 * sharpness);
+-        glazeCase(renderer_, pose, caseOutline_, rgba(glaze, opacity), reduced);
++        glazeCase(renderer_, pose, outline, rgba(glaze, opacity), reduced);
+     }
+     if (sweep.opacity > 0)
+-        sweepCover(renderer_, pose, caseOutline_, sweep, opacity * strength * theme_->layout.shimmerStrength * .75f,
++        sweepCover(renderer_, pose, outline, sweep, opacity * strength * theme_->layout.shimmerStrength * .75f,
+                    &palette);
++    return quad;
+ }
+ CoverHits Coverflow::draw(const Library& library, bool focused, int selected, polish::Light sweep, float strength) const {
+     const float range = budget_.reduced() ? flow::ReducedRange : flow::FullRange;
+@@ -318,12 +315,9 @@ CoverHits Coverflow::draw(const Library& library, bool focused, int selected, po
+         const auto casePose = pose(offset);
+         const float opacity = flow::smooth((range - std::abs(offset)) / .57f);
+         const float sharpness = std::exp(-1.9f * std::abs(offset));
+-        drawCase(casePose, library.cached(index), sharpness, opacity,
+-                     focused && index == selected ? sweep : polish::Light{}, strength);
+-        if (opacity > .32f) {
+-            hits.items[hits.count++] = {index, casePose.face(-home_case::HalfWidth, -home_case::HalfHeight,
+-                home_case::HalfWidth, home_case::HalfHeight, home_case::Front)};
+-        }
++        const auto face = drawCase(casePose, library.cached(index), sharpness, opacity,
++                                   focused && index == selected ? sweep : polish::Light{}, strength);
++        if (opacity > .32f) hits.items[hits.count++] = {index, face};
+     });
+     SDL_RenderSetClipRect(renderer_, nullptr);
+     return hits;
+diff --git a/source/coverflow.hpp b/source/coverflow.hpp
+index 7619621..e8a9869 100644
+--- a/source/coverflow.hpp
++++ b/source/coverflow.hpp
+@@ -42,14 +42,12 @@ private:
+     int rounding_ = 12;
+     float shadows_ = 1;
+     float pace_ = 1;
+-    cover::Outline caseOutline_{};
+ 
+     const themes::Spec* theme_ = &themes::Catalog.front();
+     flow::CasePose pose(float offset, float lift = 0, float dock = 0, float slide = 0) const;
+-    void updateShape();
+     std::array<float, 3> ambient_{24, 102, 137};
+ 
+-    void drawCase(const flow::CasePose& pose, const Title* title, float sharpness,
++    flow::Quad drawCase(const flow::CasePose& pose, const Title* title, float sharpness,
+                   float opacity, polish::Light sweep, float strength, float floor = 1) const;
+     void shade(float x, float y, float width, float height, SDL_Color color) const;
+ };
+diff --git a/source/main.cpp b/source/main.cpp
+index 9606e61..4b39e65 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -2249,6 +2249,10 @@ private:
+     }
+ 
+     bool onlineAllowed() {
++        if (shieldWorker_.busy() && shieldAction_ == network_shield::Action::Test) {
++            notice("DNS-Test läuft. Online-Abruf nach Abschluss erneut starten.");
++            return false;
++        }
+         if (network_shield::allowsOnline(shieldReport_)) return true;
+         notice("Network Shield: Online-Funktion gesperrt. DNS-Test in Einstellungen → Netzwerk wiederholen.");
+         return false;
+@@ -2261,7 +2265,11 @@ private:
+             return;
+         }
+         shieldAction_ = action;
+-        if (action == network_shield::Action::Test) shieldReport_.checked = 0;
++        if (action == network_shield::Action::Test) {
++            shieldReport_.checked = 0;
++            shieldReport_.legacy = {};
++            shieldReport_.cares = {};
++        }
+         if (!shieldWorker_.start(action)) shieldReport_.notice = "Prüfung konnte nicht gestartet werden.";
+     }
+ 
+@@ -2301,7 +2309,7 @@ private:
+         if (shieldRestoreConfirm_) {
+             ui_.wrappedLabel("Letztes zum MMC-Typ passendes Backup verifizieren und als Wiederherstellungskopie ablegen? "
+                              "Die Dateien im aktiven Atmosphère-Ordner werden dabei nicht ersetzt.",
+-                             {102, 166, 1040, 140}, 23, White);
++                             {102, 166, 1040, 140}, 22, White);
+             refButton({102, 585, 252, 50}, "Abbrechen", Action::ShieldRestore, 0, 0, -1, 0);
+             refButton({795, 585, 381, 50}, "Kopie vorbereiten", Action::ShieldRestore, 0, 1, -1, 1);
+             return;
+@@ -2309,24 +2317,30 @@ private:
+         const auto& state = shieldReport_;
+         const char* current = state.config.mmc == Mmc::Emu ? "emuMMC" : state.config.mmc == Mmc::Sys ? "sysMMC" : "MMC unbekannt";
+         ui_.label(std::string(current) + "  ·  " + (state.profile.name.empty() ? "Kein bestätigtes Netzwerkprofil" : state.profile.name),
+-                  102, 150, 21, White, 1044);
++                  102, 150, 22, White, 1044);
+         if (!state.profile.dns.empty()) ui_.label("Profil-DNS  ·  " + state.profile.dns, 102, 182, 18, Muted, 1040);
+         ui_.label("Hosts laut Startlog  ·  " + (state.config.selected.empty() ? std::string("Unbekannt") : state.config.selected),
+-                  102, 218, 19, White, 1040);
++                  102, 218, 18, White, 1040);
+         ui_.label("Erwartet auf SD  ·  " + (state.config.expected.empty() ? std::string("Unbekannt") : state.config.expected),
+                   102, 245, 18, Muted, 1040);
+-        ui_.wrappedLabel(state.config.notice, {102, 274, 1040, 44}, 19, state.config.ready ? Cyan : Muted);
+-        if (state.changed) ui_.label("Änderung gegenüber einer vorherigen Prüfung oder Sicherung erkannt.", 102, 320, 17, Muted, 1040);
++        ui_.wrappedLabel(state.config.notice, {102, 274, 1040, 44}, 18, state.config.ready ? Cyan : Muted);
++        if (state.changed) ui_.label("Änderung gegenüber einer vorherigen Prüfung oder Sicherung erkannt.", 102, 320, 16, Muted, 1040);
+         const auto summary = [](const Resolver& result) {
+             if (!(result.blocked || result.resolved || result.unknown)) return std::string("Noch nicht getestet");
+-            return std::string(result.passed() ? "DNS-Test bestanden" : "DNS-Test unbestätigt") + "  ·  " +
++            return std::string(result.passed() ? "DNS-Test bestanden" : result.resolved ? "Sperrlücke im Test" : "DNS-Test unbestätigt") + "  ·  " +
+                    std::to_string(result.blocked) + " blockiert / " + std::to_string(result.resolved) +
+                    " aufgelöst / " + std::to_string(result.unknown) + " unklar";
+         };
+-        ui_.label("Legacy  ·  " + summary(state.legacy), 102, 352, 19, White, 1040);
+-        ui_.label("c-ares  ·  " + summary(state.cares), 102, 381, 19, White, 1040);
+-        ui_.label("Systemweiter Schutz nicht vollständig nachgewiesen.", 102, 417, 19, Cyan, 1040);
+-        ui_.wrappedLabel(shieldWorker_.busy() ? "Network Shield prüft …" : state.notice, {102, 454, 1040, 47}, 17, Muted);
++        ui_.label("Legacy  ·  " + summary(state.legacy), 102, 352, 18, White, 1040);
++        ui_.label("c-ares  ·  " + summary(state.cares), 102, 381, 18, White, 1040);
++        ui_.label("Systemweiter Schutz nicht vollständig nachgewiesen.", 102, 417, 18, Cyan, 1040);
++        auto status = state.notice;
++        if (shieldWorker_.busy()) {
++            status = shieldAction_ == network_shield::Action::Test ?
++                "DNS-Test läuft · " + std::to_string(shieldWorker_.completedQueries()) + " von " + std::to_string(network_shield::Domains.size() * 2) + " Abfragen abgeschlossen" :
++                "Network Shield prüft …";
++        }
++        ui_.wrappedLabel(status, {102, 454, 1040, 47}, 18, Muted);
+         if (!shieldWorker_.busy()) {
+             refButton({102, 511, 262, 49}, "DNS-Test starten", Action::ShieldRun, 0, 0);
+             refButton({379, 511, 245, 49}, "Backup erstellen", Action::ShieldBackup, 0, 1);
+@@ -2334,7 +2348,7 @@ private:
+             refButton({379, 585, 797, 50}, shieldGateEnabled_ ? "NEBULØX Online-Sperre · EIN" :
+                       "NEBULØX Online-Sperre · AUS", Action::ShieldGate, 1, 1);
+         }
+-        refButton({102, 585, 262, 50}, shieldWorker_.busy() ? "Schließen" : "Zurück", Action::Cancel, 1, 0);
++        refButton({102, 585, 262, 50}, shieldWorker_.busy() && shieldAction_ == network_shield::Action::Test ? "Test abbrechen" : "Zurück", Action::Cancel, 1, 0);
+     }
+ 
+     void updateNetworkSettings() {

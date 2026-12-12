@@ -1,0 +1,324 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 86442b0..3f5f4d8 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -57,21 +57,26 @@ constexpr int FavoritesDetailRow = 8;
+ constexpr int TitleGalleryRow = 9;
+ constexpr int SystemToolsContentX = 458;
+ constexpr int HomebrewToolsPane = 6;
+-constexpr int SystemInformationPane = 7;
++constexpr int StorageToolsPane = 3;
++constexpr int GamingStatisticsTool = 7;
++constexpr int BackupCenterTool = 8;
++constexpr int SystemHealthTool = 9;
++constexpr int RescueModeTool = 10;
++constexpr int SystemInformationPane = 11;
+ constexpr SDL_Rect ClockPinButton{SystemToolsContentX + 178, 514, 332, 44};
+ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h}; }
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, FileManagerPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, FileManagerPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+                     StorageOpen, StorageFilter, StorageSort, StorageScope, StorageSearch, StorageRefresh,
+                     StorageSelect, StoragePage, StorageRemove, StorageConfirm,
+                     Favorites, FavoriteGame, FavoritePage, ToggleFavorite,
+@@ -482,6 +487,9 @@ private:
+     overclock_pin::Guard homebrewPin_{overclock_pin::Scope::Homebrew};
+     overclock_pin::Status homebrewPinStatus_ = overclock_pin::Status::Unconfigured;
+     bool homebrewPinStatusReady_ = false;
++    overclock_pin::Guard fileManagerPin_{overclock_pin::Scope::FileManager};
++    overclock_pin::Status fileManagerPinStatus_ = overclock_pin::Status::Unconfigured;
++    bool fileManagerPinStatusReady_ = false;
+     bool networkSampleReady_ = false;
+     Uint32 networkSampleTime_ = 0;
+     int cheatTab_ = 0;
+@@ -1418,10 +1426,7 @@ private:
+         auto folder = modItem_->path;
+         if (modLegacy_ >= 0 && (modItem_->name == "exefs.nsp" || modItem_->name == "romfs.bin"))
+             folder.resize(folder.find_last_of('/'));
+-        show(Page::Files);
+-        choosingBackground_ = false;
+-        filePath_ = std::move(folder);
+-        refreshFiles();
++        openFileBrowser(std::move(folder));
+     }
+ 
+     static const char* modSource(mod_manager::Source source) {
+@@ -2032,6 +2037,19 @@ private:
+         notice(std::string("HOME-Video gespeichert · ") + rate + name);
+     }
+ 
++    bool authorizeFileBrowser() {
++        if (fileManagerPin_.status() == overclock_pin::Status::Protected) finishDashboardRecording();
++        return handlePin(fileManagerPin_.authorize(ui_.localized("Dateimanager-PIN eingeben").c_str()));
++    }
++
++    void openFileBrowser(std::string path, bool backgroundPicker = false) {
++        if (page_ != Page::Files && !authorizeFileBrowser()) return;
++        show(Page::Files);
++        choosingBackground_ = backgroundPicker;
++        filePath_ = std::move(path);
++        refreshFiles();
++    }
++
+     void fileView(bool gallery) {
+         const bool recordings = gallery && !titleAlbum_;
+         ui_.label(gallery ? (recordings ? "Screenshots & Videos" : "Screenshots") : "Dateimanager", 52, 119, 34, White, 700);
+@@ -2625,7 +2643,8 @@ private:
+         const int step = names.size() > 8 ? (bounds.h - 20) / static_cast<int>(names.size()) : 67;
+         for (size_t i = 0; i < names.size(); ++i) {
+             const SDL_Rect item{bounds.x + 13, bounds.y + 12 + static_cast<int>(i) * step, bounds.w - 26, step - 10};
+-            const auto action = page_ == Page::System && i >= 8 ? Action::ExpansionTool : Action::Pane;
++            const auto action = page_ == Page::System && i >= GamingStatisticsTool && i <= RescueModeTool
++                ? Action::ExpansionTool : Action::Pane;
+             refButton(item, names[i], action, static_cast<int>(i) + 1, 0,
+                       icons[i], static_cast<int>(i), selected == static_cast<int>(i));
+         }
+@@ -3637,9 +3656,9 @@ private:
+ 
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+-            "Controller Center", "Akku-Informationen", "Homebrew", "Systeminformationen", "Gaming Statistics", "Backup Center", "System Health", "Rescue Mode"};
++            "Controller Center", "Akku-Informationen", "Homebrew", "Gaming Statistics", "Backup Center", "System Health", "Rescue Mode", "Systeminformationen"};
+         viewTitle("Systemtools");
+-        constexpr int icons[]{7, 13, 4, 6, 1, 15, 2, 5, 7, 6, 7, 5};
++        constexpr int icons[]{7, 13, 4, 6, 1, 15, 2, 7, 6, 7, 5, 5};
+         sidebar(panes, systemPane_, {38, 84, 385, 566}, icons);
+         const int x = SystemToolsContentX;
+         auto hz = [](std::uint32_t value) {
+@@ -3687,7 +3706,7 @@ private:
+             performanceView(x);
+         } else if (systemPane_ == 2) {
+             fanView(x);
+-        } else if (systemPane_ == 3) {
++        } else if (systemPane_ == StorageToolsPane) {
+             const auto used = metrics_.sdTotal >= metrics_.sdFree ? metrics_.sdTotal - metrics_.sdFree : 0;
+             infoLine("microSD gesamt", metrics_.sdTotal ? premium::storageSize(metrics_.sdTotal) : premium::Unavailable, x, 170, 747);
+             infoLine("Belegt", metrics_.sdTotal ? premium::storageSize(used) : premium::Unavailable, x, 233, 747);
+@@ -3695,6 +3714,14 @@ private:
+             track({x, 370, 747, 12}, metrics_.sdTotal ? std::optional<float>(static_cast<float>(used) / metrics_.sdTotal) : std::nullopt);
+             refButton({x, 430, 339, 55}, "Alle Inhalte", Action::StorageOpen, 1, 1, 6);
+             refButton({x + 360, 430, 249, 55}, "Dateimanager", Action::Files, 1, 2, 6);
++            using overclock_pin::Status;
++            const auto pinStatus = fileManagerPinStatus_;
++            infoLine("Dateimanager-PIN", pinStatus == Status::Protected ? "Aktiv" :
++                     pinStatus == Status::Unconfigured ? "Inaktiv" : premium::Unavailable, x, 505, 747);
++            if (pinStatus != Status::Unavailable)
++                refButton({x, 566, 397, 49}, pinStatus == Status::Protected ?
++                          "Dateimanager-PIN verwalten" : "Dateimanager-PIN aktivieren",
++                          Action::FileManagerPinConfigure, 2, 1);
+         } else if (systemPane_ == HomebrewToolsPane) {
+             homebrewProtectionView(x);
+         } else if (systemPane_ == 5) {
+@@ -3846,7 +3873,7 @@ private:
+             infoLine("GitHub-Releases", premium::Unavailable, x, 360, 798);
+         } else {
+             infoLine("Projekt", "NEBULØX OS · Homebrew-Dashboard", x, 246, 798);
+-            infoLine("Entwicklung", "NeboluxLabs", x, 303, 798);
++            infoLine("Entwicklung", "NebuloxLabs", x, 303, 798);
+             infoLine("Bibliotheken", "libnx · SDL2 · SDL_image · SDL_ttf", x, 360, 798);
+             ui_.label("Lizenzübersicht im Dashboard · Noch nicht verfügbar", x, 445, 18, Muted, 797);
+         }
+@@ -4066,6 +4093,9 @@ private:
+         const bool homebrewPage = page_ == Page::System && systemPane_ == HomebrewToolsPane;
+         if (homebrewPage && !homebrewPinStatusReady_) homebrewPinStatus_ = homebrewPin_.status();
+         homebrewPinStatusReady_ = homebrewPage;
++        const bool storagePage = page_ == Page::System && systemPane_ == StorageToolsPane;
++        if (storagePage && !fileManagerPinStatusReady_) fileManagerPinStatus_ = fileManagerPin_.status();
++        fileManagerPinStatusReady_ = storagePage;
+         const auto now = SDL_GetTicks();
+         const bool fanVisible = page_ == Page::System && systemPane_ == 2 && overlay_ == Overlay::None;
+         if (fanBoost_.active() && (!fanVisible || !fanBoost_.remainingMs(now))) stopFanBoost();
+@@ -4144,10 +4174,7 @@ private:
+                 p.customBackground = !p.customBackground;
+                 break;
+             case 2:
+-                show(Page::Files);
+-                choosingBackground_ = true;
+-                filePath_ = "sdmc:/";
+-                refreshFiles();
++                openFileBrowser("sdmc:/", true);
+                 return;
+             case 5: p.transparency = p.transparency >= 100 ? 50 : std::min(100, p.transparency + 10); break;
+             case 6: p.intensity = p.intensity >= 150 ? 50 : std::min(150, p.intensity + 25); break;
+@@ -4420,46 +4447,75 @@ private:
+     }
+ 
+     bool pinSettingsOpen() const {
+-        return overlay_ == Overlay::ClockPinSettings || overlay_ == Overlay::HomebrewPinSettings;
++        return overlay_ == Overlay::ClockPinSettings || overlay_ == Overlay::HomebrewPinSettings ||
++               overlay_ == Overlay::FileManagerPinSettings;
++    }
++
++    struct PinSettings {
++        overclock_pin::Guard& guard;
++        overclock_pin::Status& status;
++        Overlay overlay;
++        int pane;
++        const char* name;
++        const char* description;
++        const char* configured;
++    };
++
++    PinSettings pinSettings(overclock_pin::Scope scope) {
++        using overclock_pin::Scope;
++        if (scope == Scope::FileManager)
++            return {fileManagerPin_, fileManagerPinStatus_, Overlay::FileManagerPinSettings, StorageToolsPane,
++                    "Dateimanager-PIN", "Schutz für den Dateimanager", "Dateimanager-PIN aktiviert."};
++        if (scope == Scope::Homebrew)
++            return {homebrewPin_, homebrewPinStatus_, Overlay::HomebrewPinSettings, HomebrewToolsPane,
++                    "Homebrew-PIN", "Schutz für Homebrew im Hauptmenü", "Homebrew-PIN aktiviert."};
++        return {clockPin_, clockPinStatus_, Overlay::ClockPinSettings, 1,
++                "Overclock-PIN", "Schutz für Taktänderungen und Takt-Reset", "Overclock-PIN gespeichert."};
++    }
++
++    overclock_pin::Scope activePinScope() const {
++        using overclock_pin::Scope;
++        if (overlay_ == Overlay::FileManagerPinSettings) return Scope::FileManager;
++        if (overlay_ == Overlay::HomebrewPinSettings) return Scope::Homebrew;
++        return Scope::Overclock;
+     }
+ 
+-    void configurePin(bool homebrew) {
+-        if (page_ != Page::System || systemPane_ != (homebrew ? HomebrewToolsPane : 1) ||
+-            overlay_ != Overlay::None) return;
++    void configurePin(overclock_pin::Scope scope) {
++        auto settings = pinSettings(scope);
++        if (page_ != Page::System || systemPane_ != settings.pane || overlay_ != Overlay::None) return;
+         finishDashboardRecording();
+-        auto& guard = homebrew ? homebrewPin_ : clockPin_;
+-        auto& status = homebrew ? homebrewPinStatus_ : clockPinStatus_;
+-        status = guard.status();
+-        if (status == overclock_pin::Status::Protected) {
+-            if (handlePin(guard.unlockSettings()))
+-                showGlassDialog(homebrew ? Overlay::HomebrewPinSettings : Overlay::ClockPinSettings);
++        settings.status = settings.guard.status();
++        if (settings.status == overclock_pin::Status::Protected) {
++            const auto title = scope == overclock_pin::Scope::FileManager ?
++                ui_.localized("Dateimanager-PIN eingeben") : std::string{};
++            if (handlePin(settings.guard.unlockSettings(title.empty() ? nullptr : title.c_str())))
++                showGlassDialog(settings.overlay);
+             return;
+         }
+-        if (handlePin(guard.configure())) notice(homebrew ? "Homebrew-PIN aktiviert." : "Overclock-PIN gespeichert.");
+-        status = guard.status();
++        if (handlePin(settings.guard.configure())) notice(settings.configured);
++        settings.status = settings.guard.status();
+     }
+ 
+     void applyPinSettings(bool remove) {
+         if (!pinSettingsOpen()) return;
+-        const bool homebrew = overlay_ == Overlay::HomebrewPinSettings;
+-        auto& guard = homebrew ? homebrewPin_ : clockPin_;
+-        auto& status = homebrew ? homebrewPinStatus_ : clockPinStatus_;
+-        const auto result = remove ? guard.removeSettingsPin() : guard.changeSettingsPin();
++        auto settings = pinSettings(activePinScope());
++        const auto result = remove ? settings.guard.removeSettingsPin() : settings.guard.changeSettingsPin();
+         closeOverlay();
+-        status = guard.status();
++        settings.status = settings.guard.status();
+         if (handlePin(result)) notice(remove ? "PIN-Schutz deaktiviert." : "PIN geändert.");
+     }
+ 
+     void pinSettingsDialog() {
+-        const bool homebrew = overlay_ == Overlay::HomebrewPinSettings;
++        const auto scope = activePinScope();
++        const auto settings = pinSettings(scope);
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 180});
+         ui_.panel({570, 330, 464, 299});
+-        ui_.centered(homebrew ? "Homebrew-PIN" : "Overclock-PIN", {594, 350, 416, 48}, 30, White);
+-        ui_.centered(homebrew ? "Schutz für Homebrew im Hauptmenü" : "Schutz für Taktänderungen und Takt-Reset",
+-                     {594, 401, 416, 35}, 18, Muted);
++        ui_.centered(settings.name, {594, 350, 416, 48}, 26, White);
++        ui_.centered(settings.description, {594, 401, 416, 35}, 18, Muted);
+         refButton({ClockPinButton.x, 457, ClockPinButton.w, ClockPinButton.h},
+                   "PIN ändern", Action::PinChange, 0, 0);
+-        refButton(ClockPinButton, homebrew ? "PIN deaktivieren" : "PIN entfernen", Action::PinRemove, 1, 0);
++        refButton(ClockPinButton, scope == overclock_pin::Scope::Overclock ? "PIN entfernen" : "PIN deaktivieren",
++                  Action::PinRemove, 1, 0);
+         refButton({ClockPinButton.x, 571, ClockPinButton.w, ClockPinButton.h},
+                   "Schließen", Action::Cancel, 2, 0);
+     }
+@@ -5031,6 +5087,12 @@ private:
+         }
+         ViewState view = std::move(previousViews_.back());
+         previousViews_.pop_back();
++        if (view.page == Page::Files && page_ != Page::Files && !authorizeFileBrowser()) {
++            while (!previousViews_.empty() && previousViews_.back().page == Page::Files)
++                previousViews_.pop_back();
++            restorePreviousView();
++            return;
++        }
+         selected_ = std::clamp(view.game, 0, std::max(0, library_->count() - 1));
+         if (view.page == Page::System) systemPane_ = view.pane;
+         if (view.page == Page::Design) settingsPane_ = view.pane;
+@@ -5185,8 +5247,7 @@ private:
+         }
+         if (gameDataBusy_) return;
+         if (overlay_ == Overlay::SaveTools) restoreOperation_.reset();
+-        if (overlay_ == Overlay::ClockPinSettings) clockPin_.lockSettings();
+-        if (overlay_ == Overlay::HomebrewPinSettings) homebrewPin_.lockSettings();
++        if (pinSettingsOpen()) pinSettings(activePinScope()).guard.lockSettings();
+         if (overlay_ == Overlay::RemoveGameContent) {
+             if (removalBusy_) return;
+             removal_.reset();
+@@ -5225,10 +5286,10 @@ private:
+         switch (item.action) {
+             case Action::ExpansionTool:
+                 switch (item.parameter) {
+-                    case 8: openStatistics(0); break;
+-                    case 9: openBackupCenter(); break;
+-                    case 10: openHealthCenter(); break;
+-                    case 11: openRescueCenter(); break;
++                    case GamingStatisticsTool: openStatistics(0); break;
++                    case BackupCenterTool: openBackupCenter(); break;
++                    case SystemHealthTool: openHealthCenter(); break;
++                    case RescueModeTool: openRescueCenter(); break;
+                 }
+                 break;
+             case Action::ExpansionRescueCommand: rescueCommand(static_cast<RescueAction>(item.parameter)); break;
+@@ -5385,17 +5446,16 @@ private:
+                     }
+                 }
+                 break;
+-            case Action::Files:
+-                show(Page::Files);
+-                choosingBackground_ = false;
+-                filePath_ = "sdmc:/";
++            case Action::Files: {
++                std::string folder = "sdmc:/";
+                 if (item.parameter == 1 && library_->count()) {
+                     char id[17]{};
+                     std::snprintf(id, sizeof(id), "%016llX", static_cast<unsigned long long>(library_->idAt(selected_)));
+-                    filePath_ = std::string("sdmc:/atmosphere/contents/") + id;
++                    folder = std::string("sdmc:/atmosphere/contents/") + id;
+                 }
+-                refreshFiles();
++                openFileBrowser(std::move(folder));
+                 break;
++            }
+             case Action::Gallery:
+                 if (page_ != Page::Gallery || titleAlbum_) {
+                     if (page_ == Page::Gallery) rememberView();
+@@ -5548,8 +5608,9 @@ private:
+                 break;
+             case Action::WifiProfileRefresh: reloadWifiProfiles(); break;
+             case Action::WifiSetup: openWifiSetup(); break;
+-            case Action::ClockPinConfigure: configurePin(false); break;
+-            case Action::HomebrewPinConfigure: configurePin(true); break;
++            case Action::ClockPinConfigure: configurePin(overclock_pin::Scope::Overclock); break;
++            case Action::HomebrewPinConfigure: configurePin(overclock_pin::Scope::Homebrew); break;
++            case Action::FileManagerPinConfigure: configurePin(overclock_pin::Scope::FileManager); break;
+             case Action::PinChange: applyPinSettings(false); break;
+             case Action::PinRemove: applyPinSettings(true); break;
+             case Action::SaveSelect: selectSave(item.parameter); break;

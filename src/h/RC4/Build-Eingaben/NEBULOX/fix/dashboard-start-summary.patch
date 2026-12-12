@@ -1,0 +1,207 @@
+diff --git a/source/management.hpp b/source/management.hpp
+index 437e455..e3ed912 100644
+--- a/source/management.hpp
++++ b/source/management.hpp
+@@ -48,6 +48,12 @@ struct ContentSummary {
+     unsigned dlc = 0;
+ };
+ 
++struct StartStatus {
++    std::optional<unsigned> liveCheats;
++    std::optional<unsigned> startupCheats;
++    std::optional<unsigned> enabledMods;
++};
++
+ struct Report {
+     std::string message;
+     std::vector<Entry> entries;
+@@ -56,6 +62,7 @@ struct Report {
+     std::optional<ContentSummary> content;
+     std::optional<shared_cheats::View> cheatView;
+     std::string cheatNotice;
++    std::optional<StartStatus> startStatus;
+ };
+ 
+ const char* title(Section section);
+@@ -64,6 +71,7 @@ Report cheats(std::uint64_t application);
+ Report updates(std::uint64_t application, const std::string& displayVersion, std::string_view sdRoot = "sdmc:");
+ Report saves(std::uint64_t application);
+ Report contents(std::uint64_t application);
++Report overview(std::uint64_t application);
+ bool removable(const InstalledContent& content);
+ RemovalResult removeInstalledContent(const RemovalRequest& request);
+ Report mods(std::uint64_t application, std::string_view sdRoot = "sdmc:");
+diff --git a/source/management.cpp b/source/management.cpp
+index b1ed5ca..24fc649 100644
+--- a/source/management.cpp
++++ b/source/management.cpp
+@@ -9,6 +9,7 @@
+ #include <cstring>
+ #include <dirent.h>
+ #include <memory>
++#include <set>
+ #include <sys/stat.h>
+ #include <utility>
+ 
+@@ -253,6 +254,7 @@ Report saves(std::uint64_t application) {
+ Report contents(std::uint64_t application) {
+     Report report;
+     ContentSummary summary;
++    std::set<u64> dlc;
+     bool localBase = false;
+     std::array<NsApplicationContentMetaStatus, 16> batch{};
+     for (int offset = 0; offset <= static_cast<int>(MaxInstalledContents); offset += batch.size()) {
+@@ -265,10 +267,13 @@ Report contents(std::uint64_t application) {
+         }
+         for (int i = 0; i < count; ++i) {
+             const auto& entry = batch[i];
+-            if (entry.meta_type == NcmContentMetaType_Patch)
++            const bool installed = entry.storageID == NcmStorageId_SdCard ||
++                                   entry.storageID == NcmStorageId_BuiltInUser ||
++                                   entry.storageID == NcmStorageId_GameCard;
++            if (installed && entry.meta_type == NcmContentMetaType_Patch)
+                 summary.update = std::max(summary.update.value_or(0), entry.version);
+-            else if (entry.meta_type == NcmContentMetaType_AddOnContent)
+-                ++summary.dlc;
++            else if (installed && entry.meta_type == NcmContentMetaType_AddOnContent)
++                dlc.insert(entry.application_id);
+             if (report.entries.size() == MaxInstalledContents) {
+                 report.limited = true;
+                 report.message = "Zu viele Inhalte für eine vollständige Prüfung.";
+@@ -283,6 +288,7 @@ Report contents(std::uint64_t application) {
+         }
+         if (count < static_cast<s32>(batch.size())) break;
+     }
++    summary.dlc = static_cast<unsigned>(dlc.size());
+     report.content = summary;
+     report.canRemoveGame = localBase;
+     report.message = report.entries.empty() ? "Keine zugänglichen installierten Inhalte."
+@@ -316,4 +322,36 @@ Report mods(std::uint64_t application, std::string_view sdRoot) {
+                                             : "Änderungen gelten ab dem nächsten Spielstart.";
+     return report;
+ }
++
++Report overview(std::uint64_t application) {
++    auto report = contents(application);
++    StartStatus status;
++    const auto cheats = shared_cheats::load(application);
++    status.liveCheats = cheats.liveEnabledCount;
++    if (!status.liveCheats && !cheats.limited && std::ranges::any_of(cheats.entries, [](const auto& entry) {
++            return entry.startupEnabled.has_value();
++        })) {
++        status.startupCheats = static_cast<unsigned>(std::ranges::count_if(cheats.entries, [](const auto& entry) {
++            return entry.startupEnabled == true;
++        }));
++    }
++
++    struct stat sd{};
++    if (::stat("sdmc:/", &sd) == 0 && S_ISDIR(sd.st_mode)) {
++        const auto configured = mods(application);
++        const auto enabled = static_cast<unsigned>(std::ranges::count_if(configured.entries, [](const Entry& entry) {
++            return (entry.mod && entry.mod->state == ModState::Enabled) ||
++                (entry.package && entry.package->state == mod_manager::State::Enabled &&
++                 (entry.package->managed || !entry.package->experimental));
++        }));
++        const auto unavailable = std::ranges::any_of(configured.entries, [](const Entry& entry) {
++            return (entry.mod && (entry.mod->state == ModState::Unavailable || entry.mod->state == ModState::Conflict)) ||
++                (entry.package && (entry.package->state == mod_manager::State::Conflict ||
++                                   (!entry.package->managed && entry.package->experimental)));
++        });
++        if (enabled || !unavailable) status.enabledMods = enabled;
++    }
++    report.startStatus = status;
++    return report;
++}
+ } // namespace management
+diff --git a/source/management_worker.cpp b/source/management_worker.cpp
+index f79c69c..f7492fb 100644
+--- a/source/management_worker.cpp
++++ b/source/management_worker.cpp
+@@ -82,7 +82,7 @@ void Worker::run(void* context) {
+         case Section::Saves: worker.result_.report = saves(worker.application_); break;
+         case Section::Contents: worker.result_.report = contents(worker.application_); break;
+         case Section::Mods: worker.result_.report = mods(worker.application_); break;
+-        case Section::Overview: break;
++        case Section::Overview: worker.result_.report = overview(worker.application_); break;
+     }
+     worker.done_.store(true, std::memory_order_release);
+ }
+diff --git a/source/main.cpp b/source/main.cpp
+index 2a7cb20..420bcf7 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -256,6 +256,7 @@ private:
+     u64 statsTitle_ = 0;
+     std::optional<unsigned> statsRequest_;
+     std::optional<management::ContentSummary> stats_;
++    std::optional<management::StartStatus> startStatus_;
+     u64 galleryTitle_ = 0;
+     bool titleAlbum_ = false;
+     std::vector<premium::File> titlePictures_;
+@@ -776,17 +777,27 @@ private:
+         if (title && !title->publisher.empty())
+             ui_.wrappedLabel(title->publisher, {x, 193, 412, 39}, 18, Muted);
+         ui_.line(x, 239, x + 411, 239, paletteDivider());
+-        const bool hasStats = stats_ && statsTitle_ == library_->idAt(selected_);
+-        const std::string update = !hasStats ? "Nicht verfügbar" :
+-            (stats_->update ? "Intern v" + std::to_string(*stats_->update) : "Keines installiert");
+-        const std::string dlc = hasStats ? std::to_string(stats_->dlc) + " installiert" : "Nicht verfügbar";
++        const bool loading = statsTitle_ != library_->idAt(selected_) || statsRequest_;
++        const char* unavailable = loading ? "Wird geprüft …" : "Nicht verfügbar";
++        const std::string update = !stats_ ? unavailable :
++            (stats_->update ? "Intern v" + std::to_string(*stats_->update) : "Keiner installiert");
++        const std::string dlc = stats_ ? std::to_string(stats_->dlc) + " installiert" : unavailable;
++        std::string cheats = loading ? unavailable : "Nicht bestätigt";
++        std::string mods = unavailable;
++        if (startStatus_) {
++            if (startStatus_->liveCheats) cheats = std::to_string(*startStatus_->liveCheats) + " live aktiv";
++            else if (startStatus_->startupCheats) cheats = std::to_string(*startStatus_->startupCheats) + " für den Start gespeichert";
++            if (startStatus_->enabledMods)
++                mods = *startStatus_->enabledMods ? std::to_string(*startStatus_->enabledMods) + " für den Spielstart" : "Keine aktiven zugeordnet";
++        }
+         const std::pair<const char*, std::string> info[]{
+             {"Version", title && !title->version.empty() ? title->version : "Unbekannt"},
+-            {"Spielgröße", "Nicht verfügbar"}, {"Update-Version", update}, {"DLC", dlc},
+-            {"Spielzeit", "Nicht verfügbar"}, {"Zuletzt gespielt", "Nicht verfügbar"}, {"Title-ID", titleId()}
++            {"Patch-Version", update}, {"DLC", dlc}, {"Cheats", cheats}, {"Mods", mods},
++            {"Spielgröße", "Nicht verfügbar"}, {"Spielzeit", "Nicht verfügbar"},
++            {"Zuletzt gespielt", "Nicht verfügbar"}, {"Title-ID", titleId()}
+         };
+         for (size_t i = 0; i < std::size(info); ++i) {
+-            const int y = 254 + static_cast<int>(i) * 35;
++            const int y = 253 + static_cast<int>(i) * 27;
+             ui_.label(info[i].first, x, y, 18, Muted, 185);
+             ui_.label(info[i].second, x + 192, y, 18, White, 221);
+         }
+@@ -879,6 +890,12 @@ private:
+ 
+     void openManagement(Section section) {
+         section_ = section;
++        if (section == Section::Overview) {
++            statsTitle_ = 0;
++            statsRequest_.reset();
++            stats_.reset();
++            startStatus_.reset();
++        }
+         ++reportRequest_;
+         report_ = {};
+         reportPage_ = 0;
+@@ -1320,6 +1337,7 @@ private:
+             }
+             if (statsRequest_ && done->request == *statsRequest_) {
+                 stats_ = done->report.content;
++                startStatus_ = done->report.startStatus;
+                 statsRequest_.reset();
+             } else if (reportPending_ && done->request == reportRequest_) {
+                 if (section_ == Section::Contents && done->report.content) {
+@@ -1351,8 +1369,9 @@ private:
+         } else if (page_ == Page::Detail && section_ == Section::Overview && statsTitle_ != id) {
+             statsTitle_ = id;
+             stats_.reset();
++            startStatus_.reset();
+             statsRequest_ = ++reportRequest_;
+-            worker_.start(Section::Contents, id, "", *statsRequest_);
++            worker_.start(Section::Overview, id, {}, *statsRequest_);
+         }
+     }
+ 

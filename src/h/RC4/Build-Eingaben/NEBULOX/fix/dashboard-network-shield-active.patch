@@ -1,0 +1,45 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index b530e20..4e20766 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -2734,6 +2734,10 @@ private:
+     }
+
+     void toggleWifi() {
++        if (shieldMode_ == ShieldMode::Offline || shieldWriting()) {
++            notice("WLAN kann im Offline-Modus oder während der Hosts-Änderung nicht umgeschaltet werden.");
++            return;
++        }
+         if (!networkSettingsOpen() || !networkState_.wifiEnabled) return;
+         invalidateShield();
+         const bool enabled = !*networkState_.wifiEnabled;
+@@ -2766,6 +2770,10 @@ private:
+     }
+
+     void connectWifiProfile(int index) {
++        if (shieldMode_ == ShieldMode::Offline || shieldWriting()) {
++            notice("WLAN kann im Offline-Modus oder während der Hosts-Änderung nicht umgeschaltet werden.");
++            return;
++        }
+         if (overlay_ != Overlay::WifiProfiles || index < 0 || static_cast<size_t>(index) >= wifiProfiles_.size())
+             return;
+         const auto& profile = wifiProfiles_[index];
+@@ -2840,6 +2848,10 @@ private:
+     }
+
+     void openWifiSetup() {
++        if (shieldMode_ == ShieldMode::Offline || shieldWriting()) {
++            notice("WLAN kann im Offline-Modus oder während der Hosts-Änderung nicht umgeschaltet werden.");
++            return;
++        }
+         if (overlay_ != Overlay::WifiProfiles) return;
+         networkState_ = network_settings::read();
+         if (networkState_.canSetWifi && networkState_.wifiEnabled && !*networkState_.wifiEnabled) {
+@@ -3875,6 +3887,7 @@ private:
+     }
+
+     void requestPower(native_home::PowerAction action, const char* label) {
++        if (shieldWriting()) { notice("Warte, bis die Hosts-Änderung abgeschlossen ist."); return; }
+         finishDashboardRecording();
+         const Result rc = native_home::requestPower(action);
+         if (R_FAILED(rc)) showActionFailure(label, rc);

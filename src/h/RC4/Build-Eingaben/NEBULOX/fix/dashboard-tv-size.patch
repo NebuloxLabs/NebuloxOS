@@ -1,0 +1,84 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -25,6 +25,7 @@
+ #include "homebrew_usb.hpp"
+ #include "network_settings.hpp"
+ #include "network_shield.hpp"
++#include "tv_size.hpp"
+ #include "system_memory.hpp"
+ #include "cover_touch.hpp"
+ #include "overclock_pin.hpp"
+@@ -76,9 +77,9 @@
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+-enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
++enum class Action { Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+@@ -276,6 +277,7 @@
+ #include "save_transfer_panel.inc"
+ #include "parental_panel.inc"
+ #include "audio_settings.inc"
++#include "tv_size_panel.inc"
+     bool prepareHome() {
+         if (!background_) {
+             native_home::logLifecycle("background-begin");
+@@ -3856,6 +3858,7 @@
+         if (settingsPane_ == 0) {
+             themeGallery(x);
+             if (previewTheme_) return;
++            refButton({x + 474, 96, 330, 42}, "Bildschirmgröße anpassen", Action::TvSizeOpen, 0, 5);
+             const auto row = [&](int i, const char* text, const std::string& value, int control, bool effects = false) {
+                 const int column = effects ? 4 : 1;
+                 const SDL_Rect area{x + (effects ? 426 : 0), 310 + i * 39,
+@@ -4403,7 +4406,7 @@
+
+     bool glassDialogOpen() const {
+         return overlay_ == Overlay::Credits || overlay_ == Overlay::StorageRemoval || overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+-               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset ||
++               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset || overlay_ == Overlay::TvSize ||
+                overlay_ == Overlay::GameUpdateRequired ||
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::NetworkShield || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+@@ -4889,6 +4892,7 @@
+     void modal() {
+         controlCount_ = 0;
+         if (overlay_ == Overlay::Credits) { creditsDialog(); return; }
++        if (overlay_ == Overlay::TvSize) { tvSizeDialog(); return; }
+         if (overlay_ == Overlay::ModManager) { modManagerDialog(); return; }
+         if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+@@ -5656,6 +5660,8 @@
+             case Action::ActivateTheme: activateTheme(); break;
+             case Action::CancelTheme: dismissThemePreview(); break;
+             case Action::Preference: editPreference(item.parameter); break;
++            case Action::TvSizeOpen: openTvSize(); break;
++            case Action::TvSizeCommand: tvSizeCommand(static_cast<TvSizeAction>(item.parameter)); break;
+             case Action::Language: chooseLanguage(item.parameter); break;
+             case Action::Music: musicCommand(item.parameter); break;
+             case Action::ReleaseCheck: releaseCommand(item.parameter); break;
+@@ -5856,6 +5862,10 @@
+     }
+
+     void move(int dx, int dy) {
++        if (overlay_ == Overlay::TvSize && row_ == 0 && dx && !dy) {
++            adjustTvSize(dx);
++            return;
++        }
+         if (overlay_ == Overlay::ClockOverride) {
+             if (dy) row_ = std::clamp(row_ - dy, 0, 1);
+             else column_ = std::clamp(column_ + dx, 0, 1);
+@@ -6054,6 +6064,7 @@
+         if ((page_ == Page::Detail && !detailMotion_.ready()) ||
+             (overlay_ == Overlay::Quick && (quickProgress_ < 0.88f || !quickOpening_))) return;
+         const SDL_Point point{static_cast<int>(Width * x), static_cast<int>(Height * y)};
++        if (touchTvSizeSlider(point)) return;
+         for (size_t idx = 0; idx < controlCount_; ++idx) {
+             const auto& item = controls_[idx];
+             if (SDL_PointInRect(&point, &item.box)) {

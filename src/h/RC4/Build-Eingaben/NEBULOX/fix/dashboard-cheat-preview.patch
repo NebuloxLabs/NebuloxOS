@@ -1,0 +1,107 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index e41c9c6..f492132 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1696,11 +1696,15 @@ private:
+         }
+     }
+ 
++    void focusCheatPreview(std::size_t index) {
++        if (cheatPreviewEntry_ != index) cheatPreviewCodePage_ = 0;
++        cheatPreviewEntry_ = index;
++    }
++
+     void markCheatPreview(int index) {
+         if (index < 0 || static_cast<std::size_t>(index) >= cheatMarked_.size()) return;
+         const auto i = static_cast<std::size_t>(index);
+-        if (cheatPreviewEntry_ != i) cheatPreviewCodePage_ = 0;
+-        cheatPreviewEntry_ = i;
++        focusCheatPreview(i);
+         const auto& candidate = cheatWorkflow_.candidates[i];
+         if (!candidate.duplicate && !candidate.conflict) cheatMarked_[i] = !cheatMarked_[i];
+     }
+@@ -1740,6 +1744,7 @@ private:
+             cheatWorkflow_.enabled = !entry->startupEnabled.value_or(false);
+         }
+         showGlassDialog(Overlay::CheatWorkflow);
++        if (op == CheatOp::Install) row_ = static_cast<int>(cheatPreviewEntry_ % CheatPreviewPageSize);
+     }
+ 
+     void commitCheatWorkflow() {
+@@ -1758,7 +1763,7 @@ private:
+     }
+ 
+     void cheatWorkflowDialog() {
+-        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 176});
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 220});
+         ui_.panel({72, 56, 1136, 609});
+         const auto op = cheatWorkflow_.operation;
+         const auto* title = library_->cached(cheatGameIndex_);
+@@ -1806,17 +1811,21 @@ private:
+             const auto& candidate = candidates[i];
+             const int row = static_cast<int>(i - first);
+             const SDL_Rect rowBox{101, 235 + row * 44, 510, 40};
+-            ui_.panel(rowBox, focus(row, 0) || cheatPreviewEntry_ == i);
+-            ui_.label(candidate.conflict ? "Namenskonflikt" : candidate.duplicate ? "Vorhanden" :
+-                      cheatMarked_[i] ? "Ausgewählt" : "Auswählen",
+-                      113, rowBox.y + 9, 15, candidate.duplicate || candidate.conflict ? Muted : Cyan, 108);
+-            ui_.label(candidate.entry.name, 226, rowBox.y + 6, 19, White, 373);
++            const bool focused = focus(row, 0);
++            const bool marked = cheatMarked_[i];
++            ui_.panel(rowBox, focused, marked);
++            const auto state = candidate.conflict ? "Namenskonflikt" : candidate.duplicate ? "Vorhanden" :
++                               marked ? "Ausgewählt" : "";
++            ui_.label(candidate.entry.name, rowBox.x + 14, rowBox.y + 8, 18, focused ? Cyan : White,
++                      state[0] ? rowBox.w - 156 : rowBox.w - 28);
++            if (state[0]) ui_.centered(state, {rowBox.x + rowBox.w - 138, rowBox.y, 126, rowBox.h},
++                                       16, marked ? Cyan : Muted);
+             add(rowBox, Action::CheatPreviewEntry, row, 0, static_cast<int>(i));
+         }
+         ui_.panel({629, 235, 546, 308});
+         const auto& candidate = candidates[cheatPreviewEntry_];
+-        ui_.label(candidate.entry.source, 649, 250, 19, Cyan, 501);
+-        ui_.label("Build-ID " + candidate.entry.build, 649, 278, 17, Muted, 501);
++        ui_.label(candidate.entry.source, 649, 250, 18, Cyan, 501);
++        ui_.label("Build-ID " + candidate.entry.build, 649, 278, 16, Muted, 501);
+         ui_.label(candidate.entry.name, 649, 304, 22, White, 501);
+         std::string_view code(candidate.entry.code);
+         constexpr unsigned linesPerPage = 6;
+@@ -1830,11 +1839,13 @@ private:
+             ui_.label(std::string(code.substr(0, newline)), 649, 340 + 23 * line, 16, White, 505);
+             advance(newline);
+         }
+-        if (cheatPreviewCodePage_) refButton({649, 496, 160, 34}, "Code zurück", Action::CheatCodePage, 6, 1, -1);
+-        if (!code.empty()) refButton({995, 496, 160, 34}, "Code weiter", Action::CheatCodePage, 6, 2, 1);
+-        if (first) refButton({318, 586, 138, 50}, "Vorherige", Action::CheatPreviewPage, 7, 1, -1);
+-        if (end < candidates.size()) refButton({470, 586, 138, 50}, "Nächste", Action::CheatPreviewPage, 7, 2, 1);
++        if (cheatPreviewCodePage_) refButton({649, 496, 160, 34}, "Code zurück", Action::CheatCodePage, 6, 1, -1, -1);
++        if (!code.empty()) refButton({995, 496, 160, 34}, "Code weiter", Action::CheatCodePage, 6, 2, -1, 1);
++        if (first) refButton({318, 586, 138, 50}, "Vorherige", Action::CheatPreviewPage, 7, 1, -1, -1);
++        if (end < candidates.size()) refButton({470, 586, 138, 50}, "Nächste", Action::CheatPreviewPage, 7, 2, -1, 1);
+         refButton({101, 586, 204, 50}, "Zurück", Action::Cancel, 7, 0);
++        ui_.label(std::to_string(first + 1) + "–" + std::to_string(end) + " von " +
++                  std::to_string(candidates.size()), 631, 602, 16, Muted, 169);
+         const auto selected = std::ranges::count(cheatMarked_, true);
+         if (selected) {
+             const auto label = std::to_string(selected) + (op == CheatOp::Install ?
+@@ -2936,7 +2947,9 @@ private:
+         if (best) {
+             row_ = best->row;
+             column_ = best->column;
+-            if (best->action == Action::Pane || best->action == Action::ControllerTab) execute(*best);
++            if (best->action == Action::CheatPreviewEntry)
++                focusCheatPreview(static_cast<std::size_t>(best->parameter));
++            else if (best->action == Action::Pane || best->action == Action::ControllerTab) execute(*best);
+         }
+     }
+ 
+@@ -3389,8 +3402,8 @@ private:
+     }
+ 
+     void modal() {
+-        if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         controlCount_ = 0;
++        if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+         if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+         if (overlay_ == Overlay::ClockOverride) { clockDialog(); return; }

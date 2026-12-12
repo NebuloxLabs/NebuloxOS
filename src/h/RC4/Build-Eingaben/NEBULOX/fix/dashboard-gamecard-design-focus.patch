@@ -1,0 +1,330 @@
+--- a/source/library.hpp
++++ b/source/library.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <SDL.h>
+ #include <array>
++#include <optional>
+ #include <span>
+ #include <string>
+ #include <vector>
+@@ -20,9 +21,21 @@
+     SDL_Color ambient{24, 102, 137, 255};
+ };
+ 
++enum class GameCardState { Unknown, Absent, Unreadable, Ready };
++
++struct GameCardSnapshot {
++    GameCardState state = GameCardState::Unknown;
++    Result result = 0;
++    std::vector<u64> titles;
++
++    bool operator==(const GameCardSnapshot&) const = default;
++};
++
++GameCardSnapshot readGameCard();
++
+ class Library {
+ public:
+-    explicit Library(SDL_Renderer* renderer);
++    explicit Library(SDL_Renderer* renderer, std::optional<GameCardSnapshot> card = {});
+     ~Library();
+ 
+     Library(const Library&) = delete;
+@@ -34,6 +47,9 @@
+     void updateVisible(std::span<const int> selection);
+     const Title* cached(int index) const;
+     u64 idAt(int index) const;
++    int indexOf(u64 id) const;
++    bool sameTitles(const Library& other) const { return ids_ == other.ids_; }
++    const GameCardSnapshot& gameCard() const { return gameCard_; }
+ 
+ private:
+     struct Slot {
+@@ -46,6 +62,7 @@
+     Result result_;
+     bool serviceOpen_;
+     std::vector<u64> ids_;
++    GameCardSnapshot gameCard_;
+     std::array<Slot, CoverCacheSize> slots_;
+     unsigned frame_ = 0;
+     NsApplicationControlData buffer_{};
+--- a/source/library.cpp
++++ b/source/library.cpp
+@@ -8,6 +8,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <span>
++#include <utility>
+ 
+ namespace {
+ bool hasOnlyDependentContent(u64 title) {
+@@ -34,9 +35,45 @@
+ }
+ } // namespace
+ 
+-Library::Library(SDL_Renderer* renderer)
++GameCardSnapshot readGameCard() {
++    bool mounted = false;
++    const Result nsResult = nsIsGameCardInserted(&mounted);
++    if (R_SUCCEEDED(nsResult) && mounted) {
++        std::array<u64, 64> ids{};
++        s32 count = 0;
++        const Result rc = nsListApplicationIdOnGameCard(ids.data(), ids.size(), &count);
++        if (R_FAILED(rc)) return {GameCardState::Unreadable, rc, {}};
++        if (count < 0 || count > static_cast<s32>(ids.size()))
++            return {GameCardState::Unreadable, MAKERESULT(Module_Libnx, LibnxError_BadInput), {}};
++
++        GameCardSnapshot card{GameCardState::Unreadable, 0, {}};
++        for (s32 i = 0; i < count; ++i)
++            if (ids[i] && std::ranges::find(card.titles, ids[i]) == card.titles.end()) card.titles.push_back(ids[i]);
++        if (!card.titles.empty()) card.state = GameCardState::Ready;
++        return card;
++    }
++
++    // The device and NS can disagree while a newly inserted card is mounting.
++    FsDeviceOperator device{};
++    const Result open = fsOpenDeviceOperator(&device);
++    bool inserted = false;
++    Result deviceResult = open;
++    if (R_SUCCEEDED(open)) {
++        deviceResult = fsDeviceOperatorIsGameCardInserted(&device, &inserted);
++        fsDeviceOperatorClose(&device);
++    }
++    if (R_SUCCEEDED(deviceResult) && inserted) return {GameCardState::Unreadable, nsResult, {}};
++    if (R_SUCCEEDED(nsResult)) return {GameCardState::Absent, 0, {}};
++    return {GameCardState::Unknown, nsResult, {}};
++}
++
++Library::Library(SDL_Renderer* renderer, std::optional<GameCardSnapshot> card)
+     : renderer_(renderer), result_(nsInitialize()), serviceOpen_(R_SUCCEEDED(result_)) {
+-    if (!serviceOpen_) return;
++    if (!serviceOpen_) {
++        gameCard_.result = result_;
++        return;
++    }
++    gameCard_ = card ? std::move(*card) : readGameCard();
+ 
+     std::array<NsApplicationRecord, 32> records{};
+     constexpr int MaxTitles = 4096;
+@@ -53,12 +90,15 @@
+             if (!id) continue;
+             bool installed = false;
+             // Retain the original record if this start context cannot query installation status.
+-            if (R_FAILED(nsIsAnyApplicationEntityInstalled(id, &installed)) ||
++            if (std::ranges::find(gameCard_.titles, id) != gameCard_.titles.end() ||
++                R_FAILED(nsIsAnyApplicationEntityInstalled(id, &installed)) ||
+                 (installed && !hasOnlyDependentContent(id))) ids_.push_back(id);
+         }
+-        if (read < static_cast<s32>(records.size())) return;
++        if (read < static_cast<s32>(records.size())) break;
+     }
+     if (R_FAILED(result_)) ids_.clear();
++    for (const u64 id : gameCard_.titles)
++        if (std::ranges::find(ids_, id) == ids_.end()) ids_.push_back(id);
+ }
+ 
+ Library::~Library() {
+@@ -70,7 +110,14 @@
+ 
+ Result Library::error() const { return result_; }
+ 
+-u64 Library::idAt(int index) const { return ids_[index]; }
++u64 Library::idAt(int index) const {
++    return index >= 0 && index < count() ? ids_[index] : 0;
++}
++
++int Library::indexOf(u64 id) const {
++    const auto pos = std::ranges::find(ids_, id);
++    return pos == ids_.end() ? -1 : static_cast<int>(pos - ids_.begin());
++}
+ 
+ const Title* Library::cached(int index) const {
+     for (const auto& slot : slots_) {
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -125,7 +125,16 @@
+                         notice(code);
+                     }
+                 }
+-                switch (native_home::pollEvent()) {
++                Result eventResult = 0;
++                switch (native_home::pollEvent(eventResult)) {
++                    case native_home::Event::ApplicationRecordsChanged:
++                        libraryRefreshQueued_ = true;
++                        break;
++                    case native_home::Event::GameCardMountFailure:
++                        gameCardMountError_ = eventResult;
++                        libraryRefreshQueued_ = true;
++                        notice(gameCardErrorText("Spielkarte konnte nicht gelesen werden.", eventResult));
++                        break;
+                     case native_home::Event::Home:
+                         pendingGameHandoff_ = {};
+                         if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_) goHome();
+@@ -180,6 +189,7 @@
+                 continue;
+             }
+ 
++            pollGameCard(tick);
+             if (firstHomeFrame) native_home::logLifecycle("first-home-frame-begin");
+             drawDashboard(seconds);
+             if (firstHomeFrame) {
+@@ -232,6 +242,8 @@
+         if (!library_) {
+             native_home::logLifecycle("library-begin");
+             library_ = std::make_unique<Library>(renderer_);
++            observeGameCard(library_->gameCard(), true);
++            lastGameCardPoll_ = SDL_GetTicks();
+             native_home::logLifecycle("library-result", "games=%d rc=0x%08X", library_->count(), library_->error());
+             goHome();
+             themes_.restore();
+@@ -251,6 +263,10 @@
+     Texture boot_;
+     Texture logo_;
+     std::unique_ptr<Library> library_;
++    GameCardSnapshot observedGameCard_;
++    Result gameCardMountError_ = 0;
++    Uint32 lastGameCardPoll_ = 0;
++    bool libraryRefreshQueued_ = false;
+     Coverflow coverflow_;
+     themes::Engine themes_;
+     std::optional<themes::Id> previewTheme_;
+@@ -3391,6 +3407,93 @@
+     }
+ 
+ 
++    std::string gameCardErrorText(const char* label, Result result) {
++        std::string text = localization::owned(label, preferences_.language);
++        if (R_FAILED(result)) {
++            char code[24]{};
++            std::snprintf(code, sizeof(code), " (0x%08X)", result);
++            text += code;
++        }
++        return text;
++    }
++
++    std::string gameCardStatus() {
++        if (observedGameCard_.state == GameCardState::Ready) {
++            char id[24]{};
++            std::snprintf(id, sizeof(id), " · %016llX",
++                          static_cast<unsigned long long>(observedGameCard_.titles.front()));
++            return localization::owned("Spielkarte erkannt", preferences_.language) + id;
++        }
++        if (observedGameCard_.state != GameCardState::Absent && R_FAILED(gameCardMountError_)) return gameCardErrorText("Spielkarten-Lesefehler", gameCardMountError_);
++        switch (observedGameCard_.state) {
++            case GameCardState::Absent: return "Keine Karte gemeldet";
++            case GameCardState::Unreadable:
++                return gameCardErrorText("Karte erkannt, Titel noch nicht lesbar", observedGameCard_.result);
++            default: return gameCardErrorText("Spielkartenstatus nicht verfügbar", observedGameCard_.result);
++        }
++    }
++
++    void observeGameCard(GameCardSnapshot card, bool initial = false) {
++        if (!initial && card == observedGameCard_) return;
++        const bool wasReady = observedGameCard_.state == GameCardState::Ready;
++        observedGameCard_ = std::move(card);
++        const auto state = observedGameCard_.state;
++        const auto first = observedGameCard_.titles.empty() ? 0 : observedGameCard_.titles.front();
++        native_home::logLifecycle("gamecard-status", "state=%u rc=0x%08X count=%zu first=%016llX",
++                                  static_cast<unsigned>(state), observedGameCard_.result,
++                                  observedGameCard_.titles.size(), static_cast<unsigned long long>(first));
++        if (state == GameCardState::Ready) {
++            gameCardMountError_ = 0;
++            if (!initial) notice("Spielkarte erkannt");
++        } else if (state == GameCardState::Absent && wasReady)
++            notice("Spielkarte entfernt.");
++        else if (state == GameCardState::Unreadable)
++            notice(gameCardStatus());
++    }
++
++    void pollGameCard(Uint32 now) {
++        // The library's indices can be replaced only when HOME owns the game selection.
++        const bool canRefresh = page_ == Page::Home && overlay_ == Overlay::None && !pendingGameHandoff_;
++        const bool showStatus = page_ == Page::System && systemPane_ == SystemInformationPane &&
++                                overlay_ == Overlay::None;
++        if ((!canRefresh && !showStatus) || (now - lastGameCardPoll_ < 1800 &&
++            (!canRefresh || !libraryRefreshQueued_ || now - lastGameCardPoll_ < 250))) return;
++        lastGameCardPoll_ = now;
++        if (R_FAILED(library_->error()) && library_->gameCard().state == GameCardState::Unknown) return;
++
++        observeGameCard(readGameCard());
++        if (!canRefresh) return;
++
++        const auto& loaded = library_->gameCard();
++        const bool resolved = observedGameCard_.state == GameCardState::Ready ||
++                              observedGameCard_.state == GameCardState::Absent;
++        const bool cardChanged = resolved && (loaded.state != observedGameCard_.state ||
++                                 loaded.titles != observedGameCard_.titles);
++        if (!libraryRefreshQueued_ && !cardChanged) return;
++        libraryRefreshQueued_ = false;
++        if (!resolved && loaded.state == GameCardState::Ready) return;
++
++        auto refreshed = std::make_unique<Library>(renderer_, observedGameCard_);
++        native_home::logLifecycle("gamecard-library", "games=%d rc=0x%08X", refreshed->count(), refreshed->error());
++        if (R_FAILED(refreshed->error()) || (!cardChanged && library_->sameTitles(*refreshed))) return;
++
++        const bool wasEmpty = library_->count() == 0;
++        const auto newlyInserted = std::ranges::find_if(observedGameCard_.titles, [&](u64 id) {
++            return std::ranges::find(loaded.titles, id) == loaded.titles.end();
++        });
++        const auto selectedId = newlyInserted == observedGameCard_.titles.end()
++            ? library_->idAt(selected_) : *newlyInserted;
++        const int index = refreshed->indexOf(selectedId);
++        selected_ = index >= 0 ? index : std::clamp(selected_, 0, std::max(0, refreshed->count() - 1));
++        library_ = std::move(refreshed);
++        if (row_ == 1 || (wasEmpty && newlyInserted != observedGameCard_.titles.end())) {
++            row_ = library_->count() ? 1 : 0;
++            column_ = row_ == 1 ? selected_ : 0;
++        }
++        controlCount_ = 0;
++        coverHits_ = {};
++    }
++
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+             "Controller Center", "Akku-Informationen", "Homebrew", "Systeminformationen"};
+@@ -3464,6 +3567,7 @@
+             infoLine("Betriebsmodus", appletGetOperationMode() == AppletOperationMode_Console ? "TV" : "Handheld", x, 233, 747);
+             infoLine("NEBULØX OS", "0.1.12 · Homebrew-Dashboard", x, 296, 747);
+             infoLine("Switch-Modell", premium::Unavailable, x, 359, 747);
++            infoLine("Spielkarte", gameCardStatus(), x, 422, 747);
+         }
+     }
+ 
+@@ -3964,12 +4068,36 @@
+         return true;
+     }
+ 
++    bool moveDesignShortcut(const Control& current, int dy) {
++        if (page_ != Page::Design || settingsPane_ != 0 || overlay_ != Overlay::None || previewTheme_)
++            return false;
++        int row = 0;
++        int column = 0;
++        if (dy > 0 && current.action == Action::Theme) {
++            row = 2;
++            column = current.column <= 3 ? 1 : 4;
++        } else if (dy < 0 && current.action == Action::Preference &&
++                   (current.parameter == 0 || current.parameter == 12)) {
++            row = 1;
++            column = current.parameter == 0 ? 1 : 4;
++        } else return false;
++        const auto end = controls_.begin() + controlCount_;
++        const auto target = std::find_if(controls_.begin(), end, [&](const Control& item) {
++            return item.row == row && item.column == column;
++        });
++        if (target == end) return false;
++        row_ = target->row;
++        column_ = target->column;
++        return true;
++    }
++
+     void moveSpatial(int dx, int dy) {
+         if ((!dx && !dy) || !controlCount_ || moveClockShortcut(dx, dy)) return;
+         const Control* current = nullptr;
+         for (size_t i = 0; i < controlCount_; ++i)
+             if (focus(controls_[i].row, controls_[i].column)) { current = &controls_[i]; break; }
+         if (!current) current = &controls_[0];
++        if (moveDesignShortcut(*current, dy)) return;
+         if (page_ == Page::Cheats && overlay_ == Overlay::None && cheatTab_ == 0 && !dy) {
+             if (dx > 0 && current->action == Action::RefreshCheats &&
+                 focusCheatControl(Action::CheatDisableAll)) return;

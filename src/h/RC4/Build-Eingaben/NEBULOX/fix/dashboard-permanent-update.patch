@@ -1,0 +1,102 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -38,6 +38,7 @@
+ #include "performance_fan.hpp"
+ #include "support_topics.hpp"
+ #include "support_install_worker.hpp"
++#include "home_update.hpp"
+ #include "theme_engine.hpp"
+ #include "theme_preview.hpp"
+ #include "theme_center_layout.hpp"
+@@ -80,7 +81,7 @@
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize, HomeUpdate };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+@@ -270,6 +271,7 @@
+                 }
+             } else if (!touchOwnsInput) control(pressed);
+             expansionTask_.poll();
++            pollUpdates(SDL_GetTicks64());
+             pollManagement();
+             pollSaveTransfer();
+             pollSupportInstallation();
+@@ -4459,7 +4461,7 @@
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::NetworkShield || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+                overlay_ == Overlay::SupportInstallConfirm || overlay_ == Overlay::CheatWorkflow || overlay_ == Overlay::ModManager ||
+-               overlay_ == Overlay::SaveTransfer;
++               overlay_ == Overlay::SaveTransfer || overlay_ == Overlay::HomeUpdate;
+     }
+
+     void showGlassDialog(Overlay overlay) {
+@@ -4941,6 +4943,7 @@
+         controlCount_ = 0;
+         if (overlay_ == Overlay::Credits) { creditsDialog(); return; }
+         if (overlay_ == Overlay::TvSize) { tvSizeDialog(); return; }
++        if (overlay_ == Overlay::HomeUpdate) { renderUpdateDialog(); return; }
+         if (overlay_ == Overlay::ModManager) { modManagerDialog(); return; }
+         if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+@@ -5999,6 +6002,7 @@
+     bool quickMenuAvailable() const { return page_ != Page::Apps && page_ != Page::AppInfo; }
+
+     void control(u64 pressed) {
++        if (overlay_ == Overlay::HomeUpdate && (pressed & HidNpadButton_B)) { updateBack(); return; }
+         if (removalBusy_ || gameDataBusy_) return;
+         if (overlay_ == Overlay::SaveTransfer && transferWorker_.busy()) {
+             if (pressed & HidNpadButton_B) transferBack();
+--- a/source/premium_data.hpp
++++ b/source/premium_data.hpp
+@@ -33,6 +33,8 @@
+     std::string musicTrack{};
+     std::string releaseRepo{};
+     std::string wifiProfile{};
++    bool autoUpdate = true;
++    std::string dismissedUpdate{};
+ };
+
+ Preferences loadPreferences();
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -1,6 +1,7 @@
+ #include "album_location.hpp"
+ #include "sd_paths.hpp"
+ #include "premium_data.hpp"
++#include "home_update_format.hpp"
+ #include "home_music.hpp"
+ #include "support_download.hpp"
+ #include "premium_format.hpp"
+@@ -148,6 +149,13 @@
+                         wifiLine.find_first_not_of("0123456789abcdef", 6) == std::string::npos)
+                         settings.wifiProfile = wifiLine.substr(6);
+                 }
++                int automatic = 1;
++                char dismissed[18]{};
++                if (fscanf(file.get(), " UPDATES1 %1d %17s", &automatic, dismissed) == 2 &&
++                    (automatic == 0 || automatic == 1)) {
++                    settings.autoUpdate = automatic == 1;
++                    if (home_update::version(dismissed)) settings.dismissedUpdate = dismissed;
++                }
+             }
+         }
+     }
+@@ -159,11 +167,12 @@
+     if (!nebulox::sd::ensureDirectory(paths.config)) return false;
+     FILE* file = fopen(paths.settingsPending, "w");
+     if (!file) return false;
+-    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\nMUSIC1 %d %d\n%s\nREPO1 %s\nWIFI1 %s\n",
++    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\nMUSIC1 %d %d\n%s\nREPO1 %s\nWIFI1 %s\nUPDATES1 %d %s\n",
+         s.theme, s.motion, s.reflections, s.analog, s.customBackground, s.transparency, s.intensity, s.rounding,
+         s.shadows, s.quickKey, s.backgroundPath.c_str(), s.glassEffects, s.coverSweep, s.shortcutPulse, s.effectLevel,
+         static_cast<int>(s.language), s.musicEnabled, s.musicVolume, s.musicTrack.c_str(),
+-        s.releaseRepo.c_str(), s.wifiProfile.c_str()) > 0;
++        s.releaseRepo.c_str(), s.wifiProfile.c_str(), s.autoUpdate,
++        s.dismissedUpdate.empty() ? "-" : s.dismissedUpdate.c_str()) > 0;
+     const bool closed = fclose(file) == 0;
+     if (!wrote || !closed) return false;
+     if (rename(paths.settingsPending, paths.settings) == 0) return true;

@@ -1,0 +1,37 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index f492132..5ff6deb 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1575,6 +1575,10 @@ private:
+         if (!reportPending_) cheatPage_ = std::min(cheatPage_, rows.empty() ? 0 : (rows.size() - 1) / 7);
+         const size_t first = cheatPage_ * 7;
+         const size_t end = std::min(rows.size(), first + 7);
++        if (cheats && overlay_ == Overlay::None && column_ == 0 && row_ >= 3) {
++            const auto focused = first + static_cast<size_t>(row_ - 3);
++            if (focused < end) cheatEntry_ = rows[focused];
++        }
+         if (rows.empty()) {
+             const auto empty = reportPending_ ? "Wird gelesen …" : !cheatQuery_.empty() ? "Keine Treffer"
+                 : !cheats && !codes ? report_.message : "Keine lokalen Einträge für diesen Titel.";
+@@ -2925,11 +2929,17 @@ private:
+             if (focus(controls_[i].row, controls_[i].column)) { current = &controls_[i]; break; }
+         if (!current) current = &controls_[0];
+         if (page_ == Page::Cheats && overlay_ == Overlay::None && cheatTab_ == 0 && !dy) {
+-            if (dx > 0 && current->action == Action::CheatEntry && current->parameter == cheatEntry_ &&
+-                (focusCheatControl(Action::ApplyCheat) || focusCheatControl(Action::CheatInstall) ||
+-                 focusCheatControl(Action::CheatStartup))) return;
++            const bool fromSearch = current->action == Action::Search && cheatEntry_ >= 0;
++            if (dx > 0 && (current->action == Action::CheatEntry || fromSearch)) {
++                if ((current->parameter == cheatEntry_ || fromSearch) &&
++                    (focusCheatControl(Action::ApplyCheat) || focusCheatControl(Action::CheatInstall) ||
++                     focusCheatControl(Action::CheatStartup))) return;
++                focusCheatControl(Action::RefreshCheats);
++                return;
++            }
+             if (dx < 0 && (current->action == Action::ApplyCheat || current->action == Action::CheatInstall ||
+-                           current->action == Action::CheatStartup) && focusCheatControl(Action::CheatEntry)) return;
++                           current->action == Action::CheatStartup || current->action == Action::RefreshCheats) &&
++                focusCheatControl(Action::CheatEntry)) return;
+         }
+         const auto center = [](SDL_Rect rect) { return SDL_Point{rect.x + rect.w / 2, rect.y + rect.h / 2}; };
+         const auto origin = center(current->box);

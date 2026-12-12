@@ -1,0 +1,130 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 3c47eac..a96170a 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -19,6 +19,7 @@
+ #include "premium_data.hpp"
+ #include "video_capture.hpp"
+ #include "home_session.hpp"
++#include "home_boot.hpp"
+ #include "homebrew_usb.hpp"
+ #include "network_settings.hpp"
+ #include "network_shield.hpp"
+@@ -5975,29 +5976,37 @@ private:
+ };
+ 
+ bool startDashboard() {
++    namespace boot = native_home::boot;
+     using native_home::logLifecycle;
+     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+     logLifecycle("sdl2-begin");
+     const int sdlRc = SDL_Init(SDL_INIT_VIDEO);
++    boot::native("graphics", "SDL_Init(SDL_INIT_VIDEO)", sdlRc, sdlRc >= 0);
+     logLifecycle("sdl2-result", "rc=%d", sdlRc);
+     if (sdlRc < 0) return false;
+ 
+     bool okay = false;
+     constexpr int imageFormats = IMG_INIT_JPG | IMG_INIT_PNG;
+     logLifecycle("sdl-image-begin");
+-    const bool imagesReady = (IMG_Init(imageFormats) & imageFormats) == imageFormats;
++    const int imageMask = IMG_Init(imageFormats);
++    const bool imagesReady = (imageMask & imageFormats) == imageFormats;
++    boot::native("graphics", "IMG_Init: JPG and PNG mask", imageMask, imagesReady);
+     logLifecycle("sdl-image-result", "ready=%u", static_cast<unsigned>(imagesReady));
+     logLifecycle("sdl-ttf-begin");
+-    const bool fontsReady = TTF_Init() == 0;
++    const int fontRc = TTF_Init();
++    const bool fontsReady = fontRc == 0;
++    boot::native("graphics", "TTF_Init", fontRc, fontsReady);
+     logLifecycle("sdl-ttf-result", "ready=%u", static_cast<unsigned>(fontsReady));
+     logLifecycle("font-service-begin");
+     const Result fontServiceRc = plInitialize(PlServiceType_User);
+     const bool fontService = R_SUCCEEDED(fontServiceRc);
++    boot::result("graphics", "plInitialize(pl:u)", fontServiceRc);
+     logLifecycle("font-service-result", "rc=0x%08X", fontServiceRc);
+     logLifecycle("romfs-mount-begin");
+     const Result romfsRc = romfsMountFromFsdev("sdmc:/ulaunch/bin/uMenu/romfs.bin", 0, "romfs");
+     const bool romfsReady = R_SUCCEEDED(romfsRc);
++    boot::result("assets", "romfsMountFromFsdev(uMenu/romfs.bin)", romfsRc);
+     logLifecycle("romfs-mount-result", "rc=0x%08X", romfsRc);
+     PlFontData font{};
+     bool sharedFontReady = false;
+@@ -6005,6 +6014,7 @@ bool startDashboard() {
+         logLifecycle("shared-font-begin");
+         const Result fontRc = plGetSharedFontByType(&font, PlSharedFontType_Standard);
+         sharedFontReady = R_SUCCEEDED(fontRc);
++        boot::result("graphics", "plGetSharedFontByType(Standard)", fontRc);
+         logLifecycle("shared-font-result", "rc=0x%08X", fontRc);
+     }
+     if (sharedFontReady) {
+@@ -6012,28 +6022,35 @@ bool startDashboard() {
+         using Renderer = std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)>;
+         logLifecycle("sdl-window-begin");
+         Window window(SDL_CreateWindow("NEBULOX OS", 0, 0, Width, Height, 0), SDL_DestroyWindow);
++        boot::native("graphics", "SDL_CreateWindow", window ? 0 : -1, static_cast<bool>(window));
+         logLifecycle("sdl-window-result", "ready=%u", static_cast<unsigned>(!!window));
+         if (window) {
+             logLifecycle("renderer-begin");
+             native_home::logMemory("renderer-begin");
+             Renderer renderer(SDL_CreateRenderer(window.get(), -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC),
+                               SDL_DestroyRenderer);
++            boot::native("graphics", "SDL_CreateRenderer", renderer ? 0 : -1, static_cast<bool>(renderer));
+             logLifecycle("renderer-result", "ready=%u", static_cast<unsigned>(!!renderer));
+             if (renderer) {
+                 logLifecycle("renderer-logical-size-begin");
+                 const int sizeRc = SDL_RenderSetLogicalSize(renderer.get(), Width, Height);
++                boot::native("graphics", "SDL_RenderSetLogicalSize", sizeRc, sizeRc == 0);
+                 logLifecycle("renderer-logical-size-result", "rc=%d", sizeRc);
+                 if (sizeRc == 0) {
+                     native_home::logMemory("sdl-renderer");
+                     logLifecycle("graphics-begin");
+                     Graphics graphics(renderer.get(), font.address, static_cast<int>(font.size));
+                     const bool graphicsReady = graphics.ready();
++                    boot::native("graphics", "Graphics::ready", graphicsReady ? 0 : -1, graphicsReady);
+                     logLifecycle("graphics-result", "ready=%u", static_cast<unsigned>(graphicsReady));
+                     if (graphicsReady) {
+                         logLifecycle("dashboard-create-begin");
+                         Dashboard dashboard(renderer.get(), graphics);
+                         logLifecycle("dashboard-created");
++                        boot::note("dashboard", "Dashboard constructed", boot::Outcome::Ok);
++                        boot::saveReport();
+                         okay = dashboard.run();
++                        if (!okay) boot::native("dashboard", "Dashboard::run", -1, false);
+                     }
+                 }
+             }
+@@ -6050,15 +6067,20 @@ bool startDashboard() {
+ } // namespace
+ 
+ int main() {
++    namespace boot = native_home::boot;
++    boot::note("runtime", "main entered");
++    boot::note("later-use", "NS, accounts, network and tools", boot::Outcome::Deferred);
+     native_home::logLifecycle("applet-start", "type=%u focus=%u",
+                               static_cast<unsigned>(appletGetAppletType()),
+                               static_cast<unsigned>(appletGetFocusState()));
+     native_home::logMemory("applet-start");
+     const Result session = native_home::initialize();
+     const bool rendererHeapReady = native_home::rendererHeapReady();
++    boot::native("heap", "rendererHeapReady", rendererHeapReady ? 0 : -1, rendererHeapReady);
+     native_home::logLifecycle("startup-prerequisites", "session-rc=0x%08X heap-ready=%u",
+                               session, static_cast<unsigned>(rendererHeapReady));
+     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
++    boot::note("input", "padConfigureInput: returned");
+     if (R_SUCCEEDED(session) && rendererHeapReady && startDashboard()) {
+         native_home::logLifecycle("dashboard-exit");
+         native_home::shutdown();
+@@ -6068,10 +6090,9 @@ int main() {
+     native_home::shutdown();
+ 
+     native_home::logMemory(rendererHeapReady ? "startup-failed" : "renderer-heap-too-small");
++    boot::saveReport();
+     consoleInit(nullptr);
+-    std::printf("NEBULOX HOME: Initialisierung fehlgeschlagen.\n"
+-                "Systemverbindung: 0x%08X\n"
+-                "Ausschalten und HOME-Ueberschreibung wie dokumentiert entfernen.\n", session);
++    boot::printFailure();
+     if (!rendererHeapReady) std::puts("Fuer den Grafiktest stehen weniger als 192 MiB Heap bereit.");
+     PadState pad{};
+     padInitializeDefault(&pad);

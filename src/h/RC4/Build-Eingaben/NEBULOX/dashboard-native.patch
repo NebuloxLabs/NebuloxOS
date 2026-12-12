@@ -1,0 +1,1495 @@
+diff --git a/source/library.cpp b/source/library.cpp
+index 8566542..735e5a4 100644
+--- a/source/library.cpp
++++ b/source/library.cpp
+@@ -121,6 +121,10 @@ void Library::load(Slot& slot, int index) {
+         NsApplicationControlSource_Storage, title.id, &buffer_, sizeof(buffer_), &size);
+     if (R_FAILED(rc) || size < sizeof(buffer_.nacp) || size > sizeof(buffer_)) return;
+ 
++    const auto& metadata = buffer_.nacp;
++    // Titles with startup account restrictions retain Horizon's user selector.
++    title.localProfileSelection = metadata.startup_user_account <= 1 &&
++                                  !metadata.required_network_service_license_on_launch;
+     NacpLanguageEntry* entry = nullptr;
+     if (R_SUCCEEDED(nacpGetLanguageEntry(&buffer_.nacp, &entry)) && entry) {
+         if (entry->name[0]) title.name.assign(entry->name, strnlen(entry->name, sizeof(entry->name)));
+diff --git a/source/library.hpp b/source/library.hpp
+index bba8e4e..944e47d 100644
+--- a/source/library.hpp
++++ b/source/library.hpp
+@@ -15,6 +15,7 @@ struct Title {
+     std::string publisher;
+     std::string version;
+     SDL_Texture* cover = nullptr;
++    bool localProfileSelection = false;
+     SDL_Color ambient{24, 102, 137, 255};
+ };
+ 
+diff --git a/source/main.cpp b/source/main.cpp
+index 5dd08ae..1522808 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -4,6 +4,9 @@
+ #include "management_worker.hpp"
+ #include "premium_data.hpp"
+ #include "video_capture.hpp"
++#include "home_session.hpp"
++#include "mission_config.hpp"
++#include "mission_status.hpp"
+ #include <span>
+ #include <utility>
+ 
+@@ -14,6 +17,8 @@
+ #include <ctime>
+ #include <memory>
+ #include <string>
++#include <string_view>
++#include <vector>
+ 
+ namespace {
+ constexpr const char* BootPath = "romfs:/boot.jpg";
+@@ -25,10 +30,12 @@ constexpr int Margin = 42;
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit };
++enum class Overlay { None, Quick, Exit, Users, Controllers };
++enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+-                    Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, Search, GameSection,
+-                    Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, Preference, Unsupported, Resume };
++                    Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, Search, GameSection,
++                    Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
++                    ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -45,11 +52,18 @@ constexpr std::array ManagementSections{Section::Overview, Section::Cheats, Sect
+ 
+ using Texture = std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)>;
+ 
++struct ProfileChoice {
++    AccountUid id{};
++    std::string name;
++    Texture avatar{nullptr, SDL_DestroyTexture};
++};
++
+ class Dashboard {
+ public:
+     Dashboard(SDL_Renderer* renderer, Graphics& graphics)
+         : renderer_(renderer), ui_(graphics), background_(nullptr, SDL_DestroyTexture),
+-          boot_(IMG_LoadTexture(renderer, BootPath), SDL_DestroyTexture),
++          boot_(native_home::returningFromGame() ? nullptr : IMG_LoadTexture(renderer, BootPath),
++                SDL_DestroyTexture),
+           logo_(nullptr, SDL_DestroyTexture), coverflow_(renderer) {
+         padInitializeDefault(&pad_);
+         preferences_ = premium::loadPreferences();
+@@ -57,15 +71,61 @@ public:
+     }
+ 
+     bool run() {
+-        if (!boot_) return false;
++        if (!boot_ && !native_home::returningFromGame()) return false;
++        native_home::logLifecycle(boot_ ? "splash-begin" : "game-return-wait-focus");
+         bootStart_ = SDL_GetTicks();
+ 
+         Uint64 lastFrame = SDL_GetPerformanceCounter();
+         const double frequency = static_cast<double>(SDL_GetPerformanceFrequency());
++        Uint32 lastBackendPoll = 0;
++        bool firstHomeFrame = true;
+         while (running_ && appletMainLoop()) {
+             const Uint64 frame = SDL_GetPerformanceCounter();
+             const float seconds = static_cast<float>((frame - lastFrame) / frequency);
+             lastFrame = frame;
++            const Uint32 tick = SDL_GetTicks();
++            if (tick - lastBackendPoll >= 100) {
++                lastBackendPoll = tick;
++                Result closeResult = 0;
++                if (native_home::takeCloseResult(closeResult)) {
++                    native_home::logLifecycle("game-close-result", "rc=0x%08X", closeResult);
++                    if (R_SUCCEEDED(closeResult)) {
++                        notice("Spiel geschlossen.");
++                    } else {
++                        char code[52]{};
++                        std::snprintf(code, sizeof(code), "Schließen fehlgeschlagen (0x%08X).", closeResult);
++                        notice(code);
++                    }
++                }
++                switch (native_home::pollEvent()) {
++                    case native_home::Event::Home:
++                        if (library_) show(Page::Home);
++                        break;
++                    case native_home::Event::Awake:
++                        native_home::logMemory("wake");
++                        break;
++                    case native_home::Event::PreviousLaunchFailed:
++                        notice("Der Systemdienst meldet einen fehlgeschlagenen Start.");
++                        break;
++                    case native_home::Event::SdEjected:
++                        running_ = false;
++                        continue;
++                    default: break;
++                }
++            }
++            if (!boot_ && !native_home::dashboardHasFocus()) {
++                if (recorder_.recording()) {
++                    recorder_.stop();
++                    native_home::logLifecycle("video-stop", "reason=focus-lost");
++                }
++                padUpdate(&pad_);
++                svcSleepThread(16'000'000);
++                continue;
++            }
++            if (!boot_ && !library_) {
++                native_home::logLifecycle("game-return-focus");
++                if (!prepareHome()) return false;
++            }
+             padUpdate(&pad_);
+             const u64 pressed = coverRepeat(padGetButtonsDown(&pad_) | stickPress());
+             SDL_Event event;
+@@ -79,21 +139,19 @@ public:
+             if (boot_) {
+                 if (drawBoot(pressed)) {
+                     boot_.reset();
+-                    if (!background_) background_.reset(IMG_LoadTexture(renderer_, BackgroundPath));
+-                    if (!background_) return false;
+-                    if (!logo_) logo_.reset(IMG_LoadTexture(renderer_, LogoPath));
+-                    if (!logo_) return false;
+-                    if (preferences_.customBackground && !preferences_.backgroundPath.empty() && !customBackground_)
+-                        customBackground_.reset(premium::localImage(renderer_, preferences_.backgroundPath));
+-                    if (!library_) {
+-                        library_ = std::make_unique<Library>(renderer_);
+-                        show(Page::Home);
+-                    }
++                    native_home::logLifecycle("splash-finished");
++                    if (!prepareHome()) return false;
+                 }
+                 continue;
+             }
+ 
++            if (firstHomeFrame) native_home::logLifecycle("first-home-frame-begin");
+             drawDashboard(seconds);
++            if (firstHomeFrame) {
++                native_home::logLifecycle("first-home-frame-ready");
++                native_home::logMemory("first-home-frame");
++                firstHomeFrame = false;
++            }
+             control(pressed);
+             pollManagement();
+         }
+@@ -101,6 +159,38 @@ public:
+     }
+ 
+ private:
++    bool prepareHome() {
++        if (!background_) {
++            native_home::logLifecycle("background-begin");
++            background_.reset(IMG_LoadTexture(renderer_, BackgroundPath));
++            native_home::logLifecycle("background-result", "ready=%u", static_cast<unsigned>(!!background_));
++        }
++        if (!background_) return false;
++        if (!logo_) {
++            native_home::logLifecycle("logo-begin");
++            logo_.reset(IMG_LoadTexture(renderer_, LogoPath));
++            native_home::logLifecycle("logo-result", "ready=%u", static_cast<unsigned>(!!logo_));
++        }
++        if (!logo_) return false;
++        if (preferences_.customBackground && !preferences_.backgroundPath.empty() && !customBackground_) {
++            native_home::logLifecycle("custom-background-begin");
++            customBackground_.reset(premium::localImage(renderer_, preferences_.backgroundPath));
++            native_home::logLifecycle("custom-background-result", "ready=%u", static_cast<unsigned>(!!customBackground_));
++        }
++        if (!library_) {
++            native_home::logLifecycle("library-begin");
++            library_ = std::make_unique<Library>(renderer_);
++            native_home::logLifecycle("library-result", "games=%d rc=0x%08X", library_->count(), library_->error());
++            show(Page::Home);
++            native_home::logLifecycle("dashboard-ready");
++            char libraryState[80]{};
++            std::snprintf(libraryState, sizeof(libraryState), "dashboard-ready games=%d library-rc=0x%08X",
++                          library_->count(), library_->error());
++            native_home::logMemory(libraryState);
++        }
++        return true;
++    }
++
+     SDL_Renderer* renderer_;
+     Graphics& ui_;
+     Texture background_;
+@@ -165,10 +255,25 @@ private:
+     Texture preview_{nullptr, SDL_DestroyTexture};
+     std::optional<size_t> videoDetails_;
+     Texture customBackground_{nullptr, SDL_DestroyTexture};
++    int dialogPreviousRow_ = 0;
++    int dialogPreviousColumn_ = 0;
++    u64 profileTitle_ = 0;
++    int profileCount_ = 0;
++    std::array<ProfileChoice, ACC_USER_LIST_SIZE> profiles_{};
++
+     int systemPane_ = 0;
++    ControllerTab controllerTab_ = ControllerTab::Status;
++    int missionPage_ = 0;
++    bool missionLoaded_ = false;
++    bool missionSaved_ = false;
++    mission_control::ModuleStatus missionStatus_;
++    mission_control::Config missionConfig_;
++    mission_control::Values missionDraft_;
+     int settingsPane_ = 0;
+     int cheatTab_ = 0;
+     Page cheatReturn_ = Page::Home;
++    int cheatGameIndex_ = 0;
++    u64 cheatTitle_ = 0;
+     int cheatEntry_ = -1;
+     size_t cheatPage_ = 0;
+     std::string cheatQuery_;
+@@ -572,12 +677,14 @@ private:
+                 }
+                 report_ = std::move(done->report);
+                 reportPending_ = false;
++                if (!report_.cheatNotice.empty()) notice(report_.cheatNotice);
+             }
+         }
+         if (!running_ || worker_.busy() || (page_ != Page::Cheats && !detailMotion_.ready())) return;
+-        const auto id = library_->idAt(selected_);
++        const int game = page_ == Page::Cheats ? cheatGameIndex_ : selected_;
++        const auto id = page_ == Page::Cheats ? cheatTitle_ : library_->idAt(game);
+         if (reportPending_) {
+-            const auto* title = library_->cached(selected_);
++            const auto* title = library_->cached(game);
+             worker_.start(section_, id, title ? title->version : "", reportRequest_);
+         } else if (page_ == Page::Detail && section_ == Section::Overview && statsTitle_ != id) {
+             statsTitle_ = id;
+@@ -599,12 +706,94 @@ private:
+         }
+     }
+ 
++    void clearProfiles() {
++        for (auto& profile : profiles_) profile = {};
++        profileCount_ = 0;
++        profileTitle_ = 0;
++    }
++
++    bool loadProfiles() {
++        clearProfiles();
++        if (R_FAILED(accountInitialize(AccountServiceType_System))) return false;
++        std::array<AccountUid, ACC_USER_LIST_SIZE> ids{};
++        s32 count = 0;
++        const Result rc = accountListAllUsers(ids.data(), ids.size(), &count);
++        if (R_SUCCEEDED(rc) && count >= 2 && count <= static_cast<s32>(ids.size())) {
++            std::vector<u8> jpeg;
++            for (s32 i = 0; i < count; ++i) {
++                AccountProfile profile{};
++                if (!accountUidIsValid(&ids[i]) || R_FAILED(accountGetProfile(&profile, ids[i]))) break;
++                AccountProfileBase data{};
++                const Result readProfile = accountProfileGet(&profile, nullptr, &data);
++                if (R_SUCCEEDED(readProfile)) {
++                    auto& card = profiles_[profileCount_++];
++                    card.id = ids[i];
++                    card.name.assign(data.nickname, std::find(std::begin(data.nickname), std::end(data.nickname), '\0'));
++                    if (card.name.empty()) card.name = "Profil " + std::to_string(i + 1);
++                    u32 size = 0;
++                    if (R_SUCCEEDED(accountProfileGetImageSize(&profile, &size)) && size && size <= 128 * 1024) {
++                        jpeg.resize(size);
++                        u32 loaded = 0;
++                        if (R_SUCCEEDED(accountProfileLoadImage(&profile, jpeg.data(), jpeg.size(), &loaded)) &&
++                            loaded && loaded <= jpeg.size()) {
++                            if (auto* pixels = SDL_RWFromConstMem(jpeg.data(), static_cast<int>(loaded)))
++                                card.avatar.reset(IMG_LoadTexture_RW(renderer_, pixels, 1));
++                        }
++                    }
++                }
++                accountProfileClose(&profile);
++                if (R_FAILED(readProfile)) break;
++            }
++        }
++        accountExit();
++        if (profileCount_ == count && count >= 2) return true;
++        clearProfiles();
++        return false;
++    }
++
++    void completeLaunch(Result result) {
++        launchError_ = result;
++        launchErrorTime_ = SDL_GetTicks();
++        if (R_SUCCEEDED(result)) {
++            native_home::logMemory("application-handoff");
++            running_ = false;
++        }
++    }
++
+     void launchSelected() {
+         if (selected_ < 0 || selected_ >= library_->count()) return;
+-        recorder_.finish();
+-        launchError_ = appletRequestLaunchApplication(library_->idAt(selected_), nullptr);
+-        launchErrorTime_ = SDL_GetTicks();
+-        if (R_SUCCEEDED(launchError_)) running_ = false;
++        const u64 title = library_->idAt(selected_);
++        const auto suspended = native_home::suspendedTitle();
++        if (suspended && suspended != title) {
++            notice("Schließe zuerst das pausierte Spiel im Schnellmenü.");
++            return;
++        }
++        if (suspended) {
++            completeLaunch(native_home::resumeGame());
++            return;
++        }
++        const auto* info = library_->cached(selected_);
++        if (info && info->localProfileSelection && loadProfiles()) {
++            profileTitle_ = title;
++            showGlassDialog(Overlay::Users);
++            return;
++        }
++        completeLaunch(native_home::launchGame(title));
++    }
++
++    void launchProfile(int index) {
++        if (overlay_ != Overlay::Users || index < 0 || index >= profileCount_) return;
++        const auto id = profiles_[index].id;
++        const auto title = profileTitle_;
++        closeOverlay();
++        completeLaunch(native_home::launchGame(title, id));
++    }
++
++    void launchWithSystemProfiles() {
++        if (overlay_ != Overlay::Users) return;
++        const auto title = profileTitle_;
++        closeOverlay();
++        completeLaunch(native_home::launchGame(title));
+     }
+ 
+     void infoLine(const std::string& label, const std::string& value, int x, int y, int width) {
+@@ -699,13 +888,29 @@ private:
+     }
+ 
+     void toggleVideo() {
+-        if (recorder_.recording()) recorder_.stop();
+-        else if (const char* error = recorder_.start(renderer_, SDL_GetTicks())) notice(error);
++        if (recorder_.recording()) {
++            recorder_.stop();
++            native_home::logLifecycle("video-stop", "reason=user");
++            return;
++        }
++        if (recorder_.busy()) {
++            notice("Video wird noch gespeichert.");
++            return;
++        }
++
++        native_home::logLifecycle("video-start-begin");
++        if (const char* error = recorder_.start(renderer_, SDL_GetTicks())) {
++            native_home::logLifecycle("video-start-failed", "%s", error);
++            notice(error);
++            return;
++        }
++        native_home::logMemory("video-started");
+     }
+ 
+     void pollVideo() {
+         const auto saved = recorder_.poll();
+         if (!saved) return;
++        native_home::logLifecycle("video-finished", "saved=%u", static_cast<unsigned>(saved->saved));
+         if (!saved->saved) {
+             notice(saved->path.empty() ? "Video konnte nicht gespeichert werden." : "Videodatei liegt als .avi.part auf der microSD.");
+             return;
+@@ -784,12 +989,43 @@ private:
+             return;
+         }
+         cheatReturn_ = page_ == Page::Detail ? Page::Detail : Page::Home;
++        cheatGameIndex_ = selected_;
++        cheatTitle_ = library_->idAt(cheatGameIndex_);
+         show(Page::Cheats);
+         cheatTab_ = 0;
+         cheatQuery_.clear();
+         chooseCheatTab(0);
+     }
+ 
++    void changeCheatGame(bool next) {
++        const int count = library_->count();
++        if (cheatReturn_ != Page::Home || count < 2) return;
++        cheatGameIndex_ = (cheatGameIndex_ + (next ? 1 : count - 1)) % count;
++        cheatTitle_ = library_->idAt(cheatGameIndex_);
++        cheatQuery_.clear();
++        chooseCheatTab(cheatTab_);
++    }
++
++    const shared_cheats::Entry* cheatState(int index) const {
++        if (cheatTab_ != 0 || !report_.cheatView || report_.cheatView->title != cheatTitle_ ||
++            index < 0 || static_cast<size_t>(index) >= report_.cheatView->entries.size()) return nullptr;
++        return &report_.cheatView->entries[index];
++    }
++
++    bool canApplyCheat(const shared_cheats::Entry* entry) const {
++        return entry && entry->liveEnabled.has_value() && report_.cheatView->settingsWritable &&
++               !worker_.busy() && !reportPending_;
++    }
++
++    void applySelectedCheat() {
++        const auto* entry = cheatState(cheatEntry_);
++        if (!canApplyCheat(entry)) return;
++        const auto process = report_.cheatView->process;
++        reportPending_ = true;
++        worker_.start(Section::Cheats, cheatTitle_, {}, ++reportRequest_,
++                      shared_cheats::Change{cheatTitle_, process, *entry, !*entry->liveEnabled});
++    }
++
+     void chooseCheatTab(int tab) {
+         cheatTab_ = tab;
+         openManagement(tab == 1 ? Section::Mods : (tab == 0 ? Section::Cheats : Section::Overview));
+@@ -812,7 +1048,7 @@ private:
+ 
+     void cheatsView() {
+         viewTitle("Cheat Manager");
+-        const auto* title = library_->cached(selected_);
++        const auto* title = library_->cached(cheatGameIndex_);
+         if (title && title->cover) ui_.roundedImage(title->cover, {42, 81, 106, 106}, 12);
+         if (title) {
+             ui_.label(title->name, 170, 99, 26, White, 570);
+@@ -821,13 +1057,22 @@ private:
+         ui_.panel({765, 81, 465, 108});
+         ui_.label("Cheats aktivieren", 784, 98, 18, White, 246);
+         ui_.label("Während des Spiels anwenden", 784, 144, 18, White, 246);
+-        ui_.label("Nicht verfügbar", 1042, 99, 16, Muted, 170);
+-        ui_.label("Nicht verfügbar", 1042, 145, 16, Muted, 170);
++        const auto* liveView = report_.cheatView && report_.cheatView->title == cheatTitle_
++            ? &*report_.cheatView : nullptr;
++        const bool verified = liveView && !liveView->build.empty();
++        ui_.label(verified ? "Build bestätigt" : "Build unbestätigt", 1042, 99, 16, verified ? Cyan : Muted, 170);
++        ui_.label(verified ? "Wenn Code geladen" : "Lesemodus", 1042, 145, 16, Muted, 170);
++        char tid[24]{};
++        std::snprintf(tid, sizeof(tid), "%016llX", static_cast<unsigned long long>(cheatTitle_));
++        const std::string identity = std::string(tid) + (verified ? "  ·  " + liveView->build : "");
++        ui_.label(identity, 170, 168, 15, Muted, 574);
+         ui_.line(784, 134, 1212, 134, {34, 81, 92, 146});
+ 
+         constexpr const char* tabs[]{"Cheats", "Mods", "Codes", "Favoriten"};
+         for (int i = 0; i < 4; ++i)
+             refButton({42 + 165 * i, 205, 152, 48}, tabs[i], Action::CheatTab, 1, i, -1, i, cheatTab_ == i);
++        if (cheatReturn_ == Page::Home && library_->count() > 1)
++            ui_.label("L / R  Spiel wählen", 773, 222, 17, Muted, 440);
+         ui_.panel({42, 271, 602, 385});
+         ui_.panel({662, 271, 568, 385});
+         button({56, 283, 574, 41}, cheatQuery_.empty() ? "Cheats suchen…" : cheatQuery_, Action::Search, 2, 0);
+@@ -847,6 +1092,8 @@ private:
+                 const int top = box.y + 10;
+                 ui_.roundedRect({71, top, 16, 16}, active ? Cyan : InactiveIcon, 4);
+                 ui_.roundedRect({72, top + 1, 14, 14}, {11, 23, 40, 255}, 3);
++                if (const auto* state = cheatState(index); state && state->liveEnabled.value_or(false))
++                    ui_.roundedRect({75, top + 4, 8, 8}, Cyan, 2);
+             }
+             ui_.label(report_.entries[index].title, box.x + 47, box.y + 3, 18, White, box.w - 58);
+             add(box, Action::CheatEntry, row, 0, index);
+@@ -858,9 +1105,16 @@ private:
+         else ui_.label("Eintrag auswählen", 688, 298, 26, White, 512);
+         ui_.label("Beschreibung: nicht hinterlegt", 688, 379, 18, White, 512);
+         if (valid) ui_.label(report_.entries[cheatEntry_].detail, 688, 418, 18, Cyan, 510);
+-        ui_.label("Status: lesend · Aktivität und Kompatibilität ungeprüft", 688, 455, 16, Muted, 515);
+-        ui_.label("Autor / Version: nicht hinterlegt", 688, 484, 16, Muted, 515);
+-        refButton({688, 518, 515, 51}, "Cheat anwenden", Action::Unsupported, 11, 1);
++        const auto* state = cheatState(cheatEntry_);
++        const char* liveStatus = state && state->liveEnabled ? (*state->liveEnabled ? "Live · EIN" : "Live · AUS")
++            : verified ? "Live · Code nicht eindeutig geladen" : "Live · Build-ID unbestätigt";
++        const char* savedStatus = state && state->savedEnabled
++            ? (*state->savedEnabled ? "Gespeichert · EIN" : "Gespeichert · AUS") : "Gespeichert · kein Eintrag";
++        ui_.label(liveStatus, 688, 455, 16, Muted, 515);
++        ui_.label(savedStatus, 688, 484, 16, Muted, 515);
++        if (canApplyCheat(state))
++            refButton({688, 518, 515, 51}, *state->liveEnabled ? "Cheat ausschalten" : "Cheat einschalten", Action::ApplyCheat, 11, 1);
++        else ui_.label(reportPending_ ? "Cheat-Zustand wird geprüft …" : report_.message, 688, 533, 16, Muted, 510);
+         refButton({688, 579, 515, 51}, "Als Favorit speichern", Action::Unsupported, 12, 1);
+     }
+ 
+@@ -897,9 +1151,198 @@ private:
+         if (value) ui_.roundedRect({box.x, box.y, static_cast<int>(box.w * std::clamp(*value, 0.0f, 1.0f)), box.h}, {72, 171, 186, 235});
+     }
+ 
++    void refreshMissionCenter() {
++        missionStatus_ = mission_control::inspectModule();
++        missionConfig_ = mission_control::readConfig(mission_control::ConfigPath);
++        missionDraft_ = missionConfig_.values;
++        missionLoaded_ = true;
++    }
++
++    bool missionConfigEditable() const {
++        return missionStatus_.installation == mission_control::Installation::Release0161 &&
++               missionConfig_.state != mission_control::ConfigState::Unreadable;
++    }
++
++    void missionStatusView(int x) {
++        using mission_control::Installation;
++        const char* module = "Datei nicht lesbar";
++        switch (missionStatus_.installation) {
++            case Installation::Absent: module = "Nicht installiert"; break;
++            case Installation::Release0161: module = "Offizielles Release 0.16.1 auf microSD"; break;
++            case Installation::Other: module = "Vorhanden · Version nicht erkannt"; break;
++            case Installation::Unreadable: break;
++        }
++        infoLine("MissionControl", module, x, 177, 747);
++        infoLine("Autostart-Datei", missionStatus_.startupFlag ? "Vorhanden" : "Nicht gefunden", x, 236, 747);
++        std::string process = missionStatus_.pid ? "Erkannt · PID " + std::to_string(missionStatus_.pid) : "Nicht bestätigt";
++        if (missionStatus_.processResult) {
++            char code[16]{};
++            std::snprintf(code, sizeof(code), " (0x%08X)", missionStatus_.processResult);
++            process += code;
++        }
++        infoLine("Systemprozess", process, x, 295, 747);
++        refButton({x, 371, 320, 54}, "Controller öffnen", Action::PairController, 2, 1, 1);
++        refButton({x + 333, 371, 318, 54}, "SD-Status neu einlesen", Action::MissionRefresh, 2, 2);
++        infoLine("Aktuelle Eingabe", padIsConnected(&pad_) ? "Verbunden" : "Nicht verbunden", x, 446, 747);
++        infoLine("Analog-Navigation", preferences_.analog ? "An" : "Aus", x, 508, 747);
++        ui_.label("Kopplung und Spielerreihenfolge im Nintendo-Systemdialog.", x, 588, 17, Muted, 747);
++    }
++
++    void missionSettingsView(int x) {
++        using mission_control::Options;
++        using mission_control::ValueKind;
++        constexpr int perPage = 5;
++        const int begin = missionPage_ * perPage;
++        const int end = std::min(begin + perPage, static_cast<int>(Options.size()));
++        const bool editable = missionConfigEditable();
++        for (int index = begin; index < end; ++index) {
++            const auto& option = Options[index];
++            const auto& data = missionDraft_[index];
++            const auto value = !mission_control::validValue(option, data) ? "Ungültiger Wert" :
++                option.kind == ValueKind::Toggle ? (data.front() == 't' || data.front() == 'T' ? "Ein" : "Aus") :
++                data.empty() ? "Systemstandard" : data;
++            const SDL_Rect item{x, 166 + (index - begin) * 61, 747, 53};
++            if (editable) tile(item, option.label, value, Action::MissionEdit, 2 + index - begin, 1, index);
++            else {
++                ui_.panel(item);
++                ui_.label(option.label, item.x + 12, item.y + 15, 17, White, 450);
++                ui_.label(value, item.x + 476, item.y + 15, 16, Muted, 257);
++            }
++        }
++        if (missionPage_ > 0) refButton({x, 476, 220, 46}, "Vorherige", Action::MissionPage, 8, 1, -1, -1);
++        if (end < static_cast<int>(Options.size()))
++            refButton({x + 232, 476, 220, 46}, "Nächste", Action::MissionPage, 8, 2, -1, 1);
++        if (editable && missionDraft_ != missionConfig_.values)
++            refButton({x + 464, 476, 283, 46}, "Änderungen speichern", Action::MissionSave, 8, 3);
++        const char* status = "MissionControl liest die Einstellungen beim Neustart.";
++        if (!editable) status = missionConfig_.state == mission_control::ConfigState::Unreadable
++            ? "Die Konfigurationsdatei ist nicht lesbar." : "Bearbeitung für das erkannte Original-Release 0.16.1 verfügbar.";
++        else if (missionSaved_) status = "Gespeichert · Neustart erforderlich.";
++        ui_.label(status, x, 543, 17, Muted, 747);
++        ui_.label("Ein neuer Adaptername oder eine neue Adresse kann eine erneute Kopplung erfordern.", x, 579, 16, Muted, 747);
++    }
++
++    void controllerModels(int x) {
++        struct Group { const char* label; const char* first; const char* second; };
++        constexpr Group groups[]{
++            {"Nintendo", "Wii-Fernbedienung, Wii U Pro", "Wii Balance Board (experimentell)"},
++            {"Sony", "DualShock 3, DualShock 4", "DualSense, DualSense Edge"},
++            {"Microsoft", "Xbox One S/X (Bluetooth Classic)", "Xbox Elite Wireless Series 2"},
++            {"8BitDo", "SN30 Pro Xbox Cloud, ZERO", "Ultimate 2.4G Wireless"},
++            {"GameSir", "G3s, G4s, G7 Pro", "T1s, T2a"},
++            {"SteelSeries", "Free, Nimbus", "Stratus Duo, Stratus XL"},
++            {"PowerA und Hori", "Moga Hero, Moga Pro, Moga Pro 2", "Hori Onyx"},
++            {"Razer und Mad Catz", "Raiju Tournament, Ultimate, Serval", "C.T.R.L.R, L.Y.N.X 3"},
++            {"Weitere Modelle", "Nvidia Shield 2017, Ouya, Xiaomi Mi", "Gamestick, Gembox, iCade, g910"},
++            {"Weitere Hersteller", "Ipega, Mocute, Amazon Fire TV", "AtGames, Atari, Hyperkin, SCUF"},
++        };
++        for (int i = 0; i < static_cast<int>(std::size(groups)); ++i) {
++            const auto& group = groups[i];
++            const SDL_Rect card{x + i % 2 * 377, 164 + i / 2 * 82, 365, 74};
++            ui_.panel(card);
++            ui_.label(group.label, card.x + 10, card.y + 5, 17, White, 343);
++            ui_.label(group.first, card.x + 10, card.y + 28, 16, Muted, 343);
++            ui_.label(group.second, card.x + 10, card.y + 49, 16, Muted, 343);
++        }
++        ui_.label("Exakte Varianten und Kopplungshinweise findest du in der offiziellen Geräteliste.", x, 593, 16, Muted, 747);
++    }
++
++    void controllerCenter(int x) {
++        if (!missionLoaded_) refreshMissionCenter();
++        constexpr const char* tabs[]{"Status", "Einstellungen", "Kopplung", "Modelle", "Credits"};
++        for (int i = 0; i < static_cast<int>(std::size(tabs)); ++i)
++            refButton({x + i * 149, 97, 141, 46}, tabs[i], Action::ControllerTab, 1, i + 1,
++                      -1, i, static_cast<int>(controllerTab_) == i);
++        switch (controllerTab_) {
++            case ControllerTab::Status:
++                missionStatusView(x);
++                break;
++            case ControllerTab::Config:
++                missionSettingsView(x);
++                break;
++            case ControllerTab::Help:
++                infoLine("DualShock 3", "USB anschließen, beim Blinken trennen, PS drücken.", x, 170, 747);
++                infoLine("DualShock 4", "PS und SHARE gleichzeitig halten.", x, 225, 747);
++                infoLine("DualSense / Edge", "PS und Create gleichzeitig halten.", x, 280, 747);
++                infoLine("Xbox One / Elite 2", "Sync-Taste halten · Bluetooth-Classic-Modelle.", x, 335, 747);
++                infoLine("Wii / Wii U", "Rote SYNC-Taste drücken.", x, 390, 747);
++                ui_.label("Weitere Modelle und genaue Varianten stehen in der offiziellen Geräteliste.", x, 452, 16, Muted, 747);
++                refButton({x, 494, 320, 52}, "Controller öffnen", Action::PairController, 2, 1, 1);
++                ui_.label("Bei unterstützten Modellen verbinden sich gekoppelte Controller danach erneut.", x, 571, 16, Muted, 747);
++                break;
++            case ControllerTab::Models:
++                controllerModels(x);
++                break;
++            case ControllerTab::Credits:
++                ui_.label("MissionControl – Bluetooth Controller Support", x, 183, 23, White, 745);
++                ui_.label("Developed by ndeadly and contributors.", x, 235, 19, Muted, 745);
++                ui_.label("Licensed under GNU GPL v2.0.", x, 274, 19, Muted, 745);
++                ui_.label("https://github.com/ndeadly/MissionControl", x, 321, 19, Cyan, 745);
++                ui_.label("Das Modul läuft als eigener Atmosphère-Systemprozess.", x, 396, 18, Muted, 745);
++                break;
++        }
++    }
++
++    void editMissionOption(int index) {
++        if (!missionConfigEditable() || index < 0 ||
++            static_cast<std::size_t>(index) >= mission_control::Options.size()) return;
++        const auto& option = mission_control::Options[index];
++        auto& value = missionDraft_[index];
++        using mission_control::ValueKind;
++        if (option.kind == ValueKind::Toggle) {
++            value = mission_control::validValue(option, value) && (value.front() == 't' || value.front() == 'T')
++                ? "false" : "true";
++            return;
++        }
++        SwkbdConfig keyboard{};
++        const Result created = swkbdCreate(&keyboard, 0);
++        if (R_FAILED(created)) { showActionFailure("Tastatur öffnen", created); return; }
++        swkbdConfigMakePresetDefault(&keyboard);
++        swkbdConfigSetHeaderText(&keyboard, option.label);
++        if (option.kind == ValueKind::Number) {
++            swkbdConfigSetType(&keyboard, SwkbdType_NumPad);
++            swkbdConfigSetStringLenMax(&keyboard, 3);
++            const std::string limits = "Gültiger Bereich " + std::to_string(option.min) + "–" + std::to_string(option.max);
++            swkbdConfigSetGuideText(&keyboard, limits.c_str());
++        } else if (option.kind == ValueKind::HostAddress) {
++            swkbdConfigSetStringLenMax(&keyboard, 17);
++            swkbdConfigSetGuideText(&keyboard, "XX:XX:XX:XX:XX:XX oder leer");
++        } else {
++            swkbdConfigSetStringLenMax(&keyboard, 31);
++        }
++        if (mission_control::validValue(option, value)) swkbdConfigSetInitialText(&keyboard, value.c_str());
++        char edited[128]{};
++        const Result result = swkbdShow(&keyboard, edited, sizeof(edited));
++        swkbdClose(&keyboard);
++        if (R_FAILED(result)) return;
++        if (!mission_control::validValue(option, edited)) { notice("Wert liegt außerhalb des gültigen Formats."); return; }
++        value = edited;
++    }
++
++    void saveMissionOptions() {
++        if (!missionConfigEditable()) return;
++        using mission_control::SaveResult;
++        switch (mission_control::writeConfig(mission_control::ConfigPath, missionConfig_, missionDraft_)) {
++            case SaveResult::Saved:
++                missionConfig_ = mission_control::readConfig(mission_control::ConfigPath);
++                missionDraft_ = missionConfig_.values;
++                missionSaved_ = true;
++                row_ = 1;
++                column_ = 2;
++                controlCount_ = 0;
++                notice("MissionControl-Einstellungen gespeichert. Neustart erforderlich.");
++                break;
++            case SaveResult::Unchanged: break;
++            case SaveResult::Invalid: notice("MissionControl-Konfiguration enthält ungültige Werte."); break;
++            case SaveResult::Conflict: notice("SD-Datei wurde geändert. Bitte Status und Konfiguration neu einlesen."); break;
++            case SaveResult::IoError: notice("MissionControl-Konfiguration konnte nicht gespeichert werden."); break;
++            case SaveResult::RestoreNeeded: notice("Originaldatei liegt als missioncontrol.ini.nebulox.bak.N auf der SD."); break;
++        }
++    }
++
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+-            "Netzwerk", "Controller", "Akku-Informationen", "Systeminformationen"};
++            "Netzwerk", "Controller Center", "Akku-Informationen", "Systeminformationen"};
+         viewTitle("Systemtools");
+         sidebar(panes, systemPane_, {38, 84, 385, 566});
+         const int x = 458;
+@@ -961,6 +1404,10 @@ private:
+         }
+ 
+         ui_.panel({441, 84, 787, 566});
++        if (systemPane_ == 5) {
++            controllerCenter(x);
++            return;
++        }
+         ui_.label(panes[systemPane_], x, 102, 26, White, 748);
+         if (systemPane_ == 1) {
+             infoLine("CPU", hz(metrics_.cpu), x, 170, 747);
+@@ -978,11 +1425,7 @@ private:
+             track({x, 370, 747, 12}, metrics_.sdTotal ? std::optional<float>(static_cast<float>(used) / metrics_.sdTotal) : std::nullopt);
+             refButton({x, 430, 249, 55}, "Dateimanager", Action::Files, 1, 1, 6);
+         } else if (systemPane_ == 4) networkRows(x, 170);
+-        else if (systemPane_ == 5) {
+-            infoLine("Steuergerät", padIsConnected(&pad_) ? "Verbunden" : "Nicht verbunden", x, 170, 747);
+-            infoLine("Analog-Navigation", preferences_.analog ? "An" : "Aus", x, 233, 747);
+-            infoLine("Vibration", premium::Unavailable, x, 296, 747);
+-        } else if (systemPane_ == 6) {
++        else if (systemPane_ == 6) {
+             infoLine("Akkustand", metrics_.battery < 0 ? premium::Unavailable : batteryText(), x, 170, 747);
+             infoLine("Ladegerät", metrics_.charger < 0 ? premium::Unavailable :
+                      (metrics_.charger == PsmChargerType_Unconnected ? "Nicht verbunden" : "Verbunden"), x, 233, 747);
+@@ -1099,16 +1542,76 @@ private:
+         noticeTick_ = SDL_GetTicks();
+     }
+ 
++    void finishDashboardRecording() {
++        if (!recorder_.busy()) return;
++        recorder_.finish();
++        pollVideo();
++    }
++
++    void showActionFailure(const char* label, Result rc) {
++        char message[96]{};
++        std::snprintf(message, sizeof(message), "%s fehlgeschlagen (0x%08X).", label, rc);
++        notice(message);
++    }
++
++    void requestPower(native_home::PowerAction action, const char* label) {
++        finishDashboardRecording();
++        const Result rc = native_home::requestPower(action);
++        if (R_FAILED(rc)) showActionFailure(label, rc);
++    }
++
++    static bool hasFileHeader(const char* path, long offset, std::string_view magic, long maxSize = 0) {
++        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), std::fclose);
++        if (!file) return false;
++        if (maxSize) {
++            if (std::fseek(file.get(), 0, SEEK_END) != 0) return false;
++            const long size = std::ftell(file.get());
++            if (size <= offset || size > maxSize) return false;
++        }
++        std::array<char, 4> header{};
++        return std::fseek(file.get(), offset, SEEK_SET) == 0 &&
++               std::fread(header.data(), 1, header.size(), file.get()) == header.size() &&
++               std::string_view(header.data(), header.size()) == magic;
++    }
++
++    void openHekateTool() {
++        constexpr char tool[] = "sdmc:/switch/reboot_to_payload.nro";
++        if (!hasFileHeader(tool, 0x10, "NRO0")) {
++            notice("Atmosphère-Tool fehlt: switch/reboot_to_payload.nro");
++            return;
++        }
++        if (!hasFileHeader("sdmc:/atmosphere/reboot_payload.bin", 0x118, "ICTC", 0x24000)) {
++            notice("Kein gültiger Hekate-Payload unter atmosphere/reboot_payload.bin.");
++            return;
++        }
++        finishDashboardRecording();
++        const Result rc = native_home::launchHomebrew(tool);
++        native_home::logLifecycle("hekate-tool-dispatch", "rc=0x%08X", rc);
++        if (R_SUCCEEDED(rc)) running_ = false;
++        else showActionFailure("Hekate-Tool starten", rc);
++    }
++
++    void pairController(bool systemMenu) {
++        HidLaControllerSupportArg args{};
++        hidLaCreateControllerSupportArg(&args);
++        native_home::logLifecycle("controller-pair-begin", "system-menu=%u", static_cast<unsigned>(systemMenu));
++        const Result rc = hidLaShowControllerSupportForSystem(nullptr, &args, systemMenu);
++        native_home::logLifecycle("controller-pair-result", "rc=0x%08X", rc);
++        if (R_FAILED(rc) && R_VALUE(rc) != MAKERESULT(Module_Libnx, LibnxError_LibAppletBadExit))
++            showActionFailure("Controller-Kopplung", rc);
++    }
++
+     void power() {
+         viewTitle("Power-Menü");
+         ui_.texture(logo_.get(), {486, 101, 308, 53}, &Wordmark);
+         ui_.panel({338, 180, 604, 395});
+         constexpr const char* names[]{"Standby", "Neustart", "Zurück zu Hekate", "Ausschalten"};
+         constexpr int icons[]{11, 12, 0, 5};
++        constexpr Action actions[]{Action::Standby, Action::Restart, Action::Hekate, Action::Shutdown};
+         for (int i = 0; i < 4; ++i)
+-            refButton({365, 204 + i * 83, 550, 68}, names[i], Action::Unsupported, 1 + i, 0, icons[i]);
+-        ui_.centered(premium::Unavailable, {359, 528, 562, 35}, 16, Muted);
+-        refButton({464, 605, 352, 49}, "Zum Homebrew-Menü", Action::Quit, 5, 0);
++            refButton({365, 204 + i * 83, 550, 68}, names[i], actions[i], 1 + i, 0, icons[i]);
++        ui_.centered("Hekate-Neustart im Atmosphère-Tool mit Minus bestätigen", {359, 528, 562, 35}, 16, Muted);
++        refButton({464, 605, 352, 49}, "Zurück zu HOME", Action::Home, 5, 0);
+     }
+ 
+     void updateMetrics() {
+@@ -1209,11 +1712,124 @@ private:
+             const int score = forward + 4 * sideways;
+             if (score < bestScore) { bestScore = score; best = &candidate; }
+         }
+-        if (best) { row_ = best->row; column_ = best->column; }
++        if (best) {
++            row_ = best->row;
++            column_ = best->column;
++            if (best->action == Action::Pane || best->action == Action::ControllerTab) execute(*best);
++        }
++    }
++
++    bool glassDialogOpen() const {
++        return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers;
++    }
++
++    void showGlassDialog(Overlay overlay) {
++        dialogPreviousRow_ = row_;
++        dialogPreviousColumn_ = column_;
++        showOverlay(overlay);
++        controlCount_ = 0;
++    }
++
++    void profileDialog() {
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 170});
++        ui_.panel({100, 69, 1080, 582});
++        const auto* title = library_->cached(selected_);
++        if (title && title->cover) ui_.roundedImage(title->cover, {135, 103, 68, 68}, 10);
++        const int textX = title && title->cover ? 224 : 135;
++        ui_.label("Benutzer auswählen", textX, 102, 34, White, 860);
++        if (title) ui_.label(title->name, textX, 146, 20, Muted, 860);
++        ui_.line(135, 190, 1145, 190, uiColor(glass::Divider));
++
++        constexpr int perRow = 4;
++        constexpr int pitch = 224;
++        const int firstY = profileCount_ <= perRow ? 263 : 215;
++        for (int i = 0; i < profileCount_; ++i) {
++            const int gridRow = i / perRow;
++            const int gridColumn = i % perRow;
++            const int rowCount = std::min(perRow, profileCount_ - gridRow * perRow);
++            const SDL_Rect card{640 - (rowCount * pitch - 14) / 2 + gridColumn * pitch,
++                                firstY + gridRow * 159, 210, 142};
++            const bool selected = focus(gridRow, gridColumn);
++            ui_.panel(card, selected);
++            const SDL_Rect avatar{card.x + 63, card.y + 12, 84, 84};
++            if (profiles_[i].avatar) ui_.roundedImage(profiles_[i].avatar.get(), avatar, 16);
++            else {
++                ui_.roundedRect(avatar, {21, 58, 79, 230});
++                ui_.centered(std::to_string(i + 1), avatar, 37, selected ? Cyan : White);
++            }
++            ui_.centered(profiles_[i].name, {card.x + 10, card.y + 101, 190, 31}, 20, selected ? Cyan : White);
++            add(card, Action::SelectProfile, gridRow, gridColumn, i);
++        }
++        ui_.line(135, 545, 1145, 545, uiColor(glass::Divider));
++        ui_.label("A  Auswählen     B  Zurück", 135, 574, 18, Muted, 487);
++        refButton({753, 566, 392, 55}, "Nintendo-Benutzerauswahl öffnen", Action::SystemProfiles, 2, 0);
++    }
++
++    void controllerDialog() {
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 170});
++        ui_.panel({138, 87, 1004, 550});
++        mark(1, 172, 121, Cyan);
++        ui_.label("Controller", 220, 111, 36, White, 846);
++        ui_.label("Verbundene Eingabegeräte", 221, 155, 18, Muted, 820);
++        ui_.line(171, 199, 1109, 199, uiColor(glass::Divider));
++
++        int connected = 0;
++        for (int i = 0; i < 9; ++i) {
++            const auto id = i == 0 ? HidNpadIdType_Handheld : static_cast<HidNpadIdType>(i - 1);
++            const auto styles = hidGetNpadStyleSet(id);
++            if (!styles) continue;
++            using ReadState = size_t (*)(HidNpadIdType, HidNpadCommonState*, size_t);
++            ReadState readState = nullptr;
++            const char* type = nullptr;
++            if (styles & HidNpadStyleTag_NpadHandheld) {
++                readState = hidGetNpadStatesHandheld;
++                type = "Joy-Con an der Konsole";
++            } else if (styles & HidNpadStyleTag_NpadJoyDual) {
++                readState = hidGetNpadStatesJoyDual;
++                type = "Joy-Con-Paar";
++            } else if (styles & HidNpadStyleTag_NpadJoyLeft) {
++                readState = hidGetNpadStatesJoyLeft;
++                type = "Joy-Con links";
++            } else if (styles & HidNpadStyleTag_NpadJoyRight) {
++                readState = hidGetNpadStatesJoyRight;
++                type = "Joy-Con rechts";
++            } else if (styles & HidNpadStyleTag_NpadFullKey) {
++                readState = hidGetNpadStatesFullKey;
++                type = "Controller im Pro-Layout";
++            }
++            HidNpadCommonState state{};
++            if (!readState || readState(id, &state, 1) == 0 || !(state.attributes & HidNpadAttribute_IsConnected))
++                continue;
++
++            const SDL_Rect card{171 + connected % 3 * 315, 219 + connected / 3 * 94, 302, 80};
++            ++connected;
++            ui_.panel(card);
++            mark(1, card.x + 14, card.y + 23, Cyan);
++            ui_.label(type, card.x + 54, card.y + 11, 18, White, 233);
++            const std::string slot = i == 0 ? "Handheld" : "Spieler " + std::to_string(i);
++            ui_.label(slot, card.x + 54, card.y + 46, 17, Muted, 123);
++            HidPowerInfo power{};
++            hidGetNpadPowerInfoSingle(id, &power);
++            if (power.is_powered || power.is_charging) {
++                const auto level = std::min(power.battery_level, 4u);
++                for (unsigned bar = 0; bar < 4; ++bar)
++                    ui_.roundedRect({card.x + 213 + static_cast<int>(bar) * 15, card.y + 52, 10, 8},
++                                    bar < level ? Cyan : uiColor(glass::Divider));
++            }
++        }
++        if (!connected)
++            ui_.label("Keine Eingabegeräte in dieser HOME-Sitzung erkannt.", 171, 274, 23, Muted, 938);
++
++        ui_.line(171, 512, 1109, 512, uiColor(glass::Divider));
++        refButton({171, 540, 332, 58}, "Koppeln / Reihenfolge", Action::GripOrder, 0, 0, 1);
++        refButton({518, 540, 370, 58}, "Nintendo-Controlleroptionen", Action::SystemControllers, 0, 1);
++        refButton({903, 540, 206, 58}, "Zurück", Action::Cancel, 0, 2);
+     }
+ 
+     void modal() {
+         controlCount_ = 0;
++        if (overlay_ == Overlay::Users) { profileDialog(); return; }
++        if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+         if (overlay_ == Overlay::Quick) {
+             const float progress = flow::smooth(quickProgress_);
+             const int x = 1280 - static_cast<int>(545 * progress);
+@@ -1240,7 +1856,7 @@ private:
+             constexpr int icons[]{14, 9, 4, 6, 7, 1, 13, 5};
+             for (int i = 0; i < 8; ++i) {
+                 const SDL_Rect box{x + 13, 155 + i * 63, 227, 57};
+-                if (i == 0) tile(box, names[i], premium::Unavailable, actions[i], i, 0);
++                if (i == 0) tile(box, names[i], native_home::suspendedTitle() ? "Pausiertes Spiel" : "Kein pausiertes Spiel", actions[i], i, 0);
+                 else refButton(box, names[i], actions[i], i, 0, icons[i], params[i]);
+             }
+             return;
+@@ -1248,18 +1864,14 @@ private:
+ 
+         ui_.rect({0, 0, Width, Height}, {0, 6, 10, 179});
+         ui_.panel({382, 211, 516, 270});
+-        ui_.label("Dashboard beenden?", 406, 235, 34, White, 468);
+-        ui_.label("Zurück zum Homebrew-Menü.", 406, 302, 22, Muted, 452);
++        ui_.label("Pausiertes Spiel schließen?", 406, 235, 34, White, 468);
++        ui_.label("Nicht gespeicherter Fortschritt kann verloren gehen.", 406, 302, 22, Muted, 452);
+         button({406, 371, 222, 56}, "Abbrechen", Action::Cancel, 0, 0);
+         button({648, 371, 222, 56}, "Beenden", Action::Quit, 0, 1);
+     }
+ 
+     void drawDashboard(float seconds) {
+         pollVideo();
+-        if (recorder_.recording()) {
+-            const auto focus = appletGetFocusState();
+-            if (focus == AppletFocusState_OutOfFocus || focus == AppletFocusState_Background) recorder_.stop();
+-        }
+         updateMetrics();
+         if (overlay_ == Overlay::Quick) {
+             const float step = std::min(seconds, 0.066f) * 4;
+@@ -1295,8 +1907,9 @@ private:
+         veil.a = page_ == Page::Power ? 25 : 44;
+         ui_.rect({0, 0, Width, Height}, veil);
+         if (page_ == Page::Home || page_ == Page::Detail || page_ == Page::Cheats) {
+-            coverflow_.update(*library_, selected_, seconds);
+-            if (library_->count() > 0) coverflow_.background(library_->cached(selected_), seconds);
++            const int game = page_ == Page::Cheats ? cheatGameIndex_ : selected_;
++            coverflow_.update(*library_, game, seconds);
++            if (library_->count() > 0) coverflow_.background(library_->cached(game), seconds);
+         }
+         if (page_ == Page::Detail) {
+             const auto shade = static_cast<Uint8>(105 * detailMotion_.pose().lift);
+@@ -1305,7 +1918,8 @@ private:
+         if (page_ == Page::Home || page_ == Page::Files || page_ == Page::Gallery || page_ == Page::AppInfo) header();
+         else if (page_ != Page::Power) status(1038, 27);
+         const bool homeActive = page_ == Page::Home && overlay_ == Overlay::None;
+-        selectionLights_.update(homeActive ? library_->idAt(selected_) : 0, homeActive && coverFocused(),
++        const bool homeHasSelection = homeActive && selected_ >= 0 && selected_ < library_->count();
++        selectionLights_.update(homeHasSelection ? library_->idAt(selected_) : 0, homeHasSelection && coverFocused(),
+                                 seconds, preferences_.coverSweep, preferences_.shortcutPulse);
+         if (page_ != Page::Apps || overlay_ != Overlay::None) appNameFocus_.reset();
+         if (page_ == Page::Detail) viewTitle("Spieldetails");
+@@ -1327,8 +1941,9 @@ private:
+         if (quickMenuAvailable())
+             ui_.label(preferences_.quickKey ? "ZL + ZR  Schnellmenü" : "+  Schnellmenü", 996, 674, 18, Muted, 231);
+         const bool recording = recorder_.recording();
+-        ui_.label(recording ? "− Aufnahme beenden" : (recorder_.busy() ? "Speichert Video …" : "− Video aufnehmen"),
+-                  795, 674, 18, recording ? SDL_Color{255, 150, 145, 255} : Muted, 193);
++        const char* videoLabel = recorder_.busy() ? "Video wird gespeichert" : "− Video aufnehmen";
++        if (recording) videoLabel = "− Aufnahme beenden";
++        ui_.label(videoLabel, 795, 674, 18, recording ? SDL_Color{255, 150, 145, 255} : Muted, 193);
+         if (R_FAILED(launchError_) && SDL_GetTicks() - launchErrorTime_ < 5500 &&
+             (page_ == Page::Home || page_ == Page::Detail)) {
+             char status[80]{};
+@@ -1357,6 +1972,7 @@ private:
+     }
+ 
+     void show(Page page) {
++        if (glassDialogOpen()) closeOverlay();
+         if (page == Page::Detail) {
+             if (page_ != Page::Detail) openManagement(Section::Overview);
+             detailMotion_.open();
+@@ -1366,8 +1982,10 @@ private:
+         }
+         page_ = page;
+         overlay_ = Overlay::None;
+-        row_ = page == Page::System ? 0 : 1;
+-        column_ = page == Page::Home ? selected_ : (page == Page::System ? 1 : 0);
++        row_ = 1;
++        if (page == Page::Design) row_ = settingsPane_ + 1;
++        else if (page == Page::System) row_ = systemPane_ + 1;
++        column_ = page == Page::Home ? selected_ : 0;
+         if (page == Page::Home && library_->count() == 0) {
+             row_ = 0;
+             column_ = 0;
+@@ -1385,8 +2003,18 @@ private:
+     }
+ 
+     void closeOverlay() {
++        if (glassDialogOpen()) {
++            if (overlay_ == Overlay::Users) clearProfiles();
++            overlay_ = Overlay::None;
++            row_ = dialogPreviousRow_;
++            column_ = dialogPreviousColumn_;
++            controlCount_ = 0;
++            return;
++        }
+         overlay_ = Overlay::None;
+         row_ = page_ == Page::Home && library_->count() == 0 ? 0 : 1;
++        if (page_ == Page::Design) row_ = settingsPane_ + 1;
++        else if (page_ == Page::System) row_ = systemPane_ + 1;
+         column_ = page_ == Page::Home && library_->count() > 0 ? selected_ : 0;
+     }
+ 
+@@ -1415,11 +2043,8 @@ private:
+             case Action::Apps: openApps(); break;
+             case Action::AppInfo: appSelected_ = item.parameter; show(Page::AppInfo); break;
+             case Action::LaunchApp: {
+-                if (!envHasNextLoad()) { notice(premium::Unavailable); break; }
+-                recorder_.finish();
+                 const auto& path = apps_[appSelected_].path;
+-                const auto args = "\"" + path + "\"";
+-                const Result rc = envSetNextLoad(path.c_str(), args.c_str());
++                const Result rc = native_home::launchHomebrew(path);
+                 if (R_SUCCEEDED(rc)) running_ = false;
+                 else {
+                     char code[28]{};
+@@ -1431,6 +2056,7 @@ private:
+             case Action::Cheats: openCheats(); break;
+             case Action::CheatTab: chooseCheatTab(item.parameter); break;
+             case Action::CheatEntry: cheatEntry_ = item.parameter; break;
++            case Action::ApplyCheat: applySelectedCheat(); break;
+             case Action::Search: cheatSearch(); break;
+             case Action::GameSection:
+                 if (library_->count()) { show(Page::Detail); openManagement(static_cast<Section>(item.parameter)); }
+@@ -1462,13 +2088,54 @@ private:
+             case Action::Parent: filePath_.resize(std::max<size_t>(6, filePath_.find_last_of('/'))); refreshFiles(); break;
+             case Action::Scroll: scroll(item.parameter); break;
+             case Action::Reload: appsScanned_ = false; openApps(); break;
+-            case Action::Pane:
+-                if (page_ == Page::System) systemPane_ = item.parameter;
+-                else settingsPane_ = item.parameter;
++            case Action::Pane: {
++                auto& activePane = page_ == Page::System ? systemPane_ : settingsPane_;
++                if (activePane != item.parameter) {
++                    activePane = item.parameter;
++                    controlCount_ = 0;
++                }
+                 break;
++            }
+             case Action::Theme: preferences_.theme = item.parameter; savePreferences(); break;
+             case Action::Preference: editPreference(item.parameter); break;
+-            case Action::Resume: notice("Kein fortsetzbarer Spielkontext in diesem NRO verfügbar."); break;
++            case Action::Resume: {
++                if (!native_home::suspendedTitle()) { notice("Kein pausiertes Spiel."); break; }
++                const Result rc = native_home::resumeGame();
++                if (R_SUCCEEDED(rc)) running_ = false;
++                else {
++                    char code[52]{};
++                    std::snprintf(code, sizeof(code), "Fortsetzen fehlgeschlagen (0x%08X).", rc);
++                    notice(code);
++                }
++                break;
++            }
++            case Action::Standby: requestPower(native_home::PowerAction::Standby, "Standby"); break;
++            case Action::Restart: requestPower(native_home::PowerAction::Restart, "Neustart"); break;
++            case Action::Shutdown: requestPower(native_home::PowerAction::Shutdown, "Ausschalten"); break;
++            case Action::Hekate: openHekateTool(); break;
++            case Action::PairController: showGlassDialog(Overlay::Controllers); break;
++            case Action::GripOrder: pairController(false); break;
++            case Action::SystemControllers: pairController(true); break;
++            case Action::SelectProfile: launchProfile(item.parameter); break;
++            case Action::SystemProfiles: launchWithSystemProfiles(); break;
++            case Action::ControllerTab:
++                if (controllerTab_ != static_cast<ControllerTab>(item.parameter)) {
++                    controllerTab_ = static_cast<ControllerTab>(item.parameter);
++                    controlCount_ = 0;
++                }
++                break;
++            case Action::MissionEdit: editMissionOption(item.parameter); break;
++            case Action::MissionSave: saveMissionOptions(); break;
++            case Action::MissionPage:
++                missionPage_ += item.parameter;
++                row_ = 1;
++                column_ = 2;
++                controlCount_ = 0;
++                break;
++            case Action::MissionRefresh:
++                refreshMissionCenter();
++                notice("MissionControl-Status und Konfiguration neu eingelesen.");
++                break;
+             case Action::Unsupported: notice(premium::Unavailable); break;
+             case Action::Replay:
+                 recorder_.stop();
+@@ -1478,8 +2145,21 @@ private:
+                 break;
+             case Action::Cancel: closeOverlay(); break;
+             case Action::Quit:
+-                if (overlay_ == Overlay::Exit) running_ = false;
+-                else showOverlay(Overlay::Exit);
++                if (!native_home::suspendedTitle()) {
++                    notice("Kein pausiertes Spiel.");
++                } else if (overlay_ != Overlay::Exit) {
++                    showOverlay(Overlay::Exit);
++                } else {
++                    const Result rc = native_home::requestCloseGame();
++                    closeOverlay();
++                    if (R_FAILED(rc)) {
++                        char code[52]{};
++                        std::snprintf(code, sizeof(code), "Schließen fehlgeschlagen (0x%08X).", rc);
++                        notice(code);
++                    } else {
++                        notice("Spiel wird geschlossen …");
++                    }
++                }
+                 break;
+         }
+     }
+@@ -1508,16 +2188,27 @@ private:
+     }
+ 
+     void move(int dx, int dy) {
+-        if (spatialPage()) { moveSpatial(dx, dy); return; }
++        if (spatialPage() || glassDialogOpen()) { moveSpatial(dx, dy); return; }
++        const bool home = page_ == Page::Home && overlay_ == Overlay::None;
++        if (home && row_ == 1 && dy > 0) {
++            row_ = 3;
++            column_ = 0;
++            return;
++        }
++        if (home && row_ == 3 && dy < 0 && library_->count() > 0) {
++            row_ = 1;
++            column_ = selected_;
++            return;
++        }
+         if (dy) {
+             int next = row_ + dy;
+             // The empty home view skips its game tiles and retains the footer action.
+-            if (page_ == Page::Home && overlay_ == Overlay::None && next == 1 && library_->count() == 0) next += dy;
++            if (home && next == 1 && library_->count() == 0) next += dy;
+             if (rowExists(next)) {
+                 row_ = next;
+-                column_ = page_ == Page::Home && overlay_ == Overlay::None && row_ == 1 ? selected_ : 0;
++                column_ = home && row_ == 1 ? selected_ : 0;
+             }
+-        } else if (page_ == Page::Home && overlay_ == Overlay::None) {
++        } else if (home) {
+             if (row_ == 2 && dx > 0) {
+                 row_ = 3;
+                 column_ = 0;
+@@ -1529,7 +2220,7 @@ private:
+             }
+         }
+         column_ = std::clamp(column_ + dx, 0, maxColumn(row_));
+-        if (page_ == Page::Home && overlay_ == Overlay::None && row_ == 1) selected_ = column_;
++        if (home && row_ == 1) selected_ = column_;
+     }
+ 
+     bool quickMenuAvailable() const { return page_ != Page::Apps && page_ != Page::AppInfo; }
+@@ -1554,14 +2245,16 @@ private:
+             else if (page_ == Page::Cheats) show(cheatReturn_);
+             else if (page_ == Page::AppInfo) openApps();
+             else if (page_ == Page::Files && choosingBackground_) { choosingBackground_ = false; show(Page::Design); }
+-            else if (page_ == Page::Home) showOverlay(Overlay::Exit);
+-            else show(Page::Home);
++            else if (page_ != Page::Home) show(Page::Home);
+         } else if (pressed & HidNpadButton_Minus) {
+             toggleVideo();
+         } else if (quick) {
+             if (overlay_ == Overlay::None) showOverlay(Overlay::Quick);
+             else if (overlay_ == Overlay::Quick) quickOpening_ = false;
+             else closeOverlay();
++        } else if (page_ == Page::Cheats && cheatReturn_ == Page::Home &&
++                   overlay_ == Overlay::None && (pressed & (HidNpadButton_L | HidNpadButton_R))) {
++            changeCheatGame((pressed & HidNpadButton_R) != 0);
+         } else if (page_ == Page::Detail && section_ != Section::Overview &&
+                    overlay_ == Overlay::None && (pressed & (HidNpadButton_L | HidNpadButton_R))) {
+             changeReportPage((pressed & HidNpadButton_R) != 0);
+@@ -1626,30 +2319,66 @@ private:
+ };
+ 
+ bool startDashboard() {
++    using native_home::logLifecycle;
+     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+-    if (SDL_Init(SDL_INIT_VIDEO) < 0) return false;
++    logLifecycle("sdl2-begin");
++    const int sdlRc = SDL_Init(SDL_INIT_VIDEO);
++    logLifecycle("sdl2-result", "rc=%d", sdlRc);
++    if (sdlRc < 0) return false;
+ 
+     bool okay = false;
+     constexpr int imageFormats = IMG_INIT_JPG | IMG_INIT_PNG;
++    logLifecycle("sdl-image-begin");
+     const bool imagesReady = (IMG_Init(imageFormats) & imageFormats) == imageFormats;
++    logLifecycle("sdl-image-result", "ready=%u", static_cast<unsigned>(imagesReady));
++    logLifecycle("sdl-ttf-begin");
+     const bool fontsReady = TTF_Init() == 0;
+-    const bool fontService = R_SUCCEEDED(plInitialize(PlServiceType_User));
+-    const bool romfsReady = R_SUCCEEDED(romfsInit());
++    logLifecycle("sdl-ttf-result", "ready=%u", static_cast<unsigned>(fontsReady));
++    logLifecycle("font-service-begin");
++    const Result fontServiceRc = plInitialize(PlServiceType_User);
++    const bool fontService = R_SUCCEEDED(fontServiceRc);
++    logLifecycle("font-service-result", "rc=0x%08X", fontServiceRc);
++    logLifecycle("romfs-mount-begin");
++    const Result romfsRc = romfsMountFromFsdev("sdmc:/ulaunch/bin/uMenu/romfs.bin", 0, "romfs");
++    const bool romfsReady = R_SUCCEEDED(romfsRc);
++    logLifecycle("romfs-mount-result", "rc=0x%08X", romfsRc);
+     PlFontData font{};
+-    if (imagesReady && fontsReady && fontService && romfsReady &&
+-        R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard))) {
++    bool sharedFontReady = false;
++    if (imagesReady && fontsReady && fontService && romfsReady) {
++        logLifecycle("shared-font-begin");
++        const Result fontRc = plGetSharedFontByType(&font, PlSharedFontType_Standard);
++        sharedFontReady = R_SUCCEEDED(fontRc);
++        logLifecycle("shared-font-result", "rc=0x%08X", fontRc);
++    }
++    if (sharedFontReady) {
+         using Window = std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)>;
+         using Renderer = std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)>;
++        logLifecycle("sdl-window-begin");
+         Window window(SDL_CreateWindow("NEBULOX OS", 0, 0, Width, Height, 0), SDL_DestroyWindow);
++        logLifecycle("sdl-window-result", "ready=%u", static_cast<unsigned>(!!window));
+         if (window) {
++            logLifecycle("renderer-begin");
++            native_home::logMemory("renderer-begin");
+             Renderer renderer(SDL_CreateRenderer(window.get(), -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC),
+                               SDL_DestroyRenderer);
+-            if (renderer && SDL_RenderSetLogicalSize(renderer.get(), Width, Height) == 0) {
+-                Graphics graphics(renderer.get(), font.address, static_cast<int>(font.size));
+-                if (graphics.ready()) {
+-                    Dashboard dashboard(renderer.get(), graphics);
+-                    okay = dashboard.run();
++            logLifecycle("renderer-result", "ready=%u", static_cast<unsigned>(!!renderer));
++            if (renderer) {
++                logLifecycle("renderer-logical-size-begin");
++                const int sizeRc = SDL_RenderSetLogicalSize(renderer.get(), Width, Height);
++                logLifecycle("renderer-logical-size-result", "rc=%d", sizeRc);
++                if (sizeRc == 0) {
++                    native_home::logMemory("sdl-renderer");
++                    logLifecycle("graphics-begin");
++                    Graphics graphics(renderer.get(), font.address, static_cast<int>(font.size));
++                    const bool graphicsReady = graphics.ready();
++                    logLifecycle("graphics-result", "ready=%u", static_cast<unsigned>(graphicsReady));
++                    if (graphicsReady) {
++                        logLifecycle("dashboard-create-begin");
++                        Dashboard dashboard(renderer.get(), graphics);
++                        logLifecycle("dashboard-created");
++                        okay = dashboard.run();
++                    }
+                 }
+             }
+         }
+@@ -1665,17 +2394,33 @@ bool startDashboard() {
+ } // namespace
+ 
+ int main() {
++    native_home::logLifecycle("applet-start", "type=%u focus=%u",
++                              static_cast<unsigned>(appletGetAppletType()),
++                              static_cast<unsigned>(appletGetFocusState()));
++    native_home::logMemory("applet-start");
++    const Result session = native_home::initialize();
++    const bool rendererHeapReady = native_home::rendererHeapReady();
++    native_home::logLifecycle("startup-prerequisites", "session-rc=0x%08X heap-ready=%u",
++                              session, static_cast<unsigned>(rendererHeapReady));
+     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+-    if (startDashboard()) return 0;
++    if (R_SUCCEEDED(session) && rendererHeapReady && startDashboard()) {
++        native_home::logLifecycle("dashboard-exit");
++        native_home::shutdown();
++        return 0;
++    }
++    native_home::logLifecycle("startup-failed");
++    native_home::shutdown();
+ 
++    native_home::logMemory(rendererHeapReady ? "startup-failed" : "renderer-heap-too-small");
+     consoleInit(nullptr);
+-    std::puts("NEBULOX OS: Das Dashboard konnte nicht initialisiert werden.\n"
+-              "Mit + zum Homebrew-Menue zurueckkehren.");
++    std::printf("NEBULOX HOME: Initialisierung fehlgeschlagen.\n"
++                "Systemverbindung: 0x%08X\n"
++                "Ausschalten und HOME-Ueberschreibung wie dokumentiert entfernen.\n", session);
++    if (!rendererHeapReady) std::puts("Fuer den Grafiktest stehen weniger als 192 MiB Heap bereit.");
+     PadState pad{};
+     padInitializeDefault(&pad);
+     while (appletMainLoop()) {
+         padUpdate(&pad);
+-        if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
+         consoleUpdate(nullptr);
+     }
+     consoleExit(nullptr);
+diff --git a/source/management.cpp b/source/management.cpp
+index c889461..4cc3701 100644
+--- a/source/management.cpp
++++ b/source/management.cpp
+@@ -16,8 +16,6 @@ namespace management {
+ namespace {
+ constexpr size_t MaxResults = 96;
+ constexpr size_t MaxDirectoryEntries = 160;
+-constexpr size_t MaxCheatFiles = 20;
+-constexpr size_t MaxCheatBytes = 96 * 1024;
+ constexpr std::string_view Atmosphere = "/atmosphere/contents/";
+ 
+ std::string hex(u64 value) {
+@@ -151,50 +149,15 @@ const char* unavailable(Section section) {
+     return "";
+ }
+ 
+-Report cheats(std::uint64_t application, std::string_view sdRoot) {
++Report cheats(std::uint64_t application) {
+     Report report;
+-    const std::string path = std::string(sdRoot) + std::string(Atmosphere) + hex(application) + "/cheats";
+-    const auto folder = readDirectory(path);
+-    report.limited = folder.limited;
+-    size_t files = 0;
+-    bool readError = folder.failed;
+-    for (const auto& entry : folder.entries) {
+-        const auto build = cheatBuild(entry.name);
+-        if (entry.directory || build.empty()) continue;
+-        if (++files > MaxCheatFiles || report.entries.size() >= MaxResults) {
+-            report.limited = true;
+-            break;
+-        }
+-        std::unique_ptr<FILE, decltype(&fclose)> file(fopen((path + "/" + entry.name).c_str(), "rb"), fclose);
+-        if (!file) {
+-            readError = true;
+-            add(report, entry.name, "Datei nicht lesbar");
+-            continue;
+-        }
+-        std::string data(std::min<std::uint64_t>(entry.size, MaxCheatBytes), '\0');
+-        const size_t read = fread(data.data(), 1, data.size(), file.get());
+-        const bool clipped = read < entry.size;
+-        report.limited |= clipped;
+-        readError |= ferror(file.get()) != 0;
+-        std::string_view lines(data.data(), read);
+-        bool found = false;
+-        while (!lines.empty() && report.entries.size() < MaxResults) {
+-            const auto newline = lines.find('\n');
+-            if (newline == std::string_view::npos && clipped) break;
+-            const auto heading = cheatHeading(lines.substr(0, newline));
+-            if (!heading.empty()) {
+-                found = true;
+-                add(report, std::string(heading.substr(0, 512)), "Build-ID " + std::string(build));
+-            }
+-            if (newline == std::string_view::npos) break;
+-            lines.remove_prefix(newline + 1);
+-        }
+-        if (!lines.empty() && report.entries.size() >= MaxResults) report.limited = true;
+-        if (!found) add(report, entry.name, "Keine lesbaren Cheat-Überschriften");
+-    }
+-    if (readError) report.message = "SD-Zugriff teilweise nicht möglich.";
+-    else if (!files) report.message = "Keine Build-ID-Dateien für diesen Titel gefunden.";
+-    else report.message = "Die Build-ID der installierten Spielversion ist hier ungeprüft.";
++    auto view = shared_cheats::load(application);
++    report.message = view.message;
++    report.limited = view.limited;
++    report.entries.reserve(view.entries.size());
++    for (const auto& entry : view.entries)
++        report.entries.push_back({entry.name, "Build-ID " + entry.build});
++    report.cheatView = std::move(view);
+     return report;
+ }
+ 
+diff --git a/source/management.hpp b/source/management.hpp
+index 80fc26a..d6d061e 100644
+--- a/source/management.hpp
++++ b/source/management.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "shared_cheats.hpp"
++
+ #include <cstdint>
+ #include <optional>
+ #include <string>
+@@ -24,11 +26,13 @@ struct Report {
+     std::vector<Entry> entries;
+     bool limited = false;
+     std::optional<ContentSummary> content;
++    std::optional<shared_cheats::View> cheatView;
++    std::string cheatNotice;
+ };
+ 
+ const char* title(Section section);
+ const char* unavailable(Section section);
+-Report cheats(std::uint64_t application, std::string_view sdRoot = "sdmc:");
++Report cheats(std::uint64_t application);
+ Report updates(std::uint64_t application, const std::string& displayVersion, std::string_view sdRoot = "sdmc:");
+ Report saves(std::uint64_t application);
+ Report contents(std::uint64_t application);
+diff --git a/source/management_worker.cpp b/source/management_worker.cpp
+index 8900f24..decd038 100644
+--- a/source/management_worker.cpp
++++ b/source/management_worker.cpp
+@@ -13,13 +13,15 @@ void Worker::join() {
+     running_ = false;
+ }
+ 
+-void Worker::start(Section section, std::uint64_t application, std::string installedVersion, unsigned request) {
++void Worker::start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
++                   std::optional<shared_cheats::Change> change) {
+     if (active_) return;
+     active_ = true;
+     done_.store(false, std::memory_order_relaxed);
+     section_ = section;
+     application_ = application;
+     installedVersion_ = std::move(installedVersion);
++    cheatChange_ = std::move(change);
+     result_ = {request, {}};
+ 
+     Result rc = threadCreate(&thread_, run, this, nullptr, 0x20000, 0x2C, -2);
+@@ -40,7 +42,13 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+ void Worker::run(void* context) {
+     auto& worker = *static_cast<Worker*>(context);
+     switch (worker.section_) {
+-        case Section::Cheats: worker.result_.report = cheats(worker.application_); break;
++        case Section::Cheats: {
++            std::string notice;
++            if (worker.cheatChange_) notice = shared_cheats::apply(*worker.cheatChange_);
++            worker.result_.report = cheats(worker.application_);
++            worker.result_.report.cheatNotice = std::move(notice);
++            break;
++        }
+         case Section::Updates: worker.result_.report = updates(worker.application_, worker.installedVersion_); break;
+         case Section::Saves: worker.result_.report = saves(worker.application_); break;
+         case Section::Contents: worker.result_.report = contents(worker.application_); break;
+diff --git a/source/management_worker.hpp b/source/management_worker.hpp
+index 4e7a74a..e31fd4c 100644
+--- a/source/management_worker.hpp
++++ b/source/management_worker.hpp
+@@ -20,7 +20,8 @@ public:
+     Worker& operator=(const Worker&) = delete;
+ 
+     bool busy() const { return active_; }
+-    void start(Section section, std::uint64_t application, std::string installedVersion, unsigned request);
++    void start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
++               std::optional<shared_cheats::Change> change = {});
+     std::optional<Completion> poll();
+ 
+ private:
+@@ -31,6 +32,7 @@ private:
+     Section section_ = Section::Overview;
+     std::uint64_t application_ = 0;
+     std::string installedVersion_;
++    std::optional<shared_cheats::Change> cheatChange_;
+     Completion result_;
+ 
+     static void run(void* context);
+diff --git a/source/premium_data.cpp b/source/premium_data.cpp
+index 494780a..c435b4b 100644
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -17,9 +17,9 @@
+ 
+ namespace premium {
+ namespace {
+-constexpr const char* Settings = "sdmc:/config/NEBULOX_OS/settings";
+-constexpr const char* Pending = "sdmc:/config/NEBULOX_OS/settings.tmp";
+-constexpr const char* Backup = "sdmc:/config/NEBULOX_OS/settings.bak";
++constexpr const char* Settings = "sdmc:/config/NEBULOX_HOME_TEST/settings";
++constexpr const char* Pending = "sdmc:/config/NEBULOX_HOME_TEST/settings.tmp";
++constexpr const char* Backup = "sdmc:/config/NEBULOX_HOME_TEST/settings.bak";
+ using Stream = std::unique_ptr<FILE, decltype(&fclose)>;
+ 
+ std::string lower(std::string text) {
+@@ -112,7 +112,7 @@ Preferences loadPreferences() {
+ 
+ bool savePreferences(const Preferences& s) {
+     mkdir("sdmc:/config", 0777);
+-    mkdir("sdmc:/config/NEBULOX_OS", 0777);
++    mkdir("sdmc:/config/NEBULOX_HOME_TEST", 0777);
+     FILE* file = fopen(Pending, "w");
+     if (!file) return false;
+     const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\n",

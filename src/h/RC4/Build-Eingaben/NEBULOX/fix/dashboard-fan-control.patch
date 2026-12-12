@@ -1,0 +1,290 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 732c71f..e1866c4 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -44,7 +44,7 @@ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overvi
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+-                    ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, UsbFileTransfer,
++                    ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+                     SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
+ 
+ struct Control {
+@@ -113,6 +113,7 @@ public:
+                         if (library_ && !moduleInstaller_.busy()) show(Page::Home);
+                         break;
+                     case native_home::Event::Awake:
++                        if (fanBoost_.active()) stopFanBoost();
+                         native_home::logMemory("wake");
+                         break;
+                     case native_home::Event::PreviousLaunchFailed:
+@@ -125,6 +126,7 @@ public:
+                 }
+             }
+             if (!boot_ && !native_home::dashboardHasFocus()) {
++                if (fanBoost_.active()) stopFanBoost();
+                 homebrewUsb_.update(false, SDL_GetTicks());
+                 pendingHomebrewLaunch_ = false;
+                 if (recorder_.recording()) {
+@@ -302,6 +304,7 @@ private:
+     std::array<bool, 3> clockOverrideSeen_{};
+     performance::ClockChoices clockChoices_;
+     performance::FanState fanState_;
++    performance::FanBoost fanBoost_;
+     support_links::Topic supportTopic_ = support_links::Topic::Clock;
+     std::optional<support_links::Topic> activeDownload_;
+     support_download::Worker download_;
+@@ -1585,29 +1588,59 @@ private:
+             refButton({x + 370, 570, 377, 52}, "Auf Standard zurücksetzen", Action::ClockResetOpen, 12, 2);
+     }
+ 
++    static std::string fanTemperature(const std::optional<float>& value) {
++        if (!value) return premium::Unavailable;
++        char label[32]{};
++        std::snprintf(label, sizeof(label), "%.1f °C", static_cast<double>(*value));
++        return label;
++    }
++
+     void fanView(int x) {
++        refButton({x + 527, 96, 220, 38}, "Neu einlesen", Action::FanRefresh, 8, 1);
++        constexpr const char* sensors[]{"SoC", "Platine", "Gehäuse (Tskin)"};
++        const std::array values{fanState_.temperatures.socC, fanState_.temperatures.boardC,
++                                fanState_.temperatures.skinC};
++        for (std::size_t i = 0; i < values.size(); ++i) {
++            const int column = x + 249 * static_cast<int>(i);
++            ui_.panel({column, 147, 232, 86});
++            ui_.label(sensors[i], column + 14, 156, 16, Muted, 204);
++            ui_.label(fanTemperature(values[i]), column + 14, 184, 22, White, 204);
++        }
++
+         std::string duty = premium::Unavailable;
+         if (fanState_.dutyPercent) {
+-            char value[24]{};
+-            std::snprintf(value, sizeof(value), "%.1f %%", *fanState_.dutyPercent);
+-            duty = value;
+-        }
+-        std::string temperature = premium::Unavailable;
+-        if (metrics_.socC > -100) {
+-            char value[24]{};
+-            std::snprintf(value, sizeof(value), "%.1f °C", static_cast<double>(metrics_.socC));
+-            temperature = value;
+-        }
+-        infoLine("Lüfteransteuerung", duty, x, 166, 747);
+-        infoLine("SoC-Temperatur", temperature, x, 229, 747);
+-        infoLine("NEBULØX-Zugriff", "Nur Anzeige", x, 292, 747);
+-        track({x, 373, 747, 12}, fanState_.dutyPercent
++            char label[24]{};
++            std::snprintf(label, sizeof(label), "%.1f %%", *fanState_.dutyPercent);
++            duty = label;
++        }
++        const char* automatic = fanState_.automatic.has_value()
++            ? (*fanState_.automatic ? "Systemautomatik aktiv" : "Systemautomatik aus")
++            : "Systemautomatik nicht bestätigt";
++        ui_.label("Lüfteransteuerung", x, 254, 18, Muted, 220);
++        ui_.label(duty, x + 232, 250, 22, White, 180);
++        ui_.label(automatic, x + 413, 254, 18, White, 333);
++        track({x, 289, 747, 10}, fanState_.dutyPercent
+             ? std::optional<float>(static_cast<float>(*fanState_.dutyPercent / 100.0)) : std::nullopt);
+-        refButton({x, 424, 270, 52}, "Neu einlesen", Action::FanRefresh, 9, 1, -1);
+-        refButton({x + 286, 424, 260, 52}, "GitHub & Hilfe", Action::SupportHelp, 9, 2, -1,
++
++        ui_.label("SoC-Verlauf (°C)", x, 321, 18, Muted, 540);
++        drawTemperatureTrace({x + 51, 356, 695, 99}, x, 60'000);
++        ui_.label("−60 s", x + 51, 468, 16, Muted, 125);
++        ui_.label("Jetzt", x + 691, 468, 16, Muted, 55);
++        std::string message = "Der Boost fordert kurz 100 % an. Die Systemautomatik bleibt aktiv.";
++        const bool canBoost = fanState_.automatic.value_or(false) && fanState_.temperatures.socC.has_value();
++        if (fanBoost_.active()) {
++            const auto remaining = (fanBoost_.remainingMs(SDL_GetTicks()) + 999) / 1000;
++            message = "Kühlboost · " + std::to_string(remaining) + " s · Vorgabe 100 %";
++        } else if (!canBoost) {
++            message = "Kühlboost benötigt einen SoC-Messwert und aktive Systemautomatik.";
++        }
++        ui_.wrappedLabel(message, {x, 502, 747, 45}, 18, Muted);
++        if (fanBoost_.active() || canBoost)
++            refButton({x, 563, 239, 51}, fanBoost_.active() ? "Boost beenden" : "Kühlboost · 15 s",
++                      Action::FanBoost, 9, 1);
++        refButton({x + 250, 563, 258, 51}, "Automatik aktivieren", Action::FanAutomatic, 9, 2);
++        refButton({x + 519, 563, 228, 51}, "GitHub & Hilfe", Action::SupportHelp, 9, 3, -1,
+                   static_cast<int>(support_links::Topic::Fan));
+-        ui_.wrappedLabel("Der Prozentwert zeigt die PWM-Ansteuerung des Lüfters. Manuelle Vorgaben sind in diesem Stand gesperrt.",
+-                         {x, 505, 740, 90}, 19, Muted);
+     }
+ 
+     void systemView() {
+@@ -1644,30 +1677,8 @@ private:
+ 
+             ui_.panel({441, 437, 787, 213});
+             ui_.label("Temperaturverlauf · SoC (°C)", x + 5, 448, 18, White, 500);
+-            if (!tempCount_) {
+-                ui_.label(premium::Unavailable, x + 5, 504, 22, Muted, 728);
+-                return;
+-            }
+             const int chartX = x + 63;
+-            const int chartRight = 1200;
+-            for (int i = 0; i <= 4; ++i) {
+-                const int gridY = 487 + 28 * i;
+-                ui_.label(std::to_string(100 - 25 * i), x + 11, gridY - 11, 16, Muted, 47);
+-                ui_.line(chartX, gridY, chartRight, gridY, paletteDivider());
+-            }
+-            const auto y = [](float v) { return 599 - static_cast<int>(std::clamp(v, 0.0f, 100.0f) * 1.12f); };
+-            const auto now = SDL_GetTicks();
+-            const size_t start = (tempNext_ + temperatures_.size() - tempCount_) % temperatures_.size();
+-            for (size_t i = 1; i < tempCount_; ++i) {
+-                const auto a = (start + i - 1) % temperatures_.size();
+-                const auto b = (start + i) % temperatures_.size();
+-                const auto timeA = now - temperatureTimes_[a];
+-                const auto timeB = now - temperatureTimes_[b];
+-                if (timeA > 600000 || timeB > 600000 || timeA - timeB > 10000) continue;
+-                const int xA = chartRight - static_cast<int>(timeA * (chartRight - chartX) / 600000);
+-                const int xB = chartRight - static_cast<int>(timeB * (chartRight - chartX) / 600000);
+-                ui_.line(xA, y(temperatures_[a]), xB, y(temperatures_[b]), Cyan);
+-            }
++            drawTemperatureTrace({chartX, 487, 1200 - chartX, 112}, x + 11, 600'000);
+             ui_.label("−10 min", chartX, 610, 16, Muted, 122);
+             ui_.label("Jetzt", 1145, 610, 16, Muted, 55);
+             return;
+@@ -1958,21 +1969,84 @@ private:
+         }
+     }
+ 
++    void drawTemperatureTrace(SDL_Rect chart, int labelX, Uint32 windowMs) {
++        if (!tempCount_) {
++            ui_.label(premium::Unavailable, chart.x, chart.y + 16, 18, Muted, chart.w);
++            return;
++        }
++        for (int i = 0; i <= 4; ++i) {
++            const int gridY = chart.y + chart.h * i / 4;
++            ui_.label(std::to_string(100 - 25 * i), labelX, gridY - 10, 16, Muted, 47);
++            ui_.line(chart.x, gridY, chart.x + chart.w, gridY, paletteDivider());
++        }
++        const auto now = SDL_GetTicks();
++        const auto start = (tempNext_ + temperatures_.size() - tempCount_) % temperatures_.size();
++        const auto y = [&](float celsius) {
++            return chart.y + chart.h - static_cast<int>(std::clamp(celsius, 0.0f, 100.0f) * chart.h / 100);
++        };
++        for (std::size_t i = 0; i < tempCount_; ++i) {
++            const auto index = (start + i) % temperatures_.size();
++            const auto age = now - temperatureTimes_[index];
++            if (age > windowMs) continue;
++            const auto x = [&](Uint32 t) { return chart.x + chart.w - static_cast<int>(t * chart.w / windowMs); };
++            const auto previous = (index + temperatures_.size() - 1) % temperatures_.size();
++            const auto previousAge = now - temperatureTimes_[previous];
++            if (i && previousAge <= windowMs && previousAge - age <= 10'000)
++                ui_.line(x(previousAge), y(temperatures_[previous]), x(age), y(temperatures_[index]), Cyan);
++            else
++                ui_.rect({x(age), y(temperatures_[index]), 3, 3}, Cyan);
++        }
++    }
++
++    void addTemperatureSample(const std::optional<float>& temperature, Uint32 now) {
++        if (!temperature || (tempCount_ && now - temperatureTick_ < 5000)) return;
++        temperatureTick_ = now;
++        temperatures_[tempNext_] = *temperature;
++        temperatureTimes_[tempNext_] = now;
++        tempNext_ = (tempNext_ + 1) % temperatures_.size();
++        tempCount_ = std::min(tempCount_ + 1, temperatures_.size());
++    }
++
++    void stopFanBoost() {
++        const auto result = fanBoost_.stop();
++        sampledPerformancePane_ = -1;
++        if (R_FAILED(result)) showActionFailure("Lüfterautomatik bestätigen", result);
++        else notice("Systemautomatik aktiv.");
++    }
++
++    void toggleFanBoost() {
++        if (page_ != Page::System || systemPane_ != 2 || overlay_ != Overlay::None) return;
++        if (fanBoost_.active()) {
++            stopFanBoost();
++        } else {
++            const auto result = fanBoost_.start(SDL_GetTicks());
++            if (R_FAILED(result)) showActionFailure("Kühlboost", result);
++            sampledPerformancePane_ = -1;
++        }
++    }
++
+     void updatePerformance() {
++        const auto now = SDL_GetTicks();
++        const bool fanVisible = page_ == Page::System && systemPane_ == 2 && overlay_ == Overlay::None;
++        if (fanBoost_.active() && (!fanVisible || !fanBoost_.remainingMs(now))) stopFanBoost();
+         if (page_ != Page::System || (systemPane_ != 1 && systemPane_ != 2)) {
+             sampledPerformancePane_ = -1;
+             return;
+         }
+         if (overlay_ != Overlay::None) return;
+-        const auto now = SDL_GetTicks();
+-        const Uint32 interval = systemPane_ == 1 && clockResetExpected_ ? 400 : 3000;
++        const Uint32 interval = systemPane_ == 1 && clockResetExpected_ ? 400 :
++            (systemPane_ == 2 && fanBoost_.active() ? 1000 : 3000);
+         if (sampledPerformancePane_ == systemPane_ && now - performanceTick_ < interval) return;
+         performanceTick_ = now;
+         sampledPerformancePane_ = systemPane_;
+         if (systemPane_ == 1) {
+             refreshClockState();
+             checkClockReset(now);
+-        } else fanState_ = performance::readFanState();
++        } else {
++            fanState_ = fanBoost_.refresh();
++            addTemperatureSample(fanState_.temperatures.socC, now);
++            if (fanBoost_.active() && R_FAILED(fanState_.result)) stopFanBoost();
++        }
+     }
+ 
+     void updateMetrics() {
+@@ -1983,13 +2057,8 @@ private:
+         metricsReady_ = true;
+         sampledExtended_ = extended;
+         metricsTick_ = now;
+-        if (extended && metrics_.socC > -100 && (!tempCount_ || now - temperatureTick_ >= 5000)) {
+-            temperatureTick_ = now;
+-            temperatures_[tempNext_] = metrics_.socC;
+-            temperatureTimes_[tempNext_] = now;
+-            tempNext_ = (tempNext_ + 1) % temperatures_.size();
+-            tempCount_ = std::min(tempCount_ + 1, temperatures_.size());
+-        }
++        if (extended && systemPane_ == 0)
++            addTemperatureSample(performance::readFanTemperatures().socC, now);
+     }
+ 
+ 
+@@ -2883,7 +2952,9 @@ private:
+             case Action::ClockResetOpen: openClockReset(); break;
+             case Action::ClockResetApply: applyClockReset(); break;
+             case Action::UsbFileTransfer: openUsbFileTransfer(); break;
+-            case Action::FanRefresh: sampledPerformancePane_ = -1; metricsReady_ = false; break;
++            case Action::FanRefresh: sampledPerformancePane_ = -1; break;
++            case Action::FanBoost: toggleFanBoost(); break;
++            case Action::FanAutomatic: stopFanBoost(); break;
+             case Action::SupportHelp: openSupportLinks(item.parameter); break;
+             case Action::SupportDownload: startSupportDownload(false); break;
+             case Action::SupportInstallPreview: openSupportInstallPreview(); break;
+diff --git a/source/premium_data.cpp b/source/premium_data.cpp
+index c435b4b..a4ba834 100644
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -275,11 +275,6 @@ Metrics sample(bool extended) {
+         values.sdTotal = static_cast<std::uint64_t>(sd.f_blocks) * sd.f_frsize;
+         values.sdFree = static_cast<std::uint64_t>(sd.f_bavail) * sd.f_frsize;
+     }
+-    if (R_SUCCEEDED(tsInitialize())) {
+-        s32 temperature = 0;
+-        if (R_SUCCEEDED(tsGetTemperature(TsLocation_External, &temperature))) values.socC = temperature;
+-        tsExit();
+-    }
+     if (hosversionAtLeast(8, 0, 0) && R_SUCCEEDED(clkrstInitialize())) {
+         constexpr PcvModuleId devices[]{PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+         u32* destinations[]{&values.cpu, &values.gpu, &values.ram};
+diff --git a/source/premium_data.hpp b/source/premium_data.hpp
+index b6b7da3..134d736 100644
+--- a/source/premium_data.hpp
++++ b/source/premium_data.hpp
+@@ -62,7 +62,6 @@ struct Metrics {
+     std::string ip;
+     std::uint64_t sdTotal = 0;
+     std::uint64_t sdFree = 0;
+-    float socC = -1000.0f;
+     std::uint32_t cpu = 0;
+     std::uint32_t gpu = 0;
+     std::uint32_t ram = 0;

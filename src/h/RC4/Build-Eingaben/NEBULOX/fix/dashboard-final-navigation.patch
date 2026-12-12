@@ -1,0 +1,311 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -27,6 +27,7 @@
+ #include "network_shield.hpp"
+ #include "tv_size.hpp"
+ #include "battery_charge.hpp"
++#include "home_navigation.hpp"
+ #include "system_memory.hpp"
+ #include "cover_touch.hpp"
+ #include "overclock_pin.hpp"
+@@ -199,6 +200,7 @@
+             }
+             if (!boot_ && !native_home::dashboardHasFocus()) {
+                 chargeMonitor_.setVisible(false);
++                navigation_.requireNeutral();
+                 homeMusic_.stop();
+                 shieldOnlineRequest_.reset();
+                 pendingGameHandoff_ = {};
+@@ -221,21 +223,21 @@
+                 if (!prepareHome()) return false;
+             }
+             padUpdate(&pad_);
+-            const u64 pressed = coverRepeat(padGetButtonsDown(&pad_) | stickPress());
++            const u64 buttons = padGetButtonsDown(&pad_);
+             if (!boot_) reconcileParental();
+-            bool touchOwnsInput = coverTouchOwned_;
++            bool touchOwnsInput = touchOwner_.has_value();
+             if (!coverTouchAvailable()) coverTouchActive_ = false;
+             SDL_Event event;
+             while (SDL_PollEvent(&event)) {
+                 if (event.type == SDL_QUIT) running_ = false;
+                 if (!boot_ && (event.type == SDL_FINGERDOWN || event.type == SDL_FINGERMOTION || event.type == SDL_FINGERUP)) {
+                     handleFinger(event.tfinger);
+-                    touchOwnsInput |= coverTouchOwned_;
++                    touchOwnsInput |= touchOwner_.has_value();
+                 }
+             }
+
+             if (boot_) {
+-                if (drawBoot(pressed)) {
++                if (drawBoot(buttons)) {
+                     boot_.reset();
+                     native_home::logLifecycle("splash-finished");
+                     if (!prepareHome()) return false;
+@@ -258,6 +260,7 @@
+                 rescueSaveSettings_ = !native_home::returningFromGame() && !native_home::returningFromApplet();
+                 firstHomeFrame = false;
+             }
++            const u64 pressed = navigationInput(buttons, tick, touchOwnsInput);
+             if (pendingGameHandoff_) {
+                 if (pressed & HidNpadButton_B) cancelPendingGameHandoff();
+                 else if (running_ && !recorder_.busy()) {
+@@ -283,6 +286,7 @@
+ #include "audio_settings.inc"
+ #include "tv_size_panel.inc"
+ #include "theme_center_panel.inc"
++#include "home_focus_panel.inc"
+     bool prepareHome() {
+         if (!background_) {
+             native_home::logLifecycle("background-begin");
+@@ -402,8 +406,7 @@
+     std::array<Control, 48> controls_{};
+     size_t controlCount_ = 0;
+     PadState pad_{};
+-    u64 previousStick_ = 0;
+-    flow::DirectionRepeat repeat_;
++    home_nav::Input navigation_;
+     Result launchError_ = 0;
+     Uint32 launchErrorTime_ = 0;
+     struct ViewState {
+@@ -564,41 +567,27 @@
+     bool quickOpening_ = false;
+     Uint32 bootStart_ = 0;
+
+-    u64 stickPress() {
+-        if (!preferences_.analog) { previousStick_ = 0; return 0; }
+-        const auto stick = padGetStickPos(&pad_, 0);
+-        constexpr int engage = 18000;
+-        constexpr int release = 12000;
+-        u64 current = 0;
+-        if (stick.x < -engage || ((previousStick_ & HidNpadButton_Left) && stick.x < -release))
+-            current |= HidNpadButton_Left;
+-        if (stick.x > engage || ((previousStick_ & HidNpadButton_Right) && stick.x > release))
+-            current |= HidNpadButton_Right;
+-        if (stick.y > engage || ((previousStick_ & HidNpadButton_Up) && stick.y > release))
+-            current |= HidNpadButton_Up;
+-        if (stick.y < -engage || ((previousStick_ & HidNpadButton_Down) && stick.y < -release))
+-            current |= HidNpadButton_Down;
+-        const u64 pressed = current & ~previousStick_;
+-        previousStick_ = current;
+-        return pressed;
++    static constexpr std::array DirectionButtons{HidNpadButton_Up, HidNpadButton_Down, HidNpadButton_Left, HidNpadButton_Right};
++    static constexpr u64 DirectionMask = HidNpadButton_Up | HidNpadButton_Down | HidNpadButton_Left | HidNpadButton_Right;
++
++    static unsigned navigationMask(u64 buttons) {
++        unsigned mask = 0;
++        for (std::size_t i = 0; i < DirectionButtons.size(); ++i)
++            if (buttons & DirectionButtons[i]) mask |= 1U << i;
++        return mask;
++    }
++
++    u64 navigationInput(u64 buttons, Uint32 now, bool touch) {
++        const auto left = padGetStickPos(&pad_, 0), right = padGetStickPos(&pad_, 1);
++        const auto direction = navigation_.update(navigationMask(padGetButtons(&pad_)), navigationMask(buttons),
++            preferences_.analog ? home_nav::Stick{left.x, left.y} : home_nav::Stick{},
++            preferences_.analog ? home_nav::Stick{right.x, right.y} : home_nav::Stick{}, now, touch);
++        const auto d = static_cast<std::size_t>(direction);
++        return (buttons & ~DirectionMask) | (d ? static_cast<u64>(DirectionButtons[d - 1]) : 0);
+     }
+
+     bool coverFocused() const {
+         return !boot_ && page_ == Page::Home && overlay_ == Overlay::None && row_ == 1;
+-    }
+-
+-    u64 coverRepeat(u64 pressed) {
+-        if (!coverFocused()) {
+-            repeat_.reset();
+-            return pressed;
+-        }
+-        constexpr u64 horizontal = HidNpadButton_Left | HidNpadButton_Right;
+-        const u64 held = (padGetButtons(&pad_) | previousStick_) & horizontal;
+-        const int direction = (held == HidNpadButton_Right) - (held == HidNpadButton_Left);
+-        const int step = repeat_.update(direction, SDL_GetTicks());
+-        pressed &= ~horizontal;
+-        if (step == 0) return pressed;
+-        return pressed | (step < 0 ? HidNpadButton_Left : HidNpadButton_Right);
+     }
+
+     bool drawBoot(u64 pressed) {
+@@ -4409,8 +4398,12 @@
+             column_ = first->column;
+             current = &*first;
+         }
+-        if (!current) current = &controls_[0];
++        if (!current) { focusControl(controls_[0]); return; }
+         const bool currentPaneLocked = current->action == Action::Pane && paneNeedsPin(page_, current->parameter);
++        const bool split = splitNavigation();
++        const bool inSidebar = split && sidebarControl(*current);
++        if (inSidebar && !dy && dx < 0) return;
++        if (inSidebar && !dy && dx > 0 && !currentPaneLocked && restoreContentFocus()) return;
+         if (moveDesignShortcut(*current, dx, dy)) return;
+         if (page_ == Page::Cheats && overlay_ == Overlay::None && cheatTab_ == 0 && !dy) {
+             if (dx > 0 && current->action == Action::RefreshCheats &&
+@@ -4429,20 +4422,25 @@
+                            current->action == Action::CheatStartup || current->action == Action::RefreshCheats) &&
+                 focusCheatControl(Action::CheatEntry)) return;
+         }
+-        const auto center = [](SDL_Rect rect) { return SDL_Point{rect.x + rect.w / 2, rect.y + rect.h / 2}; };
+-        const auto origin = center(current->box);
++        if (followPagedList(*current, dy)) return;
+         const Control* best = nullptr;
+-        int bestScore = 100000;
++        std::optional<home_nav::Rank> bestRank;
+         for (size_t i = 0; i < controlCount_; ++i) {
+             const auto& candidate = controls_[i];
+-            if (currentPaneLocked && candidate.column != 0) continue;
++            if (currentPaneLocked && !sidebarControl(candidate)) continue;
+             if (parentalContent && candidate.action != Action::ParentalCommand) continue;
+-            const auto target = center(candidate.box);
+-            const int forward = dy ? (target.y - origin.y) * dy : (target.x - origin.x) * dx;
+-            if (forward <= 2) continue;
+-            const int sideways = dy ? std::abs(target.x - origin.x) : std::abs(target.y - origin.y);
+-            const int score = forward + 4 * sideways;
+-            if (score < bestScore) { bestScore = score; best = &candidate; }
++            if (split) {
++                const bool sidebar = sidebarControl(candidate);
++                if (dy && sidebar != inSidebar) continue;
++                if (!dy && sidebar) continue;
++            }
++            const auto score = home_nav::rank(current->box, candidate.box, dx, dy);
++            if (!score || (split && !inSidebar && !dy && score->lane != 0)) continue;
++            if (!bestRank || *score < *bestRank) { bestRank = score; best = &candidate; }
++        }
++        if (!best && split && !inSidebar && !dy && dx < 0 && !parentalContent) {
++            focusSidebar(*current);
++            return;
+         }
+         if (best) {
+             row_ = best->row;
+@@ -5140,9 +5140,17 @@
+             case Page::Favorites: favoritesView(); expansionFavoritesControls(); break;
+             case Page::Detail: detail(); expansionDetailControls(); break;
+             case Page::Expansion: expansionView(); break;
+-            case Page::System: systemView(); break;
++            case Page::System:
++                ui_.setCompactMenuBars(true);
++                systemView();
++                ui_.setCompactMenuBars(false);
++                break;
+             case Page::Storage: storageView(); break;
+-            case Page::Design: settingsView(); break;
++            case Page::Design:
++                ui_.setCompactMenuBars(true);
++                settingsView();
++                ui_.setCompactMenuBars(false);
++                break;
+             case Page::Apps: appView(); break;
+             case Page::AppInfo: appInfo(); break;
+             case Page::Cheats: cheatsView(); break;
+@@ -5182,6 +5180,7 @@
+             ui_.panel({52, 660, 1176, 44});
+             ui_.label(notice_, 68, 672, 18, White, 1140);
+         }
++        settleListFocus();
+         if (spatialPage()) {
+             bool focused = false;
+             for (size_t i = 0; i < controlCount_; ++i) focused |= focus(controls_[i].row, controls_[i].column);
+@@ -5193,6 +5192,7 @@
+                 column_ = next.column;
+             }
+         }
++        rememberContentFocus();
+         drawMenuSweep(seconds);
+         if (recorder_.recording()) recorder_.capture(renderer_, SDL_GetTicks(), seconds);
+         ui_.end();
+@@ -5353,7 +5353,11 @@
+         if (page_ == Page::Expansion && page != Page::Expansion)
+             statsCanceled_.store(true, std::memory_order_relaxed);
+         if (page_ == Page::Storage && storageRemovalBusy_) return;
+-        if (page != page_) shieldOnlineRequest_.reset();
++        if (page != page_) {
++            shieldOnlineRequest_.reset();
++            navigation_.blockHeld();
++            pendingListFocus_.reset();
++        }
+         if (page == Page::Home && storageLibraryDirty_) {
+             auto refreshed = std::make_unique<Library>(renderer_);
+             if (R_SUCCEEDED(refreshed->error())) {
+@@ -5391,6 +5395,8 @@
+     }
+
+     void showOverlay(Overlay overlay) {
++        navigation_.blockHeld();
++        pendingListFocus_.reset();
+         if (overlay == Overlay::Quick) {
+             quickPreviousRow_ = row_;
+             quickPreviousColumn_ = column_;
+@@ -5452,6 +5458,8 @@
+             if (installAfterDownload_) cancelSupportDownload();
+         }
+         if (overlay_ == Overlay::None) return;
++        navigation_.blockHeld();
++        pendingListFocus_.reset();
+         if (overlay_ == Overlay::Quick) {
+             row_ = quickPreviousRow_;
+             column_ = quickPreviousColumn_;
+@@ -5716,6 +5724,7 @@
+                 break;
+             }
+             case Action::Theme:
++                navigation_.blockHeld();
+                 previewTheme_ = static_cast<themes::Id>(item.parameter);
+                 row_ = 10;
+                 column_ = 2;
+--- a/source/graphics.hpp
++++ b/source/graphics.hpp
+@@ -39,6 +39,7 @@
+     std::string localized(std::string_view text) const;
+     using Content = localization::Content;
+     bool setTheme(const themes::Spec& theme);
++    void setCompactMenuBars(bool enabled) { compactMenuBars_ = enabled; }
+     void setCharacterMotion(bool enabled) { characterMotion_ = enabled; }
+     void characterProgress(SDL_Rect box, float fraction);
+     void useThemeBackdrop(float seconds, SDL_Texture* backdrop, SDL_Rect viewport);
+@@ -93,6 +94,7 @@
+     const themes::Palette* palette_ = nullptr;
+     const themes::Spec* character_ = nullptr;
+     bool characterMotion_ = true;
++    bool compactMenuBars_ = false;
+     SDL_Texture* themeBackdrop_ = nullptr;
+     glass::FocusMotion focus_;
+     SDL_Texture* backdrop_ = nullptr;
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -324,7 +324,27 @@
+     const bool animate = !character_ || characterMotion_;
+     const float motion = animate ? focus_.amount({box.x, box.y, box.w, box.h}, focused) : float(focused);
+     const float lift = character_ ? character_->style.lift : 1.f;
+-    if (animate) box.y -= static_cast<int>(std::lround(2 * lift * motion));
++    const int displacement = animate ? static_cast<int>(std::lround(2 * lift * motion)) : 0;
++    const bool menuBar = compactMenuBars_ && character_ && box.h >= 32 && box.h <= 64;
++    const bool slimBar = menuBar && character_->id == themes::Id::Noxi3D;
++    bool hadClip = false;
++    SDL_Rect previousClip{};
++    if (slimBar) {
++        // Keep the original material and width. Trim only the vertical shadow between rows.
++        const SDL_Rect rowClip{box.x - glass::Feather, box.y, box.w + 2 * glass::Feather, box.h};
++        auto clip = rowClip;
++        hadClip = SDL_RenderIsClipEnabled(renderer_);
++        if (hadClip) {
++            SDL_RenderGetClipRect(renderer_, &previousClip);
++            if (!SDL_IntersectRect(&rowClip, &previousClip, &clip)) return;
++        }
++        SDL_RenderSetClipRect(renderer_, &clip);
++        box.y += 2 - std::min(displacement, 1);
++        box.h -= 4;
++    } else if (menuBar && (character_->id == themes::Id::Lumi || character_->id == themes::Id::Vyra)) {
++        box.y += 1 - displacement;
++        box.h -= 2;
++    } else box.y -= displacement;
+ 
+     auto* backdrop = themeBackdrop_;
+     if (!header && glassEffects_ && backdrop && box.w >= 320 && box.h >= 130 && backdropBox_.w > 0 && backdropBox_.h > 0) {
+@@ -347,6 +367,7 @@
+     if (glassEffects_ && animate) drawReflection(renderer_, box, motion, character_ ?
+         glass::byte(opacity_ * character_->style.reflection) : opacity_,
+         palette_ ? uiColor(palette_->shine) : SDL_Color{149, 234, 255, 255});
++    if (slimBar) SDL_RenderSetClipRect(renderer_, hadClip ? &previousClip : nullptr);
+ }
+ 
+ void Graphics::characterTile(const themes::Spec& theme, SDL_Rect box, bool focused, bool selected) {

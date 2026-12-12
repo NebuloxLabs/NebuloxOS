@@ -1,0 +1,36 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 63f6cf3..663fa27 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1116,6 +1116,7 @@ private:
+     void chooseCheatTab(int tab) {
+         cheatTab_ = tab;
+         openManagement(tab == 1 ? Section::Mods : (tab == 3 ? Section::Overview : Section::Cheats));
++        column_ = tab;
+         cheatPage_ = 0;
+         cheatEntry_ = -1;
+     }
+@@ -1860,7 +1861,7 @@ private:
+         else if (page_ == Page::Cheats) turn(cheatPage_);
+         else { turn(filePage_); preview_.reset(); videoDetails_.reset(); }
+         row_ = 1;
+-        column_ = 0;
++        column_ = page_ == Page::Cheats ? cheatTab_ : 0;
+     }
+ 
+     bool spatialPage() const { return page_ != Page::Home && page_ != Page::Detail && overlay_ == Overlay::None; }
+@@ -2496,7 +2497,13 @@ private:
+             changeReportPage((pressed & HidNpadButton_R) != 0);
+         } else if ((pressed & HidNpadButton_X) && overlay_ == Overlay::None &&
+                    (page_ == Page::Home || page_ == Page::Detail)) {
+-            launchSelected();
++            if (page_ == Page::Home && native_home::suspendedTitle()) {
++                showOverlay(Overlay::Exit);
++                column_ = 1;
++                controlCount_ = 0;
++            } else {
++                launchSelected();
++            }
+         } else if (pressed & HidNpadButton_A) {
+             if (coverFocused()) {
+                 show(Page::Detail);

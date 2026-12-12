@@ -1,0 +1,20 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -5000,8 +5000,7 @@
+             view.column = 0;
+             view.pane = 0;
+         }
+-        if (!allowMask(viewProtection(view.page, view.pane, view.section)) ||
+-            (view.page == Page::Design && view.pane == ParentalSettingsPane && !allowParentalAdmin())) {
++        if (!allowMask(viewProtection(view.page, view.pane, view.section))) {
+             goHome();
+             return;
+         }
+@@ -5433,7 +5432,6 @@
+             case Action::Pane: {
+                 auto& activePane = page_ == Page::System ? systemPane_ : settingsPane_;
+                 if (activePane != item.parameter) {
+-                    if (page_ == Page::Design && item.parameter == ParentalSettingsPane && !allowParentalAdmin()) break;
+                     shieldOnlineRequest_.reset();
+                     activePane = item.parameter;
+                     if (page_ == Page::Design) previewTheme_.reset();

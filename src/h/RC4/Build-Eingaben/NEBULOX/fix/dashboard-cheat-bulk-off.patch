@@ -1,0 +1,169 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 29c2d40..be754fb 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -54,7 +54,7 @@ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overvi
+                     Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline };
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -2012,8 +2012,8 @@ private:
+             else if (state && state->startupWritable && !reportPending_)
+                 refButton({688, 523, 515, 48}, state->startupEnabled.value_or(false) ? "Beim Start ausschalten" : "Beim Start einschalten",
+                           Action::CheatStartup, 11, 1);
+-            else if (state && liveView && (liveView->process || liveView->loaderProcess) &&
+-                     state->build == liveView->build && state->source == "Datenbank" && !reportPending_)
++            else if (state && liveView && liveView->installReady && state->build == liveView->build &&
++                     state->source == "Datenbank" && !reportPending_)
+                 refButton({688, 523, 515, 48}, liveView->installedTxt ? "Atmosphère-TXT ergänzen" : "Atmosphère-TXT erstellen",
+                           Action::CheatInstall, 11, 1);
+             else ui_.wrappedLabel(reportPending_ ? "Cheat-Status wird geprüft …" : report_.message,
+@@ -2034,8 +2034,13 @@ private:
+             ui_.wrappedLabel(reportPending_ ? "Lokale Profile werden gelesen …" : report_.message,
+                              {688, 475, 515, 93}, 18, Muted);
+         }
+-        if (!reportPending_)
+-            refButton({688, 584, 515, 46}, "Erneut prüfen", Action::RefreshCheats, 12, 1);
++        if (!reportPending_) {
++            const bool canDisableAll = cheats && liveView && !worker_.busy() &&
++                (liveView->liveEnabledCount.value_or(0) > 0 || (liveView->installReady && liveView->installedTxt));
++            refButton({688, 584, canDisableAll ? 205 : 515, 46}, "Erneut prüfen", Action::RefreshCheats, 12, 1);
++            if (canDisableAll)
++                refButton({905, 584, 298, 46}, "Alle Cheats deaktivieren", Action::CheatDisableAll, 12, 2);
++        }
+     }
+ 
+ 
+@@ -2049,6 +2054,21 @@ private:
+         worker_.start(Section::Cheats, cheatTitle_, {}, *cheatWorkflowRequest_, {}, {}, {}, std::move(request));
+     }
+ 
++    void disableAllCheats() {
++        if (page_ != Page::Cheats || cheatTab_ != 0 || worker_.busy() || reportPending_ ||
++            !report_.cheatView || report_.cheatView->title != cheatTitle_) return;
++        const auto& view = *report_.cheatView;
++        if (!view.liveEnabledCount.value_or(0) && !(view.installReady && view.installedTxt)) return;
++        cheatWorkflow_ = {};
++        cheatWorkflow_.operation = CheatOp::DisableAll;
++        cheatWorkflow_.title = cheatTitle_;
++        cheatWorkflow_.process = view.process;
++        cheatWorkflow_.build = view.build;
++        cheatWorkflow_.confirmed = true;
++        showGlassDialog(Overlay::CheatWorkflow);
++        startCheatWorkflow(cheatWorkflow_);
++    }
++
+     void openCheatPreview(CheatOp op) {
+         if (page_ != Page::Cheats || !cheatTitle_ || worker_.busy() || reportPending_) return;
+         if (op == CheatOp::Online && !onlineAllowed()) return;
+@@ -2074,7 +2094,7 @@ private:
+                                   static_cast<unsigned long long>(cheatTitle_),
+                                   static_cast<unsigned>(cheatWorkflow_.operation), wrote, result.success);
+         if (wrote) {
+-            if (result.success) {
++            if (result.success || cheatWorkflow_.operation == CheatOp::DisableAll) {
+                 cheatWorkflow_.candidates.clear();
+                 cheatMarked_.clear();
+                 reportPending_ = true;
+@@ -2113,10 +2133,16 @@ private:
+ 
+     void prepareOnlineCheatInstallation() {
+         if (cheatWorkflowRequest_ || cheatWorkflow_.operation != CheatOp::Online ||
+-            !cheatWorkflow_.process || !report_.cheatView || report_.cheatView->title != cheatTitle_ ||
++            !report_.cheatView || report_.cheatView->title != cheatTitle_ ||
+             report_.cheatView->build != cheatWorkflow_.build) return;
+         const auto selected = std::ranges::count(cheatMarked_, true);
+         if (selected == 0) return;
++        if (!report_.cheatView->installReady || cheatWorkflow_.process) {
++            cheatWorkflowMessage_ = cheatWorkflow_.process
++                ? "Spiel beenden und erneut suchen. Alternativ die Auswahl jetzt in der Datenbank speichern."
++                : "Die Schalterdatei wird von mehreren Build-TXTs geteilt. Die Auswahl kann in der Datenbank gespeichert werden.";
++            return;
++        }
+         if (selected > 127) {
+             cheatWorkflowMessage_ = "Eine Build-TXT kann bis zu 127 Cheats enthalten. Auswahl verkleinern oder in der Datenbank speichern.";
+             return;
+@@ -2124,8 +2150,8 @@ private:
+         cheatWorkflow_.operation = CheatOp::Install;
+         cheatWorkflow_.mergeExisting = report_.cheatView->installedTxt;
+         cheatWorkflowMessage_ = cheatWorkflow_.mergeExisting
+-            ? "Auswahl an vorhandene Atmosphère-TXT anhängen. Das Original wird gesichert."
+-            : "Auswahl in neuer Atmosphère-TXT installieren. Die Startzustände folgen der Atmosphère-Einstellung.";
++            ? "Die vorhandene TXT wird gesichert. Neue Cheats starten ausgeschaltet."
++            : "Auswahl installieren. Neue Cheats starten ausgeschaltet.";
+         row_ = 7;
+         column_ = 3;
+     }
+@@ -2135,9 +2161,8 @@ private:
+         const auto* entry = cheatState(cheatEntry_);
+         if (!entry) return;
+         const auto& view = *report_.cheatView;
+-        const auto process = view.process ? view.process : view.loaderProcess;
+         if ((op == CheatOp::Startup && !entry->startupWritable) ||
+-            (op == CheatOp::Install && (!process || entry->liveEnabled.has_value() ||
++            (op == CheatOp::Install && (!view.installReady || entry->liveEnabled.has_value() ||
+                                        entry->build != view.build || entry->source != "Datenbank"))) return;
+         cheatWorkflowMessage_.clear();
+         cheatMarked_.clear();
+@@ -2145,7 +2170,6 @@ private:
+         cheatWorkflow_.operation = op;
+         cheatWorkflow_.title = cheatTitle_;
+         cheatWorkflow_.build = entry->build;
+-        cheatWorkflow_.process = process;
+         cheatWorkflow_.mergeExisting = view.installedTxt;
+         cheatPreviewEntry_ = 0;
+         if (op == CheatOp::Install) {
+@@ -2158,8 +2182,8 @@ private:
+             cheatPreviewPage_ = cheatPreviewEntry_ / CheatPreviewPageSize;
+             cheatPreviewCodePage_ = 0;
+             cheatWorkflowMessage_ = view.installedTxt
+-                ? "Auswahl an vorhandene TXT anhängen. Das Original wird vorher gesichert."
+-                : "Neue TXT erstellen. Beim Spielstart gelten die Aktivierungseinstellungen von Atmosphère.";
++                ? "Die vorhandene TXT wird gesichert. Neue Cheats starten ausgeschaltet."
++                : "Auswahl installieren. Neue Cheats starten ausgeschaltet.";
+         } else {
+             cheatWorkflow_.candidates.push_back({*entry, false});
+             cheatWorkflow_.enabled = !entry->startupEnabled.value_or(false);
+@@ -2189,6 +2213,7 @@ private:
+         const auto op = cheatWorkflow_.operation;
+         const auto* title = library_->cached(cheatGameIndex_);
+         const char* heading = op == CheatOp::Online ? "Online-Cheats" : op == CheatOp::InspectSd ? "SD-Cheats importieren" :
++                              op == CheatOp::DisableAll ? "Alle Cheats deaktivieren" :
+                               op == CheatOp::Install ? (cheatWorkflow_.mergeExisting ? "Atmosphère-TXT ergänzen" : "Atmosphère-TXT erstellen")
+                                                       : "Startzustand speichern";
+         ui_.label(heading, 101, 82, 34, White, 1070);
+@@ -2201,6 +2226,11 @@ private:
+             return;
+         }
+         const auto& candidates = cheatWorkflow_.candidates;
++        if (op == CheatOp::DisableAll) {
++            ui_.wrappedLabel(cheatWorkflowMessage_, {101, 204, 1050, 150}, 22, White);
++            refButton({101, 586, 204, 50}, "Zurück", Action::Cancel, 0, 0);
++            return;
++        }
+         if (op == CheatOp::Startup) {
+             if (!candidates.empty()) {
+                 const auto& entry = candidates.front().entry;
+@@ -3489,6 +3519,10 @@ private:
+             if (focus(controls_[i].row, controls_[i].column)) { current = &controls_[i]; break; }
+         if (!current) current = &controls_[0];
+         if (page_ == Page::Cheats && overlay_ == Overlay::None && cheatTab_ == 0 && !dy) {
++            if (dx > 0 && current->action == Action::RefreshCheats &&
++                focusCheatControl(Action::CheatDisableAll)) return;
++            if (dx < 0 && current->action == Action::CheatDisableAll &&
++                focusCheatControl(Action::RefreshCheats)) return;
+             const bool fromSearch = current->action == Action::Search && cheatEntry_ >= 0;
+             if (dx > 0 && (current->action == Action::CheatEntry || fromSearch)) {
+                 if ((current->parameter == cheatEntry_ || fromSearch) &&
+@@ -4485,6 +4519,7 @@ private:
+             case Action::CheatCommit: commitCheatWorkflow(); break;
+             case Action::CheatInstall: openCheatCommit(CheatOp::Install); break;
+             case Action::CheatStartup: openCheatCommit(CheatOp::Startup); break;
++            case Action::CheatDisableAll: disableAllCheats(); break;
+             case Action::RefreshCheats: chooseCheatTab(cheatTab_); break;
+             case Action::Search: cheatSearch(); break;
+             case Action::GameSection:

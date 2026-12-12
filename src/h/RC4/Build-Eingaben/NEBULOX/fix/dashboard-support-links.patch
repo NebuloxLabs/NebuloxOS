@@ -1,0 +1,178 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 025c238..d7028b7 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -9,6 +9,7 @@
+ #include "mission_status.hpp"
+ #include "performance_clock.hpp"
+ #include "performance_fan.hpp"
++#include "support_topics.hpp"
+ #include "theme_engine.hpp"
+ #include "theme_preview.hpp"
+ #include <span>
+@@ -35,13 +36,14 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, SupportLinks };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+-                    ClockConfigure, ClockAdjust, ClockApply, FanRefresh };
++                    ClockConfigure, ClockAdjust, ClockApply, FanRefresh,
++                    SupportHelp, SupportDownload, SupportCancel };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -287,6 +289,9 @@ private:
+     performance::ClockState clockState_;
+     performance::ClockChoices clockChoices_;
+     performance::FanState fanState_;
++    support_links::Topic supportTopic_ = support_links::Topic::Clock;
++    std::optional<support_links::Topic> activeDownload_;
++    support_download::Worker download_;
+     performance::Clock clockEditing_ = performance::Clock::Cpu;
+     int clockChoice_ = 0;
+     ControllerTab controllerTab_ = ControllerTab::Status;
+@@ -1320,7 +1325,10 @@ private:
+         refButton({x + 333, 410, 318, 52}, "SD-Status neu einlesen", Action::MissionRefresh, 2, 2);
+         infoLine("Aktuelle Eingabe", padIsConnected(&pad_) ? "Verbunden" : "Nicht verbunden", x, 482, 747);
+         infoLine("Analog-Navigation", preferences_.analog ? "An" : "Aus", x, 539, 747);
+-        ui_.label("Für Firmware 23.5.0 ist Atmosphère 1.12.2 oder neuer erforderlich.", x, 605, 17, Muted, 747);
++        ui_.wrappedLabel("Bei Firmware 23.5.0 benötigt MissionControl Atmosphère 1.12.2 oder neuer.",
++                         {x, 593, 464, 52}, 16, Muted);
++        refButton({x + 500, 584, 247, 52}, "GitHub & Hilfe", Action::SupportHelp, 9, 1, -1,
++                  static_cast<int>(support_links::Topic::Mission));
+     }
+ 
+     void missionSettingsView(int x) {
+@@ -1512,6 +1520,8 @@ private:
+             ? "Taktraten rechts sind temporäre Vorgaben. sys-clk entscheidet anhand des aktiven Leistungsprofils über die Umsetzung."
+             : "Die Taktanzeige bleibt verfügbar. Zum Ändern ist ein laufender kompatibler sys-clk-Dienst erforderlich.",
+             {x, 476, 740, 84}, 20, Muted);
++        refButton({x, 570, 260, 52}, "GitHub & Hilfe", Action::SupportHelp, 12, 1, -1,
++                  static_cast<int>(support_links::Topic::Clock));
+     }
+ 
+     void fanView(int x) {
+@@ -1533,6 +1543,8 @@ private:
+         track({x, 373, 747, 12}, fanState_.dutyPercent
+             ? std::optional<float>(static_cast<float>(*fanState_.dutyPercent / 100.0)) : std::nullopt);
+         refButton({x, 424, 270, 52}, "Neu einlesen", Action::FanRefresh, 9, 1, -1);
++        refButton({x + 286, 424, 260, 52}, "GitHub & Hilfe", Action::SupportHelp, 9, 2, -1,
++                  static_cast<int>(support_links::Topic::Fan));
+         ui_.wrappedLabel("Der Prozentwert zeigt die PWM-Ansteuerung des Lüfters. Manuelle Vorgaben sind in diesem Stand gesperrt.",
+                          {x, 505, 740, 90}, 19, Muted);
+     }
+@@ -1993,7 +2005,7 @@ private:
+ 
+     bool glassDialogOpen() const {
+         return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+-               overlay_ == Overlay::ClockOverride;
++               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::SupportLinks;
+     }
+ 
+     void showGlassDialog(Overlay overlay) {
+@@ -2166,11 +2178,87 @@ private:
+         refButton({653, 498, 350, 58}, "Übernehmen", Action::ClockApply, 0, 1);
+     }
+ 
++    void openSupportLinks(int topic) {
++        if (page_ != Page::System || overlay_ != Overlay::None ||
++            topic < 0 || topic >= static_cast<int>(support_links::Topics.size())) return;
++        supportTopic_ = static_cast<support_links::Topic>(topic);
++        showGlassDialog(Overlay::SupportLinks);
++    }
++
++    void startSupportDownload() {
++        if (overlay_ != Overlay::SupportLinks || download_.busy()) return;
++        const auto& info = support_links::Topics[static_cast<std::size_t>(supportTopic_)];
++        if (!info.asset) return;
++        activeDownload_ = supportTopic_;
++        if (!download_.start(*info.asset)) notice("Download konnte nicht gestartet werden.");
++    }
++
++    std::string supportDownloadStatus() const {
++        if (activeDownload_ != supportTopic_)
++            return download_.busy() ? "Ein anderer Download läuft." : "";
++        using support_download::State;
++        switch (download_.state()) {
++            case State::Running: return "Download läuft · " + std::to_string(download_.percent()) + " %";
++            case State::Saved: return "ZIP geprüft und in NEBULOX/downloads gespeichert.";
++            case State::AlreadyPresent: return "Die Datei liegt bereits in NEBULOX/downloads.";
++            case State::StorageError: return "Speichern fehlgeschlagen. Prüfe die microSD.";
++            case State::NetworkError: return "GitHub konnte nicht erreicht werden. Nutze den QR-Code.";
++            case State::VerificationFailed: return "Prüfsumme weicht ab. Öffne die Release-Seite.";
++            case State::Canceled: return "Download abgebrochen.";
++            case State::Idle: return "";
++        }
++        return "";
++    }
++
++    void drawSupportQr(const support_links::Qr& qr, int centerX, int top) {
++        constexpr int cell = 5;
++        constexpr int quiet = 4 * cell;
++        const int width = qr.size * cell + 2 * quiet;
++        const int left = centerX - width / 2;
++        ui_.rect({left, top, width, width}, {255, 255, 255, 255});
++        for (int row = 0; row < qr.size; ++row) {
++            const auto bits = qr.rows[row];
++            for (int col = 0; col < qr.size;) {
++                if (((bits >> col) & 1u) == 0) { ++col; continue; }
++                const int start = col;
++                while (col < qr.size && ((bits >> col) & 1u)) ++col;
++                ui_.rect({left + quiet + start * cell, top + quiet + row * cell, (col - start) * cell, cell},
++                         {0, 0, 0, 255});
++            }
++        }
++    }
++
++    void supportLinksDialog() {
++        const auto& info = support_links::Topics[static_cast<std::size_t>(supportTopic_)];
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 183});
++        ui_.panel({100, 52, 1080, 606});
++        ui_.label(info.title, 142, 82, 34, White, 995);
++        ui_.wrappedLabel(info.description, {142, 137, 995, 65}, 21, Muted);
++        for (std::size_t i = 0; i < info.sources.size(); ++i) {
++            const auto& link = info.sources[i];
++            const int left = 142 + static_cast<int>(i) * 510;
++            ui_.panel({left, 206, 485, 329});
++            ui_.centered(link.label, {left + 8, 213, 469, 37}, 21, White);
++            drawSupportQr(link.qr, left + 242, 253);
++            ui_.centered(link.address, {left + 8, 499, 469, 30}, 16, Cyan);
++        }
++        if (info.asset) {
++            const auto status = supportDownloadStatus();
++            ui_.label(status.empty() ? info.asset->fileName : status, 142, 548, 19, Muted, 995);
++        } else ui_.label("QR-Code mit dem Handy scannen.", 142, 548, 19, Muted, 995);
++        refButton({142, 588, 240, 50}, "Schließen", Action::Cancel, 0, 0);
++        if (info.asset && download_.busy() && activeDownload_ == supportTopic_)
++            refButton({845, 588, 292, 50}, "Download abbrechen", Action::SupportCancel, 0, 1);
++        else if (info.asset && !download_.busy())
++            refButton({845, 588, 292, 50}, "ZIP herunterladen", Action::SupportDownload, 0, 1);
++    }
++
+     void modal() {
+         controlCount_ = 0;
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+         if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+         if (overlay_ == Overlay::ClockOverride) { clockDialog(); return; }
++        if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
+         if (overlay_ == Overlay::Quick) {
+             const float progress = flow::smooth(quickProgress_);
+             const int x = 1280 - static_cast<int>(545 * progress);
+@@ -2525,6 +2613,11 @@ private:
+                 break;
+             case Action::ClockApply: applyClockDialog(); break;
+             case Action::FanRefresh: sampledPerformancePane_ = -1; metricsReady_ = false; break;
++            case Action::SupportHelp: openSupportLinks(item.parameter); break;
++            case Action::SupportDownload: startSupportDownload(); break;
++            case Action::SupportCancel:
++                if (overlay_ == Overlay::SupportLinks && activeDownload_ == supportTopic_) download_.cancel();
++                break;
+             case Action::Cancel: closeOverlay(); break;
+             case Action::Quit:
+                 if (!native_home::suspendedTitle()) {

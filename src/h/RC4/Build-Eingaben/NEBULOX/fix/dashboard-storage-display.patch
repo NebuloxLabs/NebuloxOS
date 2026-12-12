@@ -1,0 +1,237 @@
+diff --git a/source/library.cpp b/source/library.cpp
+index 735e5a4..da22894 100644
+--- a/source/library.cpp
++++ b/source/library.cpp
+@@ -1,11 +1,38 @@
+ #include "library.hpp"
+ #include "flow_motion.hpp"
++#include "application_label.hpp"
+ 
+ #include <SDL_image.h>
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdio>
+ #include <cstring>
++#include <span>
++
++namespace {
++bool hasOnlyDependentContent(u64 title) {
++    std::array<NsApplicationContentMetaStatus, 16> records{};
++    constexpr auto MaxRecords = 2048;
++    constexpr auto batchSize = static_cast<s32>(records.size());
++    bool foundDependent = false;
++    for (s32 offset = 0; offset < MaxRecords; offset += batchSize) {
++        s32 count = 0;
++        const Result rc = nsListApplicationContentMetaStatus(title, offset, records.data(), batchSize, &count);
++        if (R_FAILED(rc) || count < 0 || count > batchSize) return false;
++        for (s32 i = 0; i < count; ++i) {
++            const auto& entry = records[i];
++            if (entry.meta_type == NcmContentMetaType_Application) return false;
++            const bool local = entry.storageID == NcmStorageId_SdCard ||
++                               entry.storageID == NcmStorageId_BuiltInUser;
++            if (local && (entry.meta_type == NcmContentMetaType_Patch ||
++                          entry.meta_type == NcmContentMetaType_AddOnContent ||
++                          entry.meta_type == NcmContentMetaType_DataPatch)) foundDependent = true;
++        }
++        if (count < batchSize) return foundDependent;
++    }
++    return false;
++}
++} // namespace
+ 
+ Library::Library(SDL_Renderer* renderer)
+     : renderer_(renderer), result_(nsInitialize()), serviceOpen_(R_SUCCEEDED(result_)) {
+@@ -26,7 +53,8 @@ Library::Library(SDL_Renderer* renderer)
+             if (!id) continue;
+             bool installed = false;
+             // Retain the original record if this start context cannot query installation status.
+-            if (R_FAILED(nsIsAnyApplicationEntityInstalled(id, &installed)) || installed) ids_.push_back(id);
++            if (R_FAILED(nsIsAnyApplicationEntityInstalled(id, &installed)) ||
++                (installed && !hasOnlyDependentContent(id))) ids_.push_back(id);
+         }
+         if (read < static_cast<s32>(records.size())) return;
+     }
+@@ -119,23 +147,33 @@ void Library::load(Slot& slot, int index) {
+     u64 size = 0;
+     const Result rc = nsGetApplicationControlData(
+         NsApplicationControlSource_Storage, title.id, &buffer_, sizeof(buffer_), &size);
+-    if (R_FAILED(rc) || size < sizeof(buffer_.nacp) || size > sizeof(buffer_)) return;
+-
+-    const auto& metadata = buffer_.nacp;
+-    // Titles with startup account restrictions retain Horizon's user selector.
+-    title.localProfileSelection = metadata.startup_user_account <= 1 &&
+-                                  !metadata.required_network_service_license_on_launch;
+-    NacpLanguageEntry* entry = nullptr;
+-    if (R_SUCCEEDED(nacpGetLanguageEntry(&buffer_.nacp, &entry)) && entry) {
+-        if (entry->name[0]) title.name.assign(entry->name, strnlen(entry->name, sizeof(entry->name)));
+-        title.publisher.assign(entry->author, strnlen(entry->author, sizeof(entry->author)));
++    std::span<const u8> image;
++    bool hasLiveName = false;
++    if (R_SUCCEEDED(rc) && size >= sizeof(buffer_.nacp) && size <= sizeof(buffer_)) {
++        const auto& metadata = buffer_.nacp;
++        // Titles with startup account restrictions retain Horizon's user selector.
++        title.localProfileSelection = metadata.startup_user_account <= 1 &&
++                                      !metadata.required_network_service_license_on_launch;
++        NacpLanguageEntry* entry = nullptr;
++        if (R_SUCCEEDED(nacpGetLanguageEntry(&buffer_.nacp, &entry)) && entry) {
++            hasLiveName = entry->name[0] != 0;
++            if (hasLiveName) title.name.assign(entry->name, strnlen(entry->name, sizeof(entry->name)));
++            title.publisher.assign(entry->author, strnlen(entry->author, sizeof(entry->author)));
++        }
++        const auto& version = buffer_.nacp.display_version;
++        title.version.assign(version, strnlen(version, sizeof(version)));
++        const auto iconSize = size - offsetof(NsApplicationControlData, icon);
++        if (application_label::coverDimensions(buffer_.icon, iconSize)) image = {buffer_.icon, iconSize};
+     }
+-    const auto& version = buffer_.nacp.display_version;
+-    title.version.assign(version, strnlen(version, sizeof(version)));
+-
+-    const auto iconSize = size - offsetof(NsApplicationControlData, icon);
+-    if (iconSize > 0) {
+-        SDL_RWops* jpg = SDL_RWFromConstMem(buffer_.icon, static_cast<int>(iconSize));
++    if (!hasLiveName) {
++        auto cache = application_label::name(title.id);
++        if (!cache.name.empty()) title.name = std::move(cache.name);
++        if (title.publisher.empty()) title.publisher = std::move(cache.publisher);
++    }
++    const auto cachedIcon = image.empty() ? application_label::cover(title.id) : std::vector<u8>{};
++    if (!cachedIcon.empty()) image = cachedIcon;
++    if (!image.empty()) {
++        SDL_RWops* jpg = SDL_RWFromConstMem(image.data(), static_cast<int>(image.size()));
+         if (!jpg) return;
+         SDL_Surface* decoded = IMG_Load_RW(jpg, 1);
+         if (!decoded) return;
+diff --git a/source/main.cpp b/source/main.cpp
+index c58a7f0..3596348 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -3041,16 +3041,16 @@ private:
+ 
+     void storageCapacity(const storage_center::Volume& volume, int x, int width) {
+         ui_.panel({x, 76, width, 90});
+-        ui_.label(storage_center::volumeName(volume.id), x + 14, 83, 19, White, width - 28);
++        ui_.label(storage_center::volumeName(volume.id), x + 14, 83, 18, White, width - 28);
+         if (!volume.total) {
+-            ui_.label("Kapazität nicht verfügbar", x + 14, 117, 17, Muted, width - 28);
++            ui_.label("Kapazität nicht verfügbar", x + 14, 117, 18, Muted, width - 28);
+             return;
+         }
+         const auto used = volume.total - volume.free;
+         const auto percent = static_cast<unsigned>(100.0 * used / volume.total);
+         ui_.label(premium::storageSize(used) + " / " + premium::storageSize(volume.total) +
+-                   " · " + std::to_string(percent) + "%", x + 14, 110, 17, White, width - 28);
+-        ui_.label(ui_.localized("Frei") + " " + premium::storageSize(volume.free), x + 14, 134, 17, Muted, width - 28);
++                   " · " + std::to_string(percent) + "%", x + 14, 110, 18, White, width - 28);
++        ui_.label(ui_.localized("Frei") + " " + premium::storageSize(volume.free), x + 14, 134, 18, Muted, width - 28);
+     }
+ 
+     void storageView() {
+@@ -3064,13 +3064,13 @@ private:
+         storageCapacity(storageSnapshot_ ? storageSnapshot_->volumes[0] : sd, 42, 316);
+         storageCapacity(storageSnapshot_ ? storageSnapshot_->volumes[1] : internal, 366, 329);
+         ui_.panel({703, 76, 525, 90});
+-        ui_.label("Erfasste Anwendersoftware", 717, 83, 19, White, 497);
++        ui_.label("Erfasste Anwendersoftware", 717, 83, 18, White, 497);
+         if (storageSnapshot_) {
+             const auto& t = storageSnapshot_->totals;
+             auto total = std::to_string(t.titles) + " " + ui_.localized("Titel") + " · " + premium::storageSize(t.all);
+             if (t.shared) total += " · " + ui_.localized("Geteilt") + " " + premium::storageSize(t.shared);
+             ui_.label(total,
+-                      717, 110, 17, White, 497);
++                      717, 110, 18, White, 497);
+             ui_.label(ui_.localized("Basis") + " " + premium::storageSize(t.base) + "  ·  " +
+                       ui_.localized("Updates") + " " + premium::storageSize(t.update) + "  ·  DLC " +
+                       premium::storageSize(t.dlc), 717, 134, 16, Muted, 497);
+@@ -3079,8 +3079,13 @@ private:
+         constexpr int widths[]{165, 118, 126, 104, 163, 299};
+         int fx = 42;
+         for (int i = 0; i < 6; ++i) {
+-            refButton({fx, 176, widths[i], 37}, filters[i], Action::StorageFilter, 0, i,
+-                      -1, i, static_cast<int>(storageFilter_) == i);
++            const SDL_Rect tab{fx, 176, widths[i], 37};
++            const bool active = focus(0, i);
++            const bool selected = static_cast<int>(storageFilter_) == i;
++            ui_.panel(tab, active, selected);
++            ui_.centered(filters[i], {tab.x + 6, tab.y, tab.w - 12, tab.h}, 18,
++                         active || selected ? Cyan : White);
++            add(tab, Action::StorageFilter, 0, i, i);
+             fx += widths[i] + 7;
+         }
+         refButton({fx, 176, 1228 - fx, 37}, "Aktualisieren", Action::StorageRefresh, 0, 6);
+@@ -3099,10 +3104,10 @@ private:
+         if (!storageSnapshot_->complete) {
+             char error[16]{};
+             std::snprintf(error, sizeof(error), "0x%08X", storageSnapshot_->error);
+-            ui_.label(ui_.localized("Inventar unvollständig") + " · " + error, 57, 285, 17, Muted, 675);
++            ui_.label(ui_.localized("Inventar unvollständig") + " · " + error, 57, 285, 18, Muted, 675);
+         }
+         if (storageRows_.empty()) {
+-            ui_.label("Keine passenden Inhalte", 57, 320, 19, Muted, 675);
++            ui_.label("Keine passenden Inhalte", 57, 320, 18, Muted, 675);
+             return;
+         }
+         const size_t first = storagePage_ * StoragePageSize;
+@@ -3117,21 +3122,21 @@ private:
+             const bool active = focus(row, 0);
+             ui_.panel({54, y, 681, 42}, active, selected);
+             ui_.label(item.name.empty() ? ui_.localized(storageFallback(item)) : item.name,
+-                      65, y + 2, 17, active || selected ? Cyan : White, 455, Graphics::Content::Verbatim);
++                      65, y + 2, 18, active || selected ? Cyan : White, 455, Graphics::Content::Verbatim);
+             const auto info = ui_.localized(storageType(item)) + " · " + hexId(key.id) + " · " +
+                               ui_.localized(volumeName(key.storage));
+-            ui_.label(info, 65, y + 22, 13, Muted, 475);
+-            ui_.label(storageItemSize(item), 555, y + 10, 17, White, 160);
++            ui_.label(info, 65, y + 22, 16, Muted, 475);
++            ui_.label(storageItemSize(item), 555, y + 10, 18, White, 160);
+             add({54, y, 681, 42}, Action::StorageSelect, row, 0, static_cast<int>(i));
+         }
+         if (first) refButton({54, 594, 153, 39}, "Vorherige", Action::StoragePage, 8, 0, -1, -1);
+         if (end < storageRows_.size())
+             refButton({215, 594, 153, 39}, "Nächste", Action::StoragePage, 8, 1, -1, 1);
+         ui_.label(std::to_string(first + 1) + "–" + std::to_string(end) + " / " + std::to_string(storageRows_.size()),
+-                  388, 603, 17, Muted, 320);
++                  388, 603, 18, Muted, 320);
+ 
+         const auto* item = storageSelected();
+-        if (!item) { ui_.label("Inhalt auswählen", 770, 285, 23, White, 440); return; }
++        if (!item) { ui_.label("Inhalt auswählen", 770, 285, 22, White, 440); return; }
+         const auto& key = item->selection;
+         if (storageCover_) ui_.texture(storageCover_.get(), {770, 285, 74, 74});
+         else {
+@@ -3139,7 +3144,7 @@ private:
+             mark(6, 797, 312, Cyan);
+         }
+         const auto name = item->name.empty() ? ui_.localized(storageFallback(*item)) : item->name;
+-        ui_.wrappedLabel(name, {855, 284, 350, 49}, 20, White, Graphics::Content::Verbatim);
++        ui_.wrappedLabel(name, {855, 284, 350, 49}, 22, White, Graphics::Content::Verbatim);
+         ui_.label(ui_.localized(storageType(*item)) + " · " + ui_.localized(stateName(item->status)),
+                   855, 335, 16, Muted, 350);
+         ui_.label("Title-ID " + hexId(key.id), 770, 367, 16, White, 440);
+@@ -3198,13 +3203,13 @@ private:
+         const auto& key = item->selection;
+         ui_.label(storageRemovalBusy_ ? "Deinstallation läuft …" :
+             storageRemoval_->whole ? "Gesamte Software deinstallieren?" : "Diesen Inhalt deinstallieren?",
+-            268, 183, 30, White, 744);
++            268, 183, 26, White, 744);
+         ui_.label(item->name.empty() ? ui_.localized(storageFallback(*item)) : item->name,
+-                  268, 247, 24, White, 744, Graphics::Content::Verbatim);
++                  268, 247, 26, White, 744, Graphics::Content::Verbatim);
+         ui_.label(storage_center::hexId(storageRemoval_->whole ? key.owner : key.id) + " · " +
+                   (storageRemoval_->whole ? std::to_string(storageRemoval_->selection.size()) + " " + ui_.localized("Bestandteile")
+                     : ui_.localized(storage_center::volumeName(key.storage)) + " · " + storageItemSize(*item)),
+-                  268, 286, 19, Muted, 744);
++                  268, 286, 18, Muted, 744);
+         if (storageRemoval_->whole) {
+             const auto& stats = storageSelectedTotals_;
+             ui_.label(ui_.localized("Basis") + " " + premium::storageSize(stats.base) + " · " +
+@@ -3212,8 +3217,8 @@ private:
+                       premium::storageSize(stats.dlc) + " · " + ui_.localized("Gesamt") + " " + premium::storageSize(stats.all),
+                       268, 324, 18, Muted, 744);
+         }
+-        ui_.label("Freigegeben wird nur exklusiv belegter Speicher.", 268, 373, 17, Muted, 744);
+-        ui_.label("Spielstände bleiben erhalten.", 268, 412, 21, White, 744);
++        ui_.label("Freigegeben wird nur exklusiv belegter Speicher.", 268, 373, 18, Muted, 744);
++        ui_.label("Spielstände bleiben erhalten.", 268, 412, 22, White, 744);
+         if (storageRemovalBusy_) return;
+         refButton({268, 483, 348, 52}, "Abbrechen", Action::Cancel, 0, 0);
+         refButton({644, 483, 368, 52}, "Deinstallieren", Action::StorageConfirm, 0, 1);

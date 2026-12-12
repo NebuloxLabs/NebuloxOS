@@ -1,0 +1,94 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index f9e86e0..5d816bc 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1190,6 +1190,39 @@ private:
+         }
+     }
+ 
++    void drawModProgress() {
++        using Phase = mod_manager::Phase;
++        const auto& progress = worker_.modProgress();
++        const auto phase = progress.phase.load(std::memory_order_relaxed);
++        const char* status = "";
++        switch (phase) {
++            case Phase::Search: status = "Online-Mods werden gesucht …"; break;
++            case Phase::Import: status = "SD-Import wird durchsucht …"; break;
++            case Phase::FindFiles: status = "Download-Dateien werden gesucht …"; break;
++            case Phase::Download: status = "Mod wird heruntergeladen …"; break;
++            case Phase::SaveDownload: status = "Download wird auf der microSD gespeichert …"; break;
++            case Phase::Inspect: status = "Mod-Paket wird geprüft …"; break;
++            case Phase::Apply: status = "Mod-Änderung wird verarbeitet …"; break;
++        }
++        ui_.label(status,101,213,26,Cyan,1050);
++        if (modItem_) ui_.label(modItem_->name,101,260,20,White,1050);
++
++        constexpr SDL_Rect bar{101,317,1074,8};
++        ui_.rect(bar,paletteDivider());
++        if (phase == Phase::Download && modItem_ && modItem_->size) {
++            const auto written = std::min(progress.downloaded.load(std::memory_order_relaxed), modItem_->size);
++            const double fraction = static_cast<double>(written) / modItem_->size;
++            ui_.rect({bar.x,bar.y,static_cast<int>(bar.w * fraction),bar.h},Cyan);
++            ui_.label(std::to_string(static_cast<int>(fraction * 100)) + " %",101,345,18,Muted,1050);
++        } else {
++            constexpr int width = 156;
++            const int tick = static_cast<int>(SDL_GetTicks() % 1800);
++            const float cycle = 1.0f - std::abs(tick - 900) / 900.0f;
++            const int x = bar.x + static_cast<int>((bar.w - width) * flow::smooth(cycle));
++            ui_.rect({x,bar.y,width,bar.h},Cyan);
++        }
++    }
++
+     void modManagerDialog() {
+         ui_.rect({0,0,Width,Height},{0,5,12,220});
+         ui_.panel({72,56,1136,609});
+@@ -1198,7 +1231,7 @@ private:
+             ui_.label(game->name + (game->version.empty() ? "" : " · " + game->version),101,131,22,White,1050);
+         ui_.line(101,171,1175,171,paletteDivider());
+         if (modRequest_) {
+-            ui_.label(modBusyWriting_ ? "Änderung wird vorbereitet und geprüft …" : "Anfrage läuft …",101,213,22,Muted,1050);
++            drawModProgress();
+             if (!modBusyWriting_) refButton({101,586,204,49},"Abbrechen",Action::ModBack,0,0);
+             return;
+         }
+diff --git a/source/management_worker.cpp b/source/management_worker.cpp
+index f7492fb..f14f2fc 100644
+--- a/source/management_worker.cpp
++++ b/source/management_worker.cpp
+@@ -28,6 +28,7 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     data_ = std::move(data);
+     workflow_ = std::move(workflow);
+     mod_ = std::move(mod);
++    if (mod_) modProgress_.resetFor(*mod_);
+     cancelPreview_.store(false, std::memory_order_relaxed);
+     result_ = {request, {}};
+ 
+@@ -53,7 +54,7 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+ void Worker::run(void* context) {
+     auto& worker = *static_cast<Worker*>(context);
+     if (worker.mod_) {
+-        worker.result_.modReply = mod_manager::run(*worker.mod_, worker.cancelPreview_);
++        worker.result_.modReply = mod_manager::run(*worker.mod_, worker.cancelPreview_, worker.modProgress_);
+         worker.mod_.reset();
+         worker.done_.store(true, std::memory_order_release);
+         return;
+diff --git a/source/management_worker.hpp b/source/management_worker.hpp
+index c1fd9a4..9c476d0 100644
+--- a/source/management_worker.hpp
++++ b/source/management_worker.hpp
+@@ -24,6 +24,7 @@ public:
+     Worker& operator=(const Worker&) = delete;
+ 
+     bool busy() const { return active_; }
++    const mod_manager::Progress& modProgress() const { return modProgress_; }
+     void start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
+                std::optional<shared_cheats::Change> change = {},
+                std::optional<RemovalRequest> removal = {}, std::optional<DataRequest> data = {},
+@@ -45,6 +46,7 @@ private:
+     std::optional<DataRequest> data_;
+     std::optional<shared_cheats::Workflow> workflow_;
+     std::optional<mod_manager::Request> mod_;
++    mod_manager::Progress modProgress_;
+     std::atomic_bool cancelPreview_{false};
+     Completion result_;
+ 

@@ -1,0 +1,191 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 48f3d1b..520012c 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -6,6 +6,7 @@
+ #include "video_capture.hpp"
+ #include "home_session.hpp"
+ #include "homebrew_usb.hpp"
++#include "network_settings.hpp"
+ #include "mission_config.hpp"
+ #include "mission_status.hpp"
+ #include "performance_clock.hpp"
+@@ -45,7 +46,7 @@ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overvi
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
++                    WifiToggle, WifiSetup, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -350,6 +351,9 @@ private:
+     mission_control::Config missionConfig_;
+     mission_control::Values missionDraft_;
+     int settingsPane_ = 0;
++    network_settings::State networkState_;
++    bool networkSampleReady_ = false;
++    Uint32 networkSampleTime_ = 0;
+     int cheatTab_ = 0;
+     Page cheatReturn_ = Page::Home;
+     int cheatGameIndex_ = 0;
+@@ -1356,9 +1360,8 @@ private:
+         if (R_SUCCEEDED(result)) { cheatQuery_ = query; cheatPage_ = 0; cheatEntry_ = -1; }
+     }
+ 
+-    void sidebar(std::span<const char* const> names, int selected, SDL_Rect bounds) {
++    void sidebar(std::span<const char* const> names, int selected, SDL_Rect bounds, std::span<const int> icons) {
+         ui_.panel(bounds);
+-        constexpr int icons[]{7, 13, 4, 6, 10, 1, 15, 5};
+         for (size_t i = 0; i < names.size(); ++i) {
+             const SDL_Rect item{bounds.x + 13, bounds.y + 12 + static_cast<int>(i) * 67, bounds.w - 26, 57};
+             refButton(item, names[i], Action::Pane, static_cast<int>(i) + 1, 0,
+@@ -1366,10 +1369,72 @@ private:
+         }
+     }
+ 
+-    void networkRows(int x, int y) {
+-        infoLine("Verbindung", metrics_.network, x, y, 760);
+-        infoLine("IPv4-Adresse", metrics_.ip.empty() ? premium::Unavailable : metrics_.ip, x, y + 57, 760);
+-        infoLine("Netzwerkdiagnose", premium::Unavailable, x, y + 114, 760);
++    void networkView(int x) {
++        using network_settings::Connection;
++        const auto& state = networkState_;
++        const char* connection = "Nicht verfügbar";
++        switch (state.connection) {
++            case Connection::Unknown: break;
++            case Connection::Disconnected: connection = "Nicht verbunden"; break;
++            case Connection::Connecting: connection = "Verbindet …"; break;
++            case Connection::Wifi: connection = "WLAN verbunden"; break;
++            case Connection::Ethernet: connection = "LAN verbunden"; break;
++        }
++        const auto wifiEnabled = state.wifiEnabled;
++        infoLine("WLAN", wifiEnabled ? (*wifiEnabled ? "Ein" : "Aus") : premium::Unavailable, x, 165, 798);
++        infoLine("Verbindung", connection, x, 230, 798);
++        infoLine("WLAN-Name", state.ssid.empty() ? premium::Unavailable : state.ssid, x, 295, 798);
++        infoLine("IPv4-Adresse", state.ipv4.empty() ? premium::Unavailable : state.ipv4, x, 360, 798);
++        if (state.canSetWifi && wifiEnabled)
++            refButton({x, 443, 352, 56}, *wifiEnabled ? "WLAN ausschalten" : "WLAN einschalten",
++                      Action::WifiToggle, 4, 1);
++        refButton({x + 367, 443, 430, 56}, "WLAN suchen & verbinden", Action::WifiSetup, 4, 2);
++        const char* hint = "Netzwerke und Passwort wählst du im Nintendo-WLAN-Dialog.";
++        if (state.canSetWifi && wifiEnabled && !*wifiEnabled) hint = "Schalte WLAN ein, um nach Netzwerken zu suchen.";
++        else if (!state.canSetWifi) hint = "Der WLAN-Schalter ist in diesem Systemkontext nicht verfügbar.";
++        ui_.wrappedLabel(hint, {x, 532, 798, 58}, 18, Muted);
++    }
++
++    bool networkSettingsOpen() const {
++        return page_ == Page::Design && settingsPane_ == 3 && overlay_ == Overlay::None;
++    }
++
++    void updateNetworkSettings() {
++        if (!networkSettingsOpen()) {
++            networkSampleReady_ = false;
++            return;
++        }
++        const auto now = SDL_GetTicks();
++        if (networkSampleReady_ && now - networkSampleTime_ < 2000) return;
++        networkState_ = network_settings::read();
++        networkSampleReady_ = true;
++        networkSampleTime_ = now;
++    }
++
++    void toggleWifi() {
++        if (!networkSettingsOpen() || !networkState_.wifiEnabled) return;
++        const bool enabled = !*networkState_.wifiEnabled;
++        const auto result = network_settings::setWifiEnabled(enabled);
++        networkSampleReady_ = false;
++        metricsReady_ = false;
++        if (R_FAILED(result)) showActionFailure("WLAN umschalten", result);
++    }
++
++    void openWifiSetup() {
++        if (!networkSettingsOpen()) return;
++        networkState_ = network_settings::read();
++        if (networkState_.canSetWifi && networkState_.wifiEnabled && !*networkState_.wifiEnabled) {
++            notice("Schalte WLAN ein, um Netze zu suchen.");
++            return;
++        }
++        finishDashboardRecording();
++        native_home::logLifecycle("wifi-setup-begin");
++        const auto result = network_settings::openWifiSetup();
++        native_home::logLifecycle("wifi-setup-result", "rc=0x%08X", result);
++        networkSampleReady_ = false;
++        metricsReady_ = false;
++        if (R_FAILED(result))
++            showActionFailure("Nintendo-WLAN-Dialog öffnen", result);
+     }
+ 
+     void track(SDL_Rect box, std::optional<float> value) {
+@@ -1692,9 +1757,10 @@ private:
+ 
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+-            "Netzwerk", "Controller Center", "Akku-Informationen", "Systeminformationen"};
++            "Controller Center", "Akku-Informationen", "Systeminformationen"};
+         viewTitle("Systemtools");
+-        sidebar(panes, systemPane_, {38, 84, 385, 566});
++        constexpr int icons[]{7, 13, 4, 6, 1, 15, 5};
++        sidebar(panes, systemPane_, {38, 84, 385, 566}, icons);
+         const int x = 458;
+         auto hz = [](std::uint32_t value) {
+             return value ? std::to_string(value / 1000000) + " MHz" : std::string("Nicht verfügbar");
+@@ -1732,7 +1798,7 @@ private:
+         }
+ 
+         ui_.panel({441, 84, 787, 566});
+-        if (systemPane_ == 5) {
++        if (systemPane_ == 4) {
+             controllerCenter(x);
+             return;
+         }
+@@ -1748,8 +1814,7 @@ private:
+             infoLine("Frei", metrics_.sdTotal ? premium::storageSize(metrics_.sdFree) : premium::Unavailable, x, 296, 747);
+             track({x, 370, 747, 12}, metrics_.sdTotal ? std::optional<float>(static_cast<float>(used) / metrics_.sdTotal) : std::nullopt);
+             refButton({x, 430, 249, 55}, "Dateimanager", Action::Files, 1, 1, 6);
+-        } else if (systemPane_ == 4) networkRows(x, 170);
+-        else if (systemPane_ == 6) {
++        } else if (systemPane_ == 5) {
+             infoLine("Akkustand", metrics_.battery < 0 ? premium::Unavailable : batteryText(), x, 170, 747);
+             infoLine("Ladegerät", metrics_.charger < 0 ? premium::Unavailable :
+                      (metrics_.charger == PsmChargerType_Unconnected ? "Nicht verbunden" : "Verbunden"), x, 233, 747);
+@@ -1805,7 +1870,8 @@ private:
+         constexpr const char* panes[]{"Design & Darstellung", "Audio", "Controller", "Netzwerk", "System",
+                                      "Sprache", "Updates", "Über NEBULØX OS"};
+         viewTitle("Einstellungen");
+-        sidebar(panes, settingsPane_, {39, 84, 307, 566});
++        constexpr int icons[]{7, 13, 4, 10, 6, 1, 15, 5};
++        sidebar(panes, settingsPane_, {39, 84, 307, 566}, icons);
+         ui_.panel({360, 84, 869, 566});
+         const int x = 386;
+         ui_.label(panes[settingsPane_], x, 104, 26, White, 791);
+@@ -1869,10 +1935,10 @@ private:
+             infoLine("Controllerstatus", padIsConnected(&pad_) ? "Verbunden" : "Nicht verbunden", x, 321, 798);
+             infoLine("Empfindlichkeit / Vibration", premium::Unavailable, x, 381, 798);
+             refButton({x, 458, 392, 54}, "Controller verwalten", Action::PairController, 2, 1, 1);
+-        } else if (settingsPane_ == 3) networkRows(x, 246);
++        } else if (settingsPane_ == 3) networkView(x);
+         else if (settingsPane_ == 4) {
+             infoLine("Version", "0.1.12", x, 246, 798);
+-            button({x, 304, 365, 50}, "Systeminformationen", Action::System, 1, 1, 7);
++            button({x, 304, 365, 50}, "Systeminformationen", Action::System, 1, 1, 6);
+             button({x + 381, 304, 365, 50}, "Bootscreen ansehen", Action::Replay, 1, 2);
+             infoLine("Logs / Cache / Sicherheit", premium::Unavailable, x, 384, 798);
+         } else if (settingsPane_ == 5) {
+@@ -2690,6 +2756,7 @@ private:
+         pollVideo();
+         updateMetrics();
+         updatePerformance();
++        updateNetworkSettings();
+         if (overlay_ == Overlay::Quick) {
+             const float step = std::min(seconds, 0.066f) * 4;
+             quickProgress_ = std::clamp(quickProgress_ + (quickOpening_ ? step : -step), 0.0f, 1.0f);
+@@ -3187,6 +3254,8 @@ private:
+             case Action::FanRefresh: sampledPerformancePane_ = -1; break;
+             case Action::FanBoost: toggleFanBoost(); break;
+             case Action::FanAutomatic: stopFanBoost(); break;
++            case Action::WifiToggle: toggleWifi(); break;
++            case Action::WifiSetup: openWifiSetup(); break;
+             case Action::SupportHelp: openSupportLinks(item.parameter); break;
+             case Action::SupportDownload: startSupportDownload(false); break;
+             case Action::SupportInstallPreview: openSupportInstallPreview(); break;

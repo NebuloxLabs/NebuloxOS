@@ -1,0 +1,341 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics.hpp"
++#include "game_favorites.hpp"
+ #include "library.hpp"
+ #include "coverflow.hpp"
+ #include "management_worker.hpp"
+@@ -38,6 +39,10 @@
+ constexpr const char* BackgroundPath = "romfs:/dashboard.jpg";
+ constexpr const char* LogoPath = "romfs:/neboluxlogo_small.png";
+ constexpr int Margin = 42;
++constexpr int FavoritesPerPage = 6;
++constexpr int StarIcon = 16;
++constexpr int FavoritesDetailRow = 8;
++constexpr int TitleGalleryRow = 9;
+ constexpr int SystemToolsContentX = 458;
+ constexpr int HomebrewToolsPane = 6;
+ constexpr int SystemInformationPane = 7;
+@@ -46,7 +51,7 @@
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+-enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage };
++enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites };
+ enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+@@ -56,7 +61,8 @@
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+                     WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+                     StorageOpen, StorageFilter, StorageSort, StorageScope, StorageSearch, StorageRefresh,
+-                    StorageSelect, StoragePage, StorageRemove, StorageConfirm };
++                    StorageSelect, StoragePage, StorageRemove, StorageConfirm,
++                    Favorites, FavoriteGame, FavoritePage, ToggleFavorite };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -255,7 +261,10 @@
+     polish::SelectionLights selectionLights_;
+     polish::MenuSweep menuSweep_;
+     flow::DetailMotion detailMotion_;
+-    std::array<float, 7> tileHighlight_{};
++    std::array<float, 8> tileHighlight_{};
++    game_favorites::Store favorites_{"sdmc:/config/NEBULOX_HOME_TEST/game-favorites"};
++    std::vector<int> favoriteGames_;
++    size_t favoritePage_ = 0;
+     Section section_ = Section::Overview;
+     management::Worker worker_;
+     unsigned reportRequest_ = 0;
+@@ -584,6 +593,16 @@
+             case 13: arc(10, 12, 9, Pi, 2 * Pi); line(10, 12, 15, 6); line(4, 16, 16, 16); break;
+             case 14: line(5, 2, 5, 18); line(5, 18, 17, 10); line(17, 10, 5, 2); break;
+             case 15: box(4, 4, 12, 14); box(7, 1, 6, 3); break;
++            case StarIcon: {
++                constexpr SDL_Point points[]{{10, 0}, {13, 7}, {20, 7}, {15, 12}, {17, 19},
++                                            {10, 15}, {3, 19}, {5, 12}, {0, 7}, {7, 7}};
++                for (size_t i = 0; i < std::size(points); ++i) {
++                    const auto from = points[i];
++                    const auto to = points[(i + 1) % std::size(points)];
++                    line(from.x, from.y, to.x, to.y);
++                }
++                break;
++            }
+             default: break;
+         }
+     }
+@@ -632,9 +651,77 @@
+     void header() {
+         ui_.texture(logo_.get(), {42, 81, 230, 40}, &Wordmark);
+         ui_.label("OS", 282, 82, 26, Cyan, 70);
+-        iconButton({Width / 2 - 83, 76, 74, 55}, "", Action::Home, 0, 0, 0);
+-        iconButton({Width / 2 + 9, 76, 74, 55}, "", Action::Power, 0, 1, 5);
++        iconButton({Width / 2 - 129, 76, 74, 55}, "", Action::Home, 0, 0, 0);
++        iconButton({Width / 2 - 37, 76, 74, 55}, "", Action::Favorites, 0, 1, StarIcon);
++        iconButton({Width / 2 + 55, 76, 74, 55}, "", Action::Power, 0, 2, 5);
+         status(1038, 29);
++    }
++
++    size_t favoritePageCount() const {
++        return std::max<size_t>(1, (favoriteGames_.size() + FavoritesPerPage - 1) / FavoritesPerPage);
++    }
++
++    void refreshFavorites() {
++        favoriteGames_.clear();
++        for (int i = 0; i < library_->count(); ++i)
++            if (favorites_.contains(library_->idAt(i))) favoriteGames_.push_back(i);
++        favoritePage_ = std::min(favoritePage_, favoritePageCount() - 1);
++    }
++
++    void favoritesView() {
++        ui_.label("Spiele-Favoriten", Margin, 145, 34, White, 700);
++        if (favoriteGames_.empty()) {
++            ui_.panel({Margin, 198, 1186, 140});
++            if (!favorites_.readable())
++                ui_.label("Favoriten konnten nicht gelesen werden.", 65, 229, 22, White, 1120);
++            else if (R_FAILED(library_->error()))
++                ui_.label("Bibliothek nicht verfügbar", 65, 229, 22, White, 1120);
++            else {
++                ui_.label("Keine verfügbaren Spiele-Favoriten.", 65, 226, 22, White, 1120);
++                ui_.label("Markiere ein Spiel in seinen Spieldetails als Favorit.", 65, 267, 18, Muted, 1120);
++            }
++            return;
++        }
++
++        const auto first = favoritePage_ * FavoritesPerPage;
++        const auto games = std::span<const int>(favoriteGames_).subspan(
++            first, std::min<size_t>(FavoritesPerPage, favoriteGames_.size() - first));
++        library_->updateVisible(games);
++        for (size_t i = 0; i < games.size(); ++i) {
++            const int row = 1 + static_cast<int>(i) / 3;
++            const int column = static_cast<int>(i) % 3;
++            const SDL_Rect box{Margin + column * 400, 196 + (row - 1) * 188, 386, 170};
++            const bool active = focus(row, column);
++            ui_.panel(box, active);
++            const SDL_Rect art{box.x + 16, box.y + 17, 136, 136};
++            const auto* title = library_->cached(games[i]);
++            if (title && title->cover) ui_.roundedImage(title->cover, art, 12);
++            else {
++                ui_.panel(art);
++                mark(2, art.x + 58, art.y + 58, InactiveIcon);
++            }
++            ui_.wrappedLabel(title ? title->name : "Wird geladen …", {box.x + 166, box.y + 27, 202, 113}, 22,
++                             active ? Cyan : White, title ? Graphics::Content::Verbatim : Graphics::Content::Interface);
++            add(box, Action::FavoriteGame, row, column, games[i]);
++        }
++        if (favoritePageCount() > 1) {
++            if (favoritePage_ > 0) refButton({371, 589, 205, 49}, "Vorherige", Action::FavoritePage, 3, 0, -1, -1);
++            ui_.centered(std::to_string(favoritePage_ + 1) + " / " + std::to_string(favoritePageCount()),
++                         {580, 589, 120, 49}, 18, Muted);
++            if (favoritePage_ + 1 < favoritePageCount())
++                refButton({704, 589, 205, 49}, "Nächste", Action::FavoritePage, 3, 1, -1, 1);
++        }
++    }
++
++    void toggleFavorite() {
++        if (page_ != Page::Detail || selected_ < 0 || selected_ >= library_->count()) return;
++        const auto id = library_->idAt(selected_);
++        const bool wasFavorite = favorites_.contains(id);
++        if (!favorites_.toggle(id)) {
++            notice("Favoriten konnten nicht gespeichert werden.");
++            return;
++        }
++        notice(wasFavorite ? "Aus Favoriten entfernt." : "Zu Favoriten hinzugefügt.");
+     }
+ 
+     void themedHome(bool drawCovers) {
+@@ -800,9 +887,9 @@
+         }
+         for (size_t i = 0; i < count; ++i) {
+             const SDL_Rect box{42 + static_cast<int>(i) * 187, 559, 173, 88};
+-            ui_.panel(box, focus(8, static_cast<int>(i)));
++            ui_.panel(box, focus(TitleGalleryRow, static_cast<int>(i)));
+             if (i < titleThumbnails_.size()) ui_.roundedImage(titleThumbnails_[i].get(), {box.x + 3, box.y + 3, box.w - 6, box.h - 6}, 9);
+-            if (ready) add(box, Action::TitleGallery, 8, static_cast<int>(i), static_cast<int>(i));
++            if (ready) add(box, Action::TitleGallery, TitleGalleryRow, static_cast<int>(i), static_cast<int>(i));
+         }
+     }
+ 
+@@ -848,6 +935,16 @@
+             ui_.label(labels[i], box.x + 57, box.y + 14, 22, active ? Cyan : White, box.w - 69);
+             if (detailMotion_.ready())
+                 add(box, i == 0 ? Action::Launch : (i == 6 ? Action::Files : Action::Manage), i + 1, 0, i == 6 ? 1 : i);
++        }
++        if (library_->count() > 0) {
++            const SDL_Rect box{901 + shift, 544, 331, 57};
++            const bool active = tileHighlight_.back() > 0.45f;
++            const bool favorite = favorites_.contains(library_->idAt(selected_));
++            ui_.panel(box, active, favorite);
++            mark(StarIcon, box.x + 19, box.y + 18, active || favorite ? Cyan : InactiveIcon);
++            ui_.label(favorite ? "Aus Favoriten entfernen" : "Zu Favoriten hinzufügen",
++                      box.x + 57, box.y + 14, 18, active || favorite ? Cyan : White, box.w - 69);
++            if (detailMotion_.ready()) add(box, Action::ToggleFavorite, FavoritesDetailRow, 0);
+         }
+         titleGallery();
+     }
+@@ -4479,7 +4576,8 @@
+             const auto shade = static_cast<Uint8>(105 * detailMotion_.pose().lift);
+             ui_.rect({0, 102, Width, 555}, {1, 8, 16, shade});
+         }
+-        if (page_ == Page::Home || page_ == Page::Files || page_ == Page::Gallery || page_ == Page::AppInfo) header();
++        if (page_ == Page::Home || page_ == Page::Favorites || page_ == Page::Files ||
++            page_ == Page::Gallery || page_ == Page::AppInfo) header();
+         else if (page_ != Page::Power) status(1038, 27);
+         const bool homeActive = page_ == Page::Home && overlay_ == Overlay::None;
+         const bool homeHasSelection = homeActive && selected_ >= 0 && selected_ < library_->count();
+@@ -4494,6 +4592,7 @@
+         }
+         switch (page_) {
+             case Page::Home: home(); break;
++            case Page::Favorites: favoritesView(); break;
+             case Page::Detail: detail(); break;
+             case Page::System: systemView(); break;
+             case Page::Storage: storageView(); break;
+@@ -4568,6 +4667,7 @@
+                 view.listPage = reportPage_;
+                 break;
+             case Page::Apps: view.listPage = appPage_; break;
++            case Page::Favorites: view.listPage = favoritePage_; break;
+             case Page::AppInfo: view.app = appSelected_; break;
+             case Page::Files:
+                 view.path = filePath_;
+@@ -4627,6 +4727,9 @@
+             case Page::Detail:
+                 openManagement(view.section);
+                 reportPage_ = view.listPage;
++                break;
++            case Page::Favorites:
++                favoritePage_ = std::min(view.listPage, favoritePageCount() - 1);
+                 break;
+             case Page::Apps:
+                 appPage_ = std::min(view.listPage, apps_.empty() ? 0 : (apps_.size() - 1) / 10);
+@@ -4709,6 +4812,7 @@
+         }
+         page_ = page;
+         overlay_ = Overlay::None;
++        if (page == Page::Favorites) refreshFavorites();
+         row_ = 1;
+         if (page == Page::Design) row_ = settingsPane_ + 1;
+         else if (page == Page::System) row_ = systemPane_ + 1;
+@@ -4808,6 +4912,29 @@
+             case Action::Quick: showOverlay(Overlay::Quick); break;
+             case Action::Launch: launchSelected(); break;
+             case Action::Details: show(Page::Detail); break;
++            case Action::Favorites:
++                if (page_ != Page::Favorites) {
++                    favoritePage_ = 0;
++                    show(Page::Favorites);
++                }
++                break;
++            case Action::FavoriteGame:
++                if (page_ == Page::Favorites && item.parameter >= 0 && item.parameter < library_->count()) {
++                    rememberView();
++                    selected_ = item.parameter;
++                    setPage(Page::Detail);
++                }
++                break;
++            case Action::FavoritePage:
++                if (page_ == Page::Favorites) {
++                    if (item.parameter > 0 && favoritePage_ + 1 < favoritePageCount()) ++favoritePage_;
++                    else if (item.parameter < 0 && favoritePage_ > 0) --favoritePage_;
++                    row_ = 1;
++                    column_ = 0;
++                    controlCount_ = 0;
++                }
++                break;
++            case Action::ToggleFavorite: toggleFavorite(); break;
+             case Action::Manage:
+                 if (const auto section = ManagementSections[static_cast<size_t>(item.parameter)];
+                     section == Section::Cheats) openCheats();
+@@ -5121,7 +5248,7 @@
+         if (overlay_ == Overlay::Exit) return row == 0;
+         if (page_ == Page::Home && row >= 1 && row <= 3) return row != 1 || library_->count() > 0;
+         if (page_ == Page::Detail && section_ == Section::Overview)
+-            return row >= 1 && (row <= 7 || (row == 8 && !titlePictures_.empty()));
++            return row >= 1 && (row <= FavoritesDetailRow || (row == TitleGalleryRow && !titlePictures_.empty()));
+         return page_ == Page::Detail ? row == 1 : row == 0 || row == 1;
+     }
+ 
+@@ -5129,13 +5256,13 @@
+         if (overlay_ == Overlay::Quick) return 0;
+         if (overlay_ == Overlay::Exit) return 1;
+         if (page_ == Page::Home) {
+-            if (row == 0) return 1;
++            if (row == 0) return 2;
+             if (row == 1) return library_->count() - 1;
+             if (row == 3) return 5;
+             return 0;
+         }
+         if (page_ == Page::Detail)
+-            return section_ == Section::Overview ? (row == 8 ? std::max(0, static_cast<int>(std::min<size_t>(4, titlePictures_.size())) - 1) : 0) : (reportPageCount() > 1 ? 2 : 0);
++            return section_ == Section::Overview ? (row == TitleGalleryRow ? std::max(0, static_cast<int>(std::min<size_t>(4, titlePictures_.size())) - 1) : 0) : (reportPageCount() > 1 ? 2 : 0);
+         return page_ == Page::Design ? 1 : 0;
+     }
+ 
+--- a/source/library.hpp
++++ b/source/library.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <SDL.h>
+ #include <array>
++#include <span>
+ #include <string>
+ #include <vector>
+ 
+@@ -30,6 +31,7 @@
+     int count() const;
+     Result error() const;
+     void updateVisible(int center, int selected);
++    void updateVisible(std::span<const int> selection);
+     const Title* cached(int index) const;
+     u64 idAt(int index) const;
+ 
+--- a/source/library.cpp
++++ b/source/library.cpp
+@@ -81,19 +81,28 @@
+ 
+ void Library::updateVisible(int center, int selected) {
+     if (ids_.empty()) return;
++    std::array<int, 2 * flow::PrefetchRadius + 2> indices{};
++    size_t size = 0;
++    indices[size++] = selected;
++    for (int radius = 0; radius <= flow::PrefetchRadius; ++radius) {
++        if (center - radius >= 0) indices[size++] = center - radius;
++        if (radius && center + radius < count()) indices[size++] = center + radius;
++    }
++    updateVisible(std::span{indices}.first(size));
++}
++
++void Library::updateVisible(std::span<const int> selection) {
+     ++frame_;
+-    const auto wanted = [center, selected](int index) {
+-        return index == selected || std::abs(center - index) <= flow::PrefetchRadius;
++    const auto wanted = [selection](int index) {
++        return std::ranges::find(selection, index) != selection.end();
+     };
+     for (auto& slot : slots_)
+         if (slot.index >= 0 && wanted(slot.index)) slot.used = frame_;
+ 
+-    int missing = cached(selected) ? -1 : selected;
+-    for (int radius = 0; radius <= flow::PrefetchRadius && missing < 0; ++radius) {
+-        if (center - radius >= 0 && !cached(center - radius)) missing = center - radius;
+-        else if (center + radius < count() && !cached(center + radius)) missing = center + radius;
+-    }
+-    if (missing < 0) return;
++    const auto missing = std::ranges::find_if(selection, [&](int index) {
++        return index >= 0 && index < count() && !cached(index);
++    });
++    if (missing == selection.end()) return;
+ 
+     Slot* next = nullptr;
+     for (auto& slot : slots_) {
+@@ -109,7 +118,7 @@
+     SDL_DestroyTexture(next->title.cover);
+     *next = {};
+     next->used = frame_;
+-    load(*next, missing);
++    load(*next, *missing);
+ }
+ 
+ namespace {

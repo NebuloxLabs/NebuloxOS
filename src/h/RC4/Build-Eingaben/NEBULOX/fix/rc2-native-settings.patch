@@ -1,0 +1,159 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -78,6 +78,8 @@
+ constexpr int DataManagementSettingsPane = 6;
+ constexpr int ParentalSettingsPane = 7;
+ constexpr int SystemInformationSettingsPane = 8;
++constexpr int UserSettingsPane = 9;
++constexpr int DateTimeSettingsPane = 10;
+ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h}; }
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+@@ -85,7 +87,7 @@
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+ enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize, HomeUpdate };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+-enum class Action { LibraryView, GridGame, Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
++enum class Action { UserEditSelect, UserEditOpen, UserEditApplet, DateTimeEdit, DateTimeCommit, DateTimeCancel, LibraryView, GridGame, Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+@@ -541,6 +543,12 @@
+     mission_control::Config missionConfig_;
+     mission_control::Values missionDraft_;
+     int settingsPane_ = 0;
++    int settingsUser_ = -1;
++    std::optional<u64> pendingClock_;
++    std::optional<TimeLocationName> pendingZone_;
++    TimeLocationName pendingClockZone_{};
++    std::string pendingDateTimeLabel_;
++    std::string dateTimeResult_;
+     network_settings::State networkState_;
+     network_shield::Worker shieldWorker_;
+     network_shield::Report shieldReport_;
+@@ -1888,13 +1896,13 @@
+         profileTitle_ = 0;
+     }
+ 
+-    bool loadProfiles() {
++    bool loadProfiles(int minimumUsers = 2) {
+         clearProfiles();
+         if (R_FAILED(accountInitialize(AccountServiceType_System))) return false;
+         std::array<AccountUid, ACC_USER_LIST_SIZE> ids{};
+         s32 count = 0;
+         const Result rc = accountListAllUsers(ids.data(), ids.size(), &count);
+-        if (R_SUCCEEDED(rc) && count >= 2 && count <= static_cast<s32>(ids.size())) {
++        if (R_SUCCEEDED(rc) && count >= minimumUsers && count <= static_cast<s32>(ids.size())) {
+             std::vector<u8> jpeg;
+             for (s32 i = 0; i < count; ++i) {
+                 AccountProfile profile{};
+@@ -1922,7 +1930,7 @@
+             }
+         }
+         accountExit();
+-        if (profileCount_ == count && count >= 2) return true;
++        if (profileCount_ == count && count >= minimumUsers) return true;
+         clearProfiles();
+         return false;
+     }
+@@ -3920,9 +3928,10 @@
+ 
+     void settingsView() {
+         constexpr const char* panes[]{"Design & Darstellung", "Audio", "Controller", "Netzwerk",
+-                                     "Sprache", "Updates", "Datenverwaltung", "Kindersicherung", "Systeminformationen"};
++                                     "Sprache", "Updates", "Datenverwaltung", "Kindersicherung", "Systeminformationen",
++                                     "Benutzer", "Datum & Uhrzeit"};
+         viewTitle("Einstellungen");
+-        constexpr int icons[]{7, 13, 4, 10, 1, 15, 8, 4, 5};
++        constexpr int icons[]{7, 13, 4, 10, 1, 15, 8, 4, 5, 4, 5};
+         sidebar(panes, settingsPane_, {39, 84, 307, 566}, icons);
+         ui_.panel({360, 84, 869, 566});
+         const int x = 386;
+@@ -3998,6 +4007,8 @@
+             updateSettings(x);
+         } else if (settingsPane_ == DataManagementSettingsPane) dataManagementView(x);
+         else if (settingsPane_ == ParentalSettingsPane) parentalView(x);
++        else if (settingsPane_ == UserSettingsPane) userSettingsView(x);
++        else if (settingsPane_ == DateTimeSettingsPane) dateTimeSettingsView(x);
+         else if (settingsPane_ == SystemInformationSettingsPane) {
+             const auto version = hosversionGet();
+             infoLine("Version", NEBULOX_RELEASE_DISPLAY, x, 148, 798);
+@@ -4016,6 +4027,7 @@
+         }
+     }
+ 
++    #include "rc2_settings.inc"
+     #include "credits_panel.inc"
+ 
+     void languageSettings(int x) {
+@@ -4892,7 +4904,14 @@
+             case State::Saved: return "ZIP geprüft und in NEBULOX/downloads gespeichert.";
+             case State::AlreadyPresent: return "Die Datei liegt bereits in NEBULOX/downloads.";
+             case State::StorageError: return "Speichern fehlgeschlagen. Prüfe die microSD.";
+-            case State::NetworkError: return "GitHub konnte nicht erreicht werden. Nutze den QR-Code.";
++            case State::NetworkError: {
++                constexpr u64 FirstPlausibleTimestamp = 1'577'836'800; // 2020-01-01 UTC
++                u64 timestamp = 0;
++                if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &timestamp)) &&
++                    timestamp < FirstPlausibleTimestamp)
++                    return "Bitte überprüfe Datum und Uhrzeit deiner Konsole. Ein falsches Systemdatum kann sichere Downloads verhindern.";
++                return "GitHub konnte nicht erreicht werden. Nutze den QR-Code.";
++            }
+             case State::VerificationFailed: return "Prüfsumme weicht ab. Öffne die Release-Seite.";
+             case State::Canceled: return "Download abgebrochen.";
+             case State::Idle: return "";
+@@ -5423,6 +5442,7 @@
+     }
+ 
+     void setPage(Page page) {
++        if (page != Page::Design) cancelDateTimeEdit();
+         if (page_ == Page::Expansion && page != Page::Expansion)
+             statsCanceled_.store(true, std::memory_order_relaxed);
+         if (page_ == Page::Storage && storageRemovalBusy_) return;
+@@ -5795,6 +5815,12 @@
+                     shieldOnlineRequest_.reset();
+                     activePane = item.parameter;
+                     if (page_ == Page::Design) {
++                        cancelDateTimeEdit();
++                        if (settingsPane_ == DateTimeSettingsPane) dateTimeResult_.clear();
++                        if (settingsPane_ == UserSettingsPane) {
++                            settingsUser_ = -1;
++                            clearProfiles();
++                        }
+                         previewTheme_.reset();
+                         if (settingsPane_ == 0) originalThemeCategory_ = false;
+                     }
+@@ -5842,6 +5868,18 @@
+                 break;
+             case Action::GripOrder: pairController(false); break;
+             case Action::SystemControllers: pairController(true); break;
++            case Action::UserEditOpen:
++                settingsUser_ = loadProfiles(1) ? 0 : -1;
++                if (settingsUser_ < 0) notice("Keine lokalen Profile verfügbar.");
++                controlCount_ = 0;
++                break;
++            case Action::UserEditSelect:
++                if (item.parameter >= 0 && item.parameter < profileCount_) settingsUser_ = item.parameter;
++                break;
++            case Action::UserEditApplet: openSettingsProfileEditor(item.parameter == 1); break;
++            case Action::DateTimeEdit: editDateTime(item.parameter == 1); break;
++            case Action::DateTimeCommit: commitDateTimeEdit(); break;
++            case Action::DateTimeCancel: cancelDateTimeEdit(); controlCount_ = 0; break;
+             case Action::SelectProfile: launchProfile(item.parameter); break;
+             case Action::SystemProfiles: launchWithSystemProfiles(); break;
+             case Action::ControllerTab:
+@@ -6111,6 +6149,14 @@
+             : ((padGetButtons(&pad_) & combination) == combination && (pressed & combination)));
+         if (overlay_ == Overlay::Quick && (quickProgress_ < 0.88f || !quickOpening_)) {
+             if ((pressed & HidNpadButton_B) || quick) quickOpening_ = false;
++            return;
++        }
++        if ((pressed & HidNpadButton_B) && page_ == Page::Design && overlay_ == Overlay::None &&
++            settingsPane_ == DateTimeSettingsPane && (pendingClock_ || pendingZone_)) {
++            cancelDateTimeEdit();
++            row_ = 1;
++            column_ = 1;
++            controlCount_ = 0;
+             return;
+         }
+         if (pressed & HidNpadButton_B) {

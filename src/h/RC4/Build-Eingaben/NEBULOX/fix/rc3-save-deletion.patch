@@ -1,0 +1,159 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -92,7 +92,7 @@
+                     Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ParentalCommand, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldView, ShieldOperation, ShieldBackup, ShieldRestore, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ParentalCommand, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveDeleteOpen, SaveDeleteConfirm, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldView, ShieldOperation, ShieldBackup, ShieldRestore, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+                     StorageOpen, StorageFilter, StorageSort, StorageScope, StorageSearch, StorageRefresh,
+                     StorageSelect, StoragePage, StorageRemove, StorageConfirm,
+                     Favorites, FavoriteGame, FavoritePage, ToggleFavorite,
+@@ -1760,7 +1760,10 @@
+         refButton({101,586,204,49},"Zurück",Action::ModBack,!modItem_ && !modPlan_ && !modBrowser_.empty() ? 7 : 0,0);
+     }
+ 
++    #include "rc3_save_delete.inc"
++
+     void saveToolsDialog() {
++        if (saveDeletion_) { saveDeletionDialog(); return; }
+         if (saveEntry_ >= report_.entries.size()) return;
+         const auto& entry = report_.entries[saveEntry_];
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 205});
+@@ -1786,6 +1789,8 @@
+         if (!entry.backups.safety.empty())
+             refButton({275, 404, 730, 52}, "Letzte Sicherheitskopie wiederherstellen", Action::SaveRestore, 1, 0, -1, 1);
+         refButton({275, 472, 235, 46}, "Zurück", Action::Cancel, 2, 0);
++        if (!parentalPolicy_.isHidden(ProtectedArea::DeleteSave))
++            saveDeleteButton({653, 472, 352, 46}, "Speicherdaten löschen", Action::SaveDeleteOpen, 2, 1);
+     }
+ 
+     bool slowGameRead() const {
+@@ -5536,7 +5541,7 @@
+             cheatMarked_.clear();
+         }
+         if (gameDataBusy_) return;
+-        if (overlay_ == Overlay::SaveTools) restoreOperation_.reset();
++        if (overlay_ == Overlay::SaveTools) { restoreOperation_.reset(); saveDeletion_.reset(); }
+         if (overlay_ == Overlay::RemoveGameContent) {
+             if (removalBusy_) return;
+             removal_.reset();
+@@ -5574,6 +5579,10 @@
+     }
+ 
+     void execute(const Control& item) {
++        if (item.action == Action::SaveDeleteConfirm) {
++            if (overlay_ == Overlay::SaveTools && saveDeletion_) confirmSaveDeletion();
++            return;
++        }
+         if (backupMutation_ || !allowMask(actionProtection(item))) return;
+         executeAction(item);
+         reconcileParental();
+@@ -5950,6 +5959,8 @@
+             case Action::WifiSetup: openWifiSetup(); break;
+             case Action::ParentalCommand: parentalCommand(item.parameter); break;
+             case Action::SaveSelect: selectSave(item.parameter); break;
++            case Action::SaveDeleteOpen: prepareSaveDeletion(); break;
++            case Action::SaveDeleteConfirm: break;
+             case Action::SaveBackup: startSave(management::DataOperation::Backup); break;
+             case Action::SaveRestore:
+                 restoreOperation_ = item.parameter ? management::DataOperation::RestoreSafety : management::DataOperation::Restore;
+@@ -6004,6 +6015,7 @@
+                 break;
+             case Action::Cancel:
+                 if (overlay_ == Overlay::SaveTransfer) transferBack();
++                else if (overlay_ == Overlay::SaveTools && saveDeletion_) cancelSaveDeletion();
+                 else if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
+                 else closeOverlay();
+                 break;
+@@ -6163,6 +6175,7 @@
+             if (previewTheme_ && overlay_ == Overlay::None) dismissThemePreview();
+             else if (overlay_ == Overlay::Quick) quickOpening_ = false;
+             else if (overlay_ == Overlay::SaveTransfer) transferBack();
++            else if (overlay_ == Overlay::SaveTools && saveDeletion_) cancelSaveDeletion();
+             else if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
+             else if (overlay_ == Overlay::ModManager) modBack();
+             else if (overlay_ != Overlay::None) closeOverlay();
+--- a/source/management.cpp
++++ b/source/management.cpp
+@@ -241,7 +241,7 @@
+             const auto status = !backups.manual.empty() ? "Backup vorhanden" :
+                 (!backups.safety.empty() ? "Sicherheitskopie vorhanden" : "Noch kein Backup");
+             report.entries.push_back({profileName(entry.uid, accounts),
+-                "Profil …" + hex(entry.uid.uid[0]).substr(8) + " · " + status, {}, key, backups});
++                "Profil …" + hex(entry.uid.uid[0]).substr(8) + " · " + status, {}, key, backups, {}, {}, entry.size});
+         }
+         if (report.entries.size() == MaxResults) {
+             report.limited = true;
+--- a/source/management.hpp
++++ b/source/management.hpp
+@@ -42,6 +42,7 @@
+     SaveBackups backups = {};
+     std::optional<ModEntry> mod = {};
+     std::optional<mod_manager::Item> package = {};
++    std::uint64_t saveBytes = 0;
+ };
+ 
+ struct ContentSummary {
+--- a/source/game_data.cpp
++++ b/source/game_data.cpp
+@@ -270,7 +270,7 @@
+     return writeArchiveFile(fs, application, key, buffer, path);
+ }
+ 
+-Result openSelectedSave(SaveFileSystem& fs, std::uint64_t application, const SaveKey& key, bool writable) {
++Result validateSelectedSave(std::uint64_t application, const SaveKey& key, FsSaveDataAttribute& attribute) {
+     FsSaveDataFilter filter{};
+     filter.filter_by_application_id = true;
+     filter.filter_by_user_id = true;
+@@ -290,8 +290,16 @@
+         entry.uid.uid[0] != key.userLow || entry.uid.uid[1] != key.userHigh ||
+         entry.save_data_type != FsSaveDataType_Account || entry.save_data_space_id != FsSaveDataSpaceId_User ||
+         entry.save_data_rank != FsSaveDataRank_Primary || entry.save_data_index != 0) return Invalid;
+-    return writable ? fsOpenSaveDataFileSystem(&fs.handle, FsSaveDataSpaceId_User, &filter.attr)
+-                    : fsOpenReadOnlySaveDataFileSystem(&fs.handle, FsSaveDataSpaceId_User, &filter.attr);
++    attribute = filter.attr;
++    return 0;
++}
++
++Result openSelectedSave(SaveFileSystem& fs, std::uint64_t application, const SaveKey& key, bool writable) {
++    FsSaveDataAttribute attribute{};
++    const auto rc = validateSelectedSave(application, key, attribute);
++    if (R_FAILED(rc)) return rc;
++    return writable ? fsOpenSaveDataFileSystem(&fs.handle, FsSaveDataSpaceId_User, &attribute)
++                    : fsOpenReadOnlySaveDataFileSystem(&fs.handle, FsSaveDataSpaceId_User, &attribute);
+ }
+ 
+ bool validBackupName(std::string_view name, std::string_view prefix) {
+@@ -369,6 +377,20 @@
+                    : "Mod aktiviert. Gilt ab dem nächsten Spielstart.";
+ }
+ } // namespace
++
++std::uint32_t deleteSelectedSave(std::uint64_t application, const SaveKey& key) {
++    if (!application || !key.id || (!key.userLow && !key.userHigh)) return Invalid;
++    FsSaveDataAttribute attribute{};
++    auto rc = validateSelectedSave(application, key, attribute);
++    if (R_FAILED(rc)) return rc;
++    rc = pmdmntInitialize();
++    if (R_FAILED(rc)) return rc;
++    u64 pid{};
++    rc = pmdmntGetApplicationProcessId(&pid);
++    pmdmntExit();
++    if (rc != MAKERESULT(15, 1) && (R_FAILED(rc) || pid)) return R_FAILED(rc) ? rc : Invalid;
++    return fsDeleteSaveDataFileSystemBySaveDataSpaceId(FsSaveDataSpaceId_User, key.id);
++}
+ 
+ SaveBackups findSaveBackups(std::uint64_t application, const SaveKey& save) {
+     SaveBackups backups;
+--- a/source/game_data.hpp
++++ b/source/game_data.hpp
+@@ -11,6 +11,8 @@
+     std::uint64_t userLow;
+     std::uint64_t userHigh;
+ };
++
++std::uint32_t deleteSelectedSave(std::uint64_t application, const SaveKey& key);
+ 
+ struct SaveBackups {
+     std::string manual;

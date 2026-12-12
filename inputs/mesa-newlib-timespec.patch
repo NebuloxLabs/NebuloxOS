@@ -1,0 +1,19 @@
+--- a/include/c11/threads.h
++++ b/include/c11/threads.h
+@@ -47,7 +47,7 @@
+ #include <sys/time.h>
+ 
+ static inline int
+-timespec_get(struct timespec *ts, int base)
++mesa_timespec_get(struct timespec *ts, int base)
+ {
+     if (!ts) return 0;
+     if (base == TIME_UTC) {
+@@ -58,6 +58,7 @@
+     }
+     return 0;
+ }
++#define timespec_get mesa_timespec_get
+ #endif
+ 
+ #else

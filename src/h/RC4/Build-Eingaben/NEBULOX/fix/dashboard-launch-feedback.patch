@@ -1,0 +1,172 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 3cc8f0c..27867fa 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1,5 +1,6 @@
+ #include "release_version.hpp"
+ #include "sd_paths.hpp"
++#include "launch_feedback.hpp"
+ #include "expansion_stats.hpp"
+ #include "expansion_collections.hpp"
+ #include "expansion_files.hpp"
+@@ -63,7 +64,7 @@ constexpr int GamingStatisticsTool = 7;
+ constexpr int BackupCenterTool = 8;
+ constexpr int SystemHealthTool = 9;
+ constexpr int RescueModeTool = 10;
+-constexpr int SystemInformationPane = 11;
++constexpr int SystemInformationSettingsPane = 6;
+ constexpr SDL_Rect ClockPinButton{SystemToolsContentX + 178, 514, 332, 44};
+ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h}; }
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+@@ -167,7 +168,7 @@ public:
+                         native_home::logMemory("wake");
+                         break;
+                     case native_home::Event::PreviousLaunchFailed:
+-                        notice("Der Systemdienst meldet einen fehlgeschlagenen Start.");
++                        pendingLaunchFeedback_ = native_home::GameLaunchNotice::Failed;
+                         break;
+                     case native_home::Event::SdEjected:
+                         running_ = false;
+@@ -212,6 +213,11 @@ public:
+                 continue;
+             }
+ 
++            if (pendingLaunchFeedback_ != native_home::GameLaunchNotice::None && overlay_ == Overlay::None) {
++                launchNotice_ = pendingLaunchFeedback_;
++                pendingLaunchFeedback_ = native_home::GameLaunchNotice::None;
++                showGlassDialog(Overlay::GameUpdateRequired);
++            }
+             pollGameCard(tick);
+             if (firstHomeFrame) native_home::logLifecycle("first-home-frame-begin");
+             drawDashboard(seconds);
+@@ -272,6 +278,12 @@ private:
+             lastGameCardPoll_ = SDL_GetTicks();
+             native_home::logLifecycle("library-result", "games=%d rc=0x%08X", library_->count(), library_->error());
+             goHome();
++            if (const auto title = launch_feedback::takeUnconfirmed(native_home::suspendedTitle())) {
++                native_home::logLifecycle("game-launch-unconfirmed", "title=%016llX",
++                                          static_cast<unsigned long long>(title));
++                if (pendingLaunchFeedback_ == native_home::GameLaunchNotice::None)
++                    pendingLaunchFeedback_ = native_home::GameLaunchNotice::Unconfirmed;
++            }
+             themes_.restore();
+             native_home::logLifecycle("dashboard-ready");
+             char libraryState[80]{};
+@@ -435,6 +447,7 @@ private:
+     bool dialogReturnsToQuick_ = false;
+     u64 profileTitle_ = 0;
+     native_home::GameLaunchNotice launchNotice_ = native_home::GameLaunchNotice::None;
++    native_home::GameLaunchNotice pendingLaunchFeedback_ = native_home::GameLaunchNotice::None;
+     int profileCount_ = 0;
+     std::array<ProfileChoice, ACC_USER_LIST_SIZE> profiles_{};
+ 
+@@ -1780,6 +1793,14 @@ private:
+         const char* heading = "Spiel-Update erforderlich";
+         const char* message = "Für dieses Spiel wird ein Software-Update benötigt. Bitte installiere eine passende Update-Version, bevor du das Spiel startest.";
+         switch (launchNotice_) {
++            case Notice::Failed:
++                heading = "Spielstart fehlgeschlagen";
++                message = "Der Systemdienst meldet einen fehlgeschlagenen Start. Prüfe Spieldaten und Updates. Das NEBULØX-Release enthält keine Sys-Patches.";
++                break;
++            case Notice::Unconfirmed:
++                heading = "Spielstart nicht bestätigt";
++                message = "NEBULØX ist ohne laufendes Spiel zum HOME zurückgekehrt. Prüfe Spieldaten und Updates. Das NEBULØX-Release enthält keine Sys-Patches.";
++                break;
+             case Notice::CheckUpdate:
+                 heading = "Spielstart blockiert";
+                 message = "Die Versionsprüfung hat den Spielstart verhindert. Bitte prüfe, ob ein erforderliches Software-Update fehlt.";
+@@ -1827,6 +1848,7 @@ private:
+         launchError_ = result;
+         launchErrorTime_ = SDL_GetTicks();
+         if (R_SUCCEEDED(result)) {
++            if (title) launch_feedback::remember(title);
+             native_home::logMemory("application-handoff");
+             running_ = false;
+         }
+@@ -3613,7 +3635,7 @@ private:
+         // The library's indices can be replaced only when HOME owns the game selection.
+         const bool canRefresh = page_ == Page::Home && overlay_ == Overlay::None && !pendingGameHandoff_;
+         const bool showStatus = page_ == Page::Detail || overlay_ == Overlay::Users ||
+-                                (page_ == Page::System && systemPane_ == SystemInformationPane &&
++                                (page_ == Page::Design && settingsPane_ == SystemInformationSettingsPane &&
+                                  overlay_ == Overlay::None);
+         if ((!canRefresh && !showStatus) || (now - lastGameCardPoll_ < 1800 &&
+             (!canRefresh || !libraryRefreshQueued_ || now - lastGameCardPoll_ < 250))) return;
+@@ -3657,9 +3679,9 @@ private:
+ 
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+-            "Controller Center", "Akku-Informationen", "Homebrew", "Gaming Statistics", "Backup Center", "System Health", "Rescue Mode", "Systeminformationen"};
++            "Controller Center", "Akku-Informationen", "Homebrew", "Gaming Statistics", "Backup Center", "System Health", "Rescue Mode"};
+         viewTitle("Systemtools");
+-        constexpr int icons[]{7, 13, 4, 6, 1, 15, 2, 7, 6, 7, 5, 5};
++        constexpr int icons[]{7, 13, 4, 6, 1, 15, 2, 7, 6, 7, 5};
+         sidebar(panes, systemPane_, {38, 84, 385, 566}, icons);
+         const int x = SystemToolsContentX;
+         auto hz = [](std::uint32_t value) {
+@@ -3729,14 +3751,6 @@ private:
+             infoLine("Akkustand", metrics_.battery < 0 ? premium::Unavailable : batteryText(), x, 170, 747);
+             infoLine("Ladegerät", metrics_.charger < 0 ? premium::Unavailable :
+                      (metrics_.charger == PsmChargerType_Unconnected ? "Nicht verbunden" : "Verbunden"), x, 233, 747);
+-        } else {
+-            const auto version = hosversionGet();
+-            infoLine("Firmware", std::to_string(HOSVER_MAJOR(version)) + "." +
+-                     std::to_string(HOSVER_MINOR(version)) + "." + std::to_string(HOSVER_MICRO(version)), x, 170, 747);
+-            infoLine("Betriebsmodus", appletGetOperationMode() == AppletOperationMode_Console ? "TV" : "Handheld", x, 233, 747);
+-            infoLine("NEBULØX OS", NEBULOX_RELEASE_VERSION " · Homebrew-Dashboard", x, 296, 747);
+-            infoLine("Switch-Modell", premium::Unavailable, x, 359, 747);
+-            infoLine("Spielkarte", gameCardStatus(), x, 422, 747);
+         }
+     }
+ 
+@@ -3791,10 +3805,10 @@ private:
+     }
+ 
+     void settingsView() {
+-        constexpr const char* panes[]{"Design & Darstellung", "Audio", "Controller", "Netzwerk", "System",
+-                                     "Sprache", "Updates", "Über NEBULØX OS"};
++        constexpr const char* panes[]{"Design & Darstellung", "Audio", "Controller", "Netzwerk",
++                                     "Sprache", "Updates", "Systeminformationen"};
+         viewTitle("Einstellungen");
+-        constexpr int icons[]{7, 13, 4, 10, 6, 1, 15, 5};
++        constexpr int icons[]{7, 13, 4, 10, 1, 15, 5};
+         sidebar(panes, settingsPane_, {39, 84, 307, 566}, icons);
+         ui_.panel({360, 84, 869, 566});
+         const int x = 386;
+@@ -3863,20 +3877,25 @@ private:
+             refButton({x, 458, 392, 54}, "Controller verwalten", Action::PairController, 2, 1, 1);
+         } else if (settingsPane_ == 3) networkView(x);
+         else if (settingsPane_ == 4) {
+-            infoLine("Version", NEBULOX_RELEASE_VERSION, x, 246, 798);
+-            button({x, 304, 365, 50}, "Systeminformationen", Action::System, 1, 1, SystemInformationPane);
+-            button({x + 381, 304, 365, 50}, "Bootscreen ansehen", Action::Replay, 1, 2);
+-        } else if (settingsPane_ == 5) {
+             languageSettings(x);
+-        } else if (settingsPane_ == 6) {
+-            infoLine("Installierte Version", "0.1.12", x, 246, 798);
++        } else if (settingsPane_ == 5) {
++            infoLine("Installierte Version", NEBULOX_RELEASE_VERSION, x, 246, 798);
+             infoLine("Lokale Dashboard-Updates", premium::Unavailable, x, 303, 798);
+             infoLine("GitHub-Releases", premium::Unavailable, x, 360, 798);
+-        } else {
+-            infoLine("Projekt", "NEBULØX OS · Homebrew-Dashboard", x, 246, 798);
+-            infoLine("Entwicklung", "NebuloxLabs", x, 303, 798);
+-            infoLine("Bibliotheken", "libnx · SDL2 · SDL_image · SDL_ttf", x, 360, 798);
+-            ui_.label("Lizenzübersicht im Dashboard · Noch nicht verfügbar", x, 445, 18, Muted, 797);
++        } else if (settingsPane_ == SystemInformationSettingsPane) {
++            const auto version = hosversionGet();
++            infoLine("Version", NEBULOX_RELEASE_VERSION, x, 148, 798);
++            infoLine("Entwicklung", "NebuloxLabs", x, 196, 798);
++            infoLine("Projekt", "NEBULØX OS · Homebrew-Dashboard", x, 244, 798);
++            infoLine("Firmware", std::to_string(HOSVER_MAJOR(version)) + "." +
++                     std::to_string(HOSVER_MINOR(version)) + "." + std::to_string(HOSVER_MICRO(version)), x, 292, 798);
++            infoLine("Betriebsmodus", appletGetOperationMode() == AppletOperationMode_Console ?
++                     "TV" : "Handheld", x, 340, 798);
++            infoLine("Switch-Modell", premium::Unavailable, x, 388, 798);
++            infoLine("Spielkarte", gameCardStatus(), x, 436, 798);
++            infoLine("Bibliotheken", "libnx · SDL2 · SDL_image · SDL_ttf", x, 484, 798);
++            ui_.label("Lizenzübersicht im Dashboard · Noch nicht verfügbar", x, 537, 18, Muted, 797);
++            button({x, 579, 365, 50}, "Bootscreen ansehen", Action::Replay, SystemInformationSettingsPane + 1, 1);
+         }
+     }
+ 

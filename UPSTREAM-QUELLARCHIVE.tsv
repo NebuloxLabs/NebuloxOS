@@ -1,0 +1,3 @@
+Original	Original_SHA256	Freigabedatei	Freigabe_SHA256	Offizieller_Originalbezug	Ausgelassene_Dateien
+Quellreferenzen/PORTS/switch-curl-7.69.1-5.tar.xz	03c7d5e6697f7b7e40ada1b2256e565a555657398e6c1fcfa4cb251ccd819d4f	Quellreferenzen/PORTS/switch-curl-7.69.1-5.release-source.tar.xz	0c575e5c75f525ce04554aea1d8271f5528ffa9a998af587e361f54a878d919f	https://curl.se/download/curl-7.69.1.tar.xz	65
+Quellreferenzen/PORTS/switch-mbedtls-2.28.10-1.tar.bz2	19e5b81fdac0fe22009b9e2bdcd52d7dcafbf62bc67fc59cf0a76b5b5540d149	Quellreferenzen/PORTS/switch-mbedtls-2.28.10-1.release-source.tar.bz2	9dcb729380026a8c83c8e811936cf52a969fc2b9d39c024ffd1676e7d097cc6b	https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-2.28.10/mbedtls-2.28.10.tar.bz2	623

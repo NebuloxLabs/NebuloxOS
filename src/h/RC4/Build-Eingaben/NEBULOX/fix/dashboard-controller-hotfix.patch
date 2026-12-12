@@ -1,0 +1,193 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -471,6 +471,9 @@
+     std::optional<support_links::Topic> installAfterDownload_;
+     std::optional<support_links::Topic> installationTopic_;
+     bool installationPending_ = false;
++    bool missionArchiveFound_ = false;
++    bool missionRestartRequired_ = false;
++    bool missionInstallUnconfirmed_ = false;
+     support_install::Worker moduleInstaller_;
+     performance::Clock clockEditing_ = performance::Clock::Cpu;
+     u32 clockChoiceHz_ = 0;
+@@ -2957,6 +2960,9 @@
+ 
+     void refreshMissionCenter() {
+         missionStatus_ = mission_control::inspectModule();
++        missionArchiveFound_ = support_install::missionArchivePresent(support_links::MissionArchive);
++        if (missionStatus_.installation != mission_control::Installation::Release0161 || !missionStatus_.startupFlag)
++            missionRestartRequired_ = false;
+         missionConfig_ = mission_control::readConfig(mission_control::ConfigPath);
+         missionDraft_ = missionConfig_.values;
+         missionLoaded_ = true;
+@@ -2972,7 +2978,10 @@
+         const char* module = "Datei nicht lesbar";
+         switch (missionStatus_.installation) {
+             case Installation::Absent: module = "Nicht installiert"; break;
+-            case Installation::Release0161: module = "Offizielles Release 0.16.1 auf microSD"; break;
++            case Installation::Release0161:
++                module = missionRestartRequired_ ? "Installiert · Neustart erforderlich" :
++                    missionStatus_.pid ? "MissionControl aktiv" : "Dateien installiert · Prozess unbestätigt";
++                break;
+             case Installation::Other: module = "Vorhanden · Version nicht erkannt"; break;
+             case Installation::Unreadable: break;
+         }
+@@ -2985,13 +2994,12 @@
+             process += code;
+         }
+         infoLine("Systemprozess", process, x, 295, 747);
+-        infoLine("MissionControl-Firmware", "Bis 23.5.0 · Release 0.16.1", x, 350, 747);
++        infoLine("Installationsarchiv", missionArchiveFound_ ? "Installationsdatei gefunden" : "Nicht gefunden", x, 350, 747);
+         refButton({x, 410, 320, 52}, "Controller öffnen", Action::PairController, 2, 1, 1);
+         refButton({x + 333, 410, 318, 52}, "SD-Status neu einlesen", Action::MissionRefresh, 2, 2);
+         infoLine("Aktuelle Eingabe", padIsConnected(&pad_) ? "Verbunden" : "Nicht verbunden", x, 482, 747);
+         infoLine("Analog-Navigation", preferences_.analog ? "An" : "Aus", x, 539, 747);
+-        ui_.wrappedLabel("Bei Firmware 23.5.0 benötigt MissionControl Atmosphère 1.12.2 oder neuer.",
+-                         {x, 593, 464, 52}, 16, Muted);
++        ui_.wrappedLabel("Release 0.16.1 · Atmosphère ab 1.12.2", {x, 593, 464, 52}, 16, Muted);
+         refButton({x + 500, 584, 247, 52}, "GitHub & Hilfe", Action::SupportHelp, 9, 1, -1,
+                   static_cast<int>(support_links::Topic::Mission));
+     }
+@@ -3010,12 +3018,12 @@
+                 option.kind == ValueKind::Toggle ? (data.front() == 't' || data.front() == 'T' ? "Ein" : "Aus") :
+                 data.empty() ? "Systemstandard" : data;
+             const SDL_Rect item{x, 166 + (index - begin) * 61, 747, 53};
+-            if (editable) tile(item, option.label, value, Action::MissionEdit, 2 + index - begin, 1, index);
+-            else {
+-                ui_.panel(item);
+-                ui_.label(option.label, item.x + 12, item.y + 15, 17, White, 450);
+-                ui_.label(value, item.x + 476, item.y + 15, 16, Muted, 257);
+-            }
++            const int row = 2 + index - begin;
++            const bool active = editable && focus(row, 1);
++            ui_.panel(item, active);
++            ui_.wrappedLabel(option.label, {item.x + 12, item.y + 12, 449, 34}, 18, active ? Cyan : White);
++            ui_.label(value, item.x + 476, item.y + 15, 16, Muted, 257);
++            if (editable) add(item, Action::MissionEdit, row, 1, index);
+         }
+         if (missionPage_ > 0) refButton({x, 476, 220, 46}, "Vorherige", Action::MissionPage, 8, 1, -1, -1);
+         if (end < static_cast<int>(Options.size()))
+@@ -3026,7 +3034,7 @@
+         if (!editable) status = missionConfig_.state == mission_control::ConfigState::Unreadable
+             ? "Die Konfigurationsdatei ist nicht lesbar." : "Bearbeitung für das erkannte Original-Release 0.16.1 verfügbar.";
+         else if (missionSaved_) status = "Gespeichert · Neustart erforderlich.";
+-        ui_.label(status, x, 543, 17, Muted, 747);
++        ui_.wrappedLabel(status, {x, 543, 747, 38}, 18, Muted);
+         ui_.label("Ein neuer Adaptername oder eine neue Adresse kann eine erneute Kopplung erfordern.", x, 579, 16, Muted, 747);
+     }
+ 
+@@ -4655,9 +4663,18 @@
+ 
+     void startSupportDownload(bool install) {
+         const auto expectedOverlay = install ? Overlay::SupportInstallConfirm : Overlay::SupportLinks;
+-        if (overlay_ != expectedOverlay || download_.busy() || moduleInstaller_.busy() || !onlineAllowed()) return;
++        if (overlay_ != expectedOverlay || download_.busy() || moduleInstaller_.busy()) return;
+         const auto& info = support_links::Topics[static_cast<std::size_t>(supportTopic_)];
+         if (!info.asset) return;
++        if (install && supportTopic_ == support_links::Topic::Mission) {
++            showOverlay(Overlay::SupportLinks);
++            controlCount_ = 0;
++            installationTopic_ = supportTopic_;
++            missionInstallUnconfirmed_ = false;
++            installationPending_ = moduleInstaller_.start(support_install::Module::Mission, *info.asset);
++            return;
++        }
++        if (!onlineAllowed()) return;
+         if (install) {
+             showOverlay(Overlay::SupportLinks);
+             controlCount_ = 0;
+@@ -4696,20 +4713,39 @@
+         }
+         if (installationPending_ && !moduleInstaller_.busy()) {
+             installationPending_ = false;
+-            if (moduleInstaller_.state() == support_install::State::Installed) notice("Neustart erforderlich");
++            if (installationTopic_ == support_links::Topic::Mission) {
++                refreshMissionCenter();
++                const auto state = moduleInstaller_.state();
++                if (state == support_install::State::Installed || state == support_install::State::AlreadyPresent) {
++                    missionInstallUnconfirmed_ =
++                        missionStatus_.installation != mission_control::Installation::Release0161 || !missionStatus_.startupFlag;
++                    missionRestartRequired_ = !missionInstallUnconfirmed_ &&
++                        (state == support_install::State::Installed || missionRestartRequired_);
++                    native_home::logLifecycle("mission-post-install", "sd=%d boot=%d process=0x%08X",
++                        static_cast<int>(missionStatus_.installation), missionStatus_.startupFlag, missionStatus_.processResult);
++                }
++            }
++            if (moduleInstaller_.state() == support_install::State::Installed && !missionInstallUnconfirmed_)
++                notice("Neustart erforderlich");
+         }
+     }
+ 
+     std::string supportInstallationStatus() const {
+         if (installationTopic_ != supportTopic_) return {};
+         using support_install::State;
++        if (supportTopic_ == support_links::Topic::Mission && missionInstallUnconfirmed_)
++            return "Installation auf der microSD konnte nicht bestätigt werden.";
+         switch (moduleInstaller_.state()) {
+             case State::Running: return "Installation läuft · Dateien werden geprüft";
+-            case State::Installed: return "Neustart erforderlich";
++            case State::Installed: return supportTopic_ == support_links::Topic::Mission
++                ? "Installation erfolgreich · Neustart erforderlich" : "Neustart erforderlich";
+             case State::AlreadyPresent: return "Die Moduldateien sind bereits vorhanden.";
+             case State::ArchiveMissing: return "Installationsarchiv fehlt.";
+             case State::VerificationFailed: return "ZIP-Prüfsumme weicht ab. Installation gestoppt.";
+             case State::ContentRejected: return "ZIP-Inhalt weicht vom Originalpaket ab.";
++            case State::SourceArchive: return "Quellcode-Archiv erkannt. Verwende das offizielle MissionControl-Release-ZIP.";
++            case State::Incompatible: return "Firmware oder Atmosphère ist für dieses MissionControl-Paket nicht freigegeben.";
++            case State::CompatibilityUnknown: return "Atmosphère konnte nicht bestätigt werden. Installation gestoppt.";
+             case State::StorageError: return "Installation vor dem Abschluss gestoppt. Prüfe die microSD.";
+             case State::RolledBack: return "Installation fehlgeschlagen. Änderungen wurden zurückgenommen.";
+             case State::RecoveryRequired: return "Rückfall unvollständig. Sicherung vor Neustart prüfen.";
+@@ -4723,17 +4759,18 @@
+         const bool clock = supportTopic_ == support_links::Topic::Clock;
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 183});
+         ui_.panel({125, 90, 1030, 539});
+-        ui_.label(clock ? "sys-clk installieren" : "MissionControl installieren", 167, 121, 33, White, 945);
++        ui_.label(clock ? "sys-clk installieren" : "MissionControl installieren", 167, 121, 34, White, 945);
+         ui_.label(info.asset->fileName, 167, 178, 22, Cyan, 945, Graphics::Content::Verbatim);
+-        ui_.wrappedLabel("Gleiche Firmware und Atmosphère zuerst mit den offiziellen Release-Hinweisen ab. "
+-                         "NEBULØX bestätigt die Kompatibilität deiner Kombination nicht.",
+-                         {167, 225, 945, 86}, 21, White);
++        ui_.wrappedLabel(clock ? "Gleiche Firmware und Atmosphère zuerst mit den offiziellen Release-Hinweisen ab. "
++                         "NEBULØX bestätigt die Kompatibilität deiner Kombination nicht." :
++                         "Lege das offizielle Release-ZIP unter SD:/NEBULOX/downloads ab. Die Installation prüft Firmware und Atmosphère.",
++                         {167, 225, 945, 86}, 22, White);
+         ui_.label(clock ? "SD: atmosphere/contents/00FF0000636C6BFF, config/sys-clk und switch"
+                         : "SD: atmosphere/contents/010000000000bd00, exefs_patches und config/MissionControl",
+-                  167, 327, 20, Muted, 945);
++                  167, 327, 18, Muted, 945);
+         ui_.wrappedLabel("Vorhandene Moduldateien werden vor dem Austausch gesichert. "
+                          "Die Dateien gelten für Atmosphère-Starts von dieser SD-Karte.",
+-                         {167, 389, 945, 95}, 20, Muted);
++                         {167, 389, 945, 95}, 18, Muted);
+         refButton({167, 542, 266, 54}, "Abbrechen", Action::Cancel, 0, 0);
+         refButton({710, 542, 400, 54}, "Prüfen und installieren", Action::SupportInstallStart, 0, 1);
+     }
+@@ -4791,12 +4828,11 @@
+             const auto installStatus = supportInstallationStatus();
+             const auto transferStatus = supportDownloadStatus();
+             const auto status = installStatus.empty() ? transferStatus : installStatus;
+-            ui_.label(status.empty() ? info.asset->fileName : status, 142, 541, 21,
+-                      installStatus.empty() ? Muted : Cyan, 995);
+-            if (!installStatus.empty()) {
+-                const auto backup = moduleInstaller_.backupDirectory();
+-                if (!backup.empty()) ui_.label(backup, 142, 569, 15, Muted, 995);
+-            }
++            const auto backup = installStatus.empty() ? std::string{} : moduleInstaller_.backupDirectory();
++            ui_.wrappedLabel(status.empty() ? info.asset->fileName : status,
++                             {142, 539, 995, backup.empty() ? 43 : 25}, 18,
++                             installStatus.empty() ? Muted : Cyan);
++            if (!backup.empty()) ui_.label(backup, 142, 566, 16, Muted, 995, Graphics::Content::Verbatim);
+         } else ui_.label("QR-Code mit dem Handy scannen.", 142, 548, 19, Muted, 995);
+         if (moduleInstaller_.busy()) return;
+         refButton({142, 588, 240, 50}, "Schließen", Action::Cancel, 0, 0);
+@@ -4804,7 +4840,8 @@
+             refButton({845, 588, 292, 50}, "Download abbrechen", Action::SupportCancel, 0, 1);
+         else if (info.asset && !download_.busy()) {
+             refButton({459, 588, 240, 50}, "Nur ZIP laden", Action::SupportDownload, 0, 1);
+-            refButton({772, 588, 365, 50}, "Herunterladen & installieren", Action::SupportInstallPreview, 0, 2);
++            refButton({772, 588, 365, 50}, supportTopic_ == support_links::Topic::Mission
++                      ? "Von microSD installieren" : "Herunterladen & installieren", Action::SupportInstallPreview, 0, 2);
+         }
+     }
+ 

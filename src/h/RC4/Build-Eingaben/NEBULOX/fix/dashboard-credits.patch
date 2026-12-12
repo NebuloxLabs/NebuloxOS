@@ -1,0 +1,72 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -71,7 +71,7 @@
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, FileManagerPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, FileManagerPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, Credits };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+@@ -86,7 +86,7 @@
+                     ExpansionCollections, ExpansionCollectionSelect, ExpansionCollectionGame,
+                     ExpansionCollectionPage, ExpansionCollectionGamesPage, ExpansionCollectionCommand,
+                     ExpansionWallpaper, ExpansionWallpaperTheme, ExpansionWallpaperFile, ExpansionWallpaperCommand,
+-                    ExpansionDisplay, ExpansionDisplayProfile, ExpansionBackupCommand, ExpansionHealthCommand, ExpansionRescueCommand, ExpansionTool };
++                    ExpansionDisplay, ExpansionDisplayProfile, ExpansionBackupCommand, ExpansionHealthCommand, ExpansionRescueCommand, ExpansionTool, CreditsOpen, CreditsScroll };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -3895,10 +3895,13 @@
+             infoLine("Switch-Modell", premium::Unavailable, x, 388, 798);
+             infoLine("Spielkarte", gameCardStatus(), x, 436, 798);
+             infoLine("Bibliotheken", "libnx · SDL2 · SDL_image · SDL_ttf", x, 484, 798);
+-            ui_.label("Lizenzübersicht im Dashboard · Noch nicht verfügbar", x, 537, 18, Muted, 797);
++            infoLine("Installierte Ressourcen", resourceVersionLabel(), x, 532, 798);
++            refButton({x + 390, 579, 365, 50}, "Credits", Action::CreditsOpen, SystemInformationSettingsPane + 1, 2);
+             button({x, 579, 365, 50}, "Bootscreen ansehen", Action::Replay, SystemInformationSettingsPane + 1, 1);
+         }
+     }
++
++    #include "credits_panel.inc"
+ 
+     void languageSettings(int x) {
+         for (int i = 0; i < static_cast<int>(std::size(localization::Languages)); ++i) {
+@@ -4283,6 +4285,7 @@
+     }
+ 
+     void moveSpatial(int dx, int dy) {
++        if (overlay_ == Overlay::Credits && dy) { scrollCredits(dy); return; }
+         if ((!dx && !dy) || !controlCount_ || moveClockShortcut(dx, dy)) return;
+         const Control* current = nullptr;
+         for (size_t i = 0; i < controlCount_; ++i)
+@@ -4329,7 +4332,7 @@
+     }
+ 
+     bool glassDialogOpen() const {
+-        return overlay_ == Overlay::StorageRemoval || overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
++        return overlay_ == Overlay::Credits || overlay_ == Overlay::StorageRemoval || overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+                overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset ||
+                pinSettingsOpen() || overlay_ == Overlay::GameUpdateRequired ||
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::NetworkShield || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+@@ -4807,6 +4810,7 @@
+ 
+     void modal() {
+         controlCount_ = 0;
++        if (overlay_ == Overlay::Credits) { creditsDialog(); return; }
+         if (overlay_ == Overlay::ModManager) { modManagerDialog(); return; }
+         if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+@@ -5305,6 +5309,11 @@
+     void execute(const Control& item) {
+         if (backupMutation_) return;
+         switch (item.action) {
++            case Action::CreditsOpen:
++                creditsPage_ = 0;
++                showGlassDialog(Overlay::Credits);
++                break;
++            case Action::CreditsScroll: scrollCredits(item.parameter); break;
+             case Action::ExpansionTool:
+                 switch (item.parameter) {
+                     case GamingStatisticsTool: openStatistics(0); break;

@@ -1,0 +1,54 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -116,7 +116,7 @@
+ public:
+     Dashboard(SDL_Renderer* renderer, Graphics& graphics)
+         : renderer_(renderer), ui_(graphics), background_(nullptr, SDL_DestroyTexture),
+-          boot_(native_home::returningFromGame() ? nullptr : IMG_LoadTexture(renderer, BootPath),
++          boot_(native_home::returningFromGame() || native_home::returningFromApplet() ? nullptr : IMG_LoadTexture(renderer, BootPath),
+                 SDL_DestroyTexture),
+           logo_(nullptr, SDL_DestroyTexture), coverflow_(renderer), themes_(renderer) {
+         padInitializeDefault(&pad_);
+@@ -126,8 +126,9 @@
+     }
+ 
+     bool run() {
+-        if (!boot_ && !native_home::returningFromGame()) return false;
+-        native_home::logLifecycle(boot_ ? "splash-begin" : "game-return-wait-focus");
++        if (!boot_ && !native_home::returningFromGame() && !native_home::returningFromApplet()) return false;
++        native_home::logLifecycle(boot_ ? "splash-begin" : native_home::returningFromGame() ?
++                                  "game-return-wait-focus" : "applet-return-dashboard");
+         bootStart_ = SDL_GetTicks();
+ 
+         Uint64 lastFrame = SDL_GetPerformanceCounter();
+@@ -195,7 +196,7 @@
+                 continue;
+             }
+             if (!boot_ && !library_) {
+-                native_home::logLifecycle("game-return-focus");
++                native_home::logLifecycle(native_home::returningFromGame() ? "game-return-focus" : "applet-return-prepare");
+                 if (!prepareHome()) return false;
+             }
+             padUpdate(&pad_);
+@@ -229,7 +230,7 @@
+             if (firstHomeFrame) {
+                 native_home::logLifecycle("first-home-frame-ready");
+                 native_home::logMemory("first-home-frame");
+-                rescueSaveSettings_ = !native_home::returningFromGame();
++                rescueSaveSettings_ = !native_home::returningFromGame() && !native_home::returningFromApplet();
+                 firstHomeFrame = false;
+             }
+             if (pendingGameHandoff_) {
+@@ -6020,6 +6021,11 @@
+                               session, static_cast<unsigned>(rendererHeapReady));
+     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+     boot::note("input", "padConfigureInput: returned");
++    if (R_SUCCEEDED(session) && rendererHeapReady && native_home::returningFromApplet() &&
++        !native_home::waitForAppletReturnFocus()) {
++        native_home::shutdown();
++        return 0;
++    }
+     if (R_SUCCEEDED(session) && rendererHeapReady && startDashboard()) {
+         native_home::logLifecycle("dashboard-exit");
+         native_home::shutdown();

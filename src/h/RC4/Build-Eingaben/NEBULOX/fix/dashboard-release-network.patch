@@ -1,0 +1,50 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -2782,7 +2782,9 @@
+         if (overlay_ != Overlay::WifiProfiles || index < 0 || static_cast<size_t>(index) >= wifiProfiles_.size())
+             return;
+         const auto& profile = wifiProfiles_[index];
+-        if (profile.connected && !wifiConnectStart_) {
++        if (profile.connected && !wifiConnectStart_ &&
++            (networkState_.connection == network_settings::Connection::Wifi ||
++             wifiConnection_.matchesActive(profile.id, networkState_.ipv4))) {
+             wifiProfileStatus_ = "Mit " + profile.name + " verbunden.";
+             return;
+         }
+@@ -2802,9 +2804,10 @@
+     }
+ 
+     void logWifiResult(const char* phase, Result result, const network_settings::State& state) {
+-        native_home::logLifecycle(phase, "rc=0x%08X nifm=0x%08X status=%u ip_rc=0x%08X ipv4=%u", result,
++        native_home::logLifecycle(phase, "rc=0x%08X nifm=0x%08X status=%u ip_rc=0x%08X ipv4=%u ip_mode=%s", result,
+             state.statusResult.value_or(0xFFFFFFFF), state.nifmStatus.value_or(0xFFFFFFFF),
+-            state.ipv4Result.value_or(0xFFFFFFFF), static_cast<unsigned>(!state.ipv4.empty()));
++            state.ipv4Result.value_or(0xFFFFFFFF), static_cast<unsigned>(!state.ipv4.empty()),
++            !state.automaticIpv4 ? "unknown" : *state.automaticIpv4 ? "dhcp" : "static");
+     }
+ 
+     void pollWifiProfile() {
+@@ -2821,8 +2824,8 @@
+         logWifiResult(expired && !connected ? "wifi-profile-timeout" : "wifi-profile-result", rc, networkState_);
+         if (connected) {
+             invalidateShield();
+-            wifiProfileStatus_ = networkState_.ipv4.empty() ? "WLAN · keine IPv4 gemeldet." :
+-                                 "WLAN verbunden. Network Shield bei Bedarf erneut prüfen.";
++            wifiProfileStatus_ = networkState_.connection == network_settings::Connection::Wifi ?
++                "WLAN verbunden." : "WLAN verbunden · IPv4 verfügbar. Internetzugriff wird beim Abruf geprüft.";
+         } else {
+             wifiConnection_.stop();
+             wifiProfileStatus_ = !networkState_.ipv4.empty() ? "IPv4 vorhanden · Systemtest offen." :
+@@ -4509,7 +4512,10 @@
+             return;
+         }
+         if (worker_.busy()) { notice("Eine andere NEBULØX-Aufgabe läuft. Bitte danach erneut versuchen."); return; }
+-        if (!onlineAllowed([this, install] { startSupportDownload(install); })) return;
++        const auto topic = supportTopic_;
++        if (!onlineAllowed([this, install, topic] {
++                if (supportTopic_ == topic) startSupportDownload(install);
++            }, topic == support_links::Topic::Mission)) return;
+         if (install) {
+             showOverlay(Overlay::SupportLinks);
+             controlCount_ = 0;

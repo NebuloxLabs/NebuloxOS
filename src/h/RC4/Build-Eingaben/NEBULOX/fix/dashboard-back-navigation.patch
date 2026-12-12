@@ -1,0 +1,544 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index e1866c4..48f3d1b 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -110,7 +110,7 @@ public:
+                 }
+                 switch (native_home::pollEvent()) {
+                     case native_home::Event::Home:
+-                        if (library_ && !moduleInstaller_.busy()) show(Page::Home);
++                        if (library_ && !moduleInstaller_.busy()) goHome();
+                         break;
+                     case native_home::Event::Awake:
+                         if (fanBoost_.active()) stopFanBoost();
+@@ -205,7 +205,7 @@ private:
+             native_home::logLifecycle("library-begin");
+             library_ = std::make_unique<Library>(renderer_);
+             native_home::logLifecycle("library-result", "games=%d rc=0x%08X", library_->count(), library_->error());
+-            show(Page::Home);
++            goHome();
+             themes_.restore();
+             native_home::logLifecycle("dashboard-ready");
+             char libraryState[80]{};
+@@ -252,6 +252,29 @@ private:
+     flow::DirectionRepeat repeat_;
+     Result launchError_ = 0;
+     Uint32 launchErrorTime_ = 0;
++    struct ViewState {
++        Page page = Page::Home;
++        int row = 0;
++        int column = 0;
++        int game = 0;
++        int pane = 0;
++        Section section = Section::Overview;
++        size_t listPage = 0;
++        size_t app = 0;
++        bool backgroundPicker = false;
++        bool titleAlbum = false;
++        std::string path;
++        int cheatTab = 0;
++        int cheatGame = 0;
++        int cheatEntry = -1;
++        Page cheatOrigin = Page::Home;
++        bool quickMenu = false;
++        int quickPageRow = 0;
++        int quickPageColumn = 0;
++    };
++
++    std::vector<ViewState> previousViews_;
++    std::optional<std::pair<int, int>> restoredCheatFocus_;
+     Page page_ = Page::Home;
+     Overlay overlay_ = Overlay::None;
+     int row_ = 0;
+@@ -285,9 +308,13 @@ private:
+     bool choosingBackground_ = false;
+     Texture preview_{nullptr, SDL_DestroyTexture};
+     std::optional<size_t> videoDetails_;
++    std::string galleryPreviewPath_;
+     Texture customBackground_{nullptr, SDL_DestroyTexture};
+     int dialogPreviousRow_ = 0;
+     int dialogPreviousColumn_ = 0;
++    int quickPreviousRow_ = 0;
++    int quickPreviousColumn_ = 0;
++    bool dialogReturnsToQuick_ = false;
+     u64 profileTitle_ = 0;
+     int profileCount_ = 0;
+     std::array<ProfileChoice, ACC_USER_LIST_SIZE> profiles_{};
+@@ -791,6 +818,10 @@ private:
+                                               view.build.empty() ? "-" : view.build.c_str(), view.entries.size(),
+                                               view.message.c_str());
+                 }
++                if (page_ == Page::Detail) {
++                    const auto pages = reportPageCount();
++                    reportPage_ = std::min(reportPage_, pages ? pages - 1 : 0);
++                }
+                 if (!report_.cheatNotice.empty()) notice(report_.cheatNotice);
+             }
+         }
+@@ -808,16 +839,16 @@ private:
+         }
+     }
+ 
+-    void backFromDetail() {
+-        if (section_ != Section::Overview) {
+-            const auto index = std::find(ManagementSections.begin(), ManagementSections.end(), section_) -
+-                               ManagementSections.begin();
+-            openManagement(Section::Overview);
+-            row_ = 1 + static_cast<int>(index);
+-            column_ = 0;
+-        } else {
+-            detailMotion_.close();
++    void openDetailOverview() {
++        if (!previousViews_.empty() && previousViews_.back().page == Page::Detail &&
++            previousViews_.back().section == Section::Overview) {
++            restorePreviousView();
++            return;
+         }
++        const auto index = std::find(ManagementSections.begin(), ManagementSections.end(), section_) -
++                           ManagementSections.begin();
++        openManagement(Section::Overview);
++        row_ = 1 + static_cast<int>(index);
+     }
+ 
+     void clearProfiles() {
+@@ -1006,6 +1037,7 @@ private:
+     }
+ 
+     void refreshFiles() {
++        galleryPreviewPath_.clear();
+         filePage_ = 0;
+         preview_.reset();
+         videoDetails_.reset();
+@@ -1091,11 +1123,13 @@ private:
+         if (index < 0 || index >= static_cast<int>(files_.size())) return;
+         const auto& item = files_[index];
+         if (item.folder && page_ == Page::Files) {
++            rememberView();
+             filePath_ = item.path;
+             refreshFiles();
+             row_ = 1;
+             column_ = 0;
+         } else if (page_ == Page::Gallery) {
++            galleryPreviewPath_.clear();
+             preview_.reset();
+             videoDetails_.reset();
+             if (item.video) videoDetails_ = static_cast<size_t>(index);
+@@ -1103,6 +1137,7 @@ private:
+                 preview_.reset(premium::localImage(renderer_, item.path));
+                 if (!preview_) notice("Bild konnte nicht geladen werden.");
+             } else notice("Das Bild ist zu groß für die Vorschau.");
++            if (videoDetails_ || preview_) galleryPreviewPath_ = item.path;
+         } else if (choosingBackground_) {
+             if (item.size > 8 * 1024 * 1024) { notice("Das Hintergrundbild ist zu groß."); return; }
+             Texture result(premium::localImage(renderer_, item.path), SDL_DestroyTexture);
+@@ -1110,8 +1145,13 @@ private:
+             customBackground_ = std::move(result);
+             preferences_.backgroundPath = item.path;
+             preferences_.customBackground = true;
+-            choosingBackground_ = false;
+-            show(Page::Design);
++            while (!previousViews_.empty() && previousViews_.back().page == Page::Files &&
++                   previousViews_.back().backgroundPicker)
++                previousViews_.pop_back();
++            if (!previousViews_.empty() && previousViews_.back().page == Page::Design)
++                restorePreviousView();
++            else
++                setPage(Page::Design);
+             savePreferences();
+         } else notice("Datei · " + premium::storageSize(item.size) + " · Lesemodus");
+     }
+@@ -1121,8 +1161,14 @@ private:
+             notice("Wähle zuerst ein installiertes Spiel.");
+             return;
+         }
+-        cheatReturn_ = page_ == Page::Detail ? Page::Detail : Page::Home;
++        const auto origin = page_ == Page::Detail ? Page::Detail : Page::Home;
+         const bool fromGameDetails = page_ == Page::Detail && overlay_ == Overlay::None;
++        if (page_ == Page::Cheats) {
++            closeOverlay();
++            return;
++        }
++        show(Page::Cheats);
++        cheatReturn_ = origin;
+         cheatGameIndex_ = selected_;
+         if (!fromGameDetails) {
+             const u64 paused = native_home::suspendedTitle();
+@@ -1133,7 +1179,6 @@ private:
+             }
+         }
+         cheatTitle_ = library_->idAt(cheatGameIndex_);
+-        show(Page::Cheats);
+         cheatTab_ = 0;
+         cheatQuery_.clear();
+         chooseCheatTab(0);
+@@ -1169,6 +1214,7 @@ private:
+     }
+ 
+     void chooseCheatTab(int tab) {
++        restoredCheatFocus_.reset();
+         cheatTab_ = tab;
+         openManagement(tab == 1 ? Section::Mods : (tab == 3 ? Section::Overview : Section::Cheats));
+         column_ = tab;
+@@ -1233,6 +1279,7 @@ private:
+ 
+         button({56, 283, 574, 41}, cheatQuery_.empty() ? "Einträge suchen …" : cheatQuery_, Action::Search, 2, 0);
+         const auto rows = filteredCheats();
++        if (!reportPending_) cheatPage_ = std::min(cheatPage_, rows.empty() ? 0 : (rows.size() - 1) / 7);
+         const size_t first = cheatPage_ * 7;
+         const size_t end = std::min(rows.size(), first + 7);
+         if (rows.empty()) {
+@@ -2103,9 +2150,9 @@ private:
+                 p.customBackground = !p.customBackground;
+                 break;
+             case 2:
++                show(Page::Files);
+                 choosingBackground_ = true;
+                 filePath_ = "sdmc:/";
+-                show(Page::Files);
+                 refreshFiles();
+                 return;
+             case 5: p.transparency = p.transparency >= 100 ? 50 : std::min(100, p.transparency + 10); break;
+@@ -2656,7 +2703,7 @@ private:
+                     detailMotion_.ready() && focus(1 + static_cast<int>(i), 0);
+                 tileHighlight_[i] = std::lerp(tileHighlight_[i], highlighted ? 1.0f : 0.0f, blend);
+             }
+-            if (detailMotion_.closed()) show(Page::Home);
++            if (detailMotion_.closed()) restorePreviousView();
+         }
+         controlCount_ = 0;
+         coverHits_ = {};
+@@ -2698,6 +2745,11 @@ private:
+                                 seconds, preferences_.coverSweep, preferences_.shortcutPulse, themes_.active().layout.sweepSeconds);
+         if (page_ != Page::Apps || overlay_ != Overlay::None) appNameFocus_.reset();
+         if (page_ == Page::Detail) viewTitle("Spieldetails");
++        if (page_ == Page::Cheats && !reportPending_ && restoredCheatFocus_) {
++            row_ = restoredCheatFocus_->first;
++            column_ = restoredCheatFocus_->second;
++            restoredCheatFocus_.reset();
++        }
+         switch (page_) {
+             case Page::Home: home(); break;
+             case Page::Detail: detail(); break;
+@@ -2746,7 +2798,142 @@ private:
+         ui_.end();
+     }
+ 
++    void rememberView() {
++        ViewState view;
++        view.page = page_;
++        view.row = row_;
++        view.column = column_;
++        view.game = selected_;
++        view.quickMenu = overlay_ == Overlay::Quick;
++        view.quickPageRow = quickPreviousRow_;
++        view.quickPageColumn = quickPreviousColumn_;
++        switch (page_) {
++            case Page::System: view.pane = systemPane_; break;
++            case Page::Design: view.pane = settingsPane_; break;
++            case Page::Detail:
++                view.section = section_;
++                view.listPage = reportPage_;
++                break;
++            case Page::Apps: view.listPage = appPage_; break;
++            case Page::AppInfo: view.app = appSelected_; break;
++            case Page::Files:
++                view.path = filePath_;
++                view.listPage = filePage_;
++                view.backgroundPicker = choosingBackground_;
++                break;
++            case Page::Gallery:
++                view.listPage = filePage_;
++                view.titleAlbum = titleAlbum_;
++                view.path = galleryPreviewPath_;
++                break;
++            case Page::Cheats:
++                view.listPage = cheatPage_;
++                view.path = cheatQuery_;
++                view.cheatTab = cheatTab_;
++                view.cheatGame = cheatGameIndex_;
++                view.cheatEntry = cheatEntry_;
++                view.cheatOrigin = cheatReturn_;
++                break;
++            default: break;
++        }
++        constexpr size_t maxHistory = 48;
++        // Keep the root reachable even when a file path has many components.
++        if (previousViews_.size() == maxHistory) previousViews_.erase(previousViews_.begin() + 1);
++        previousViews_.push_back(std::move(view));
++    }
++
+     void show(Page page) {
++        if (page != page_) rememberView();
++        setPage(page);
++    }
++
++    void goHome() {
++        previousViews_.clear();
++        setPage(Page::Home);
++    }
++
++    void restorePreviousView() {
++        if (previousViews_.empty()) {
++            if (page_ != Page::Home) goHome();
++            return;
++        }
++        ViewState view = std::move(previousViews_.back());
++        previousViews_.pop_back();
++        selected_ = std::clamp(view.game, 0, std::max(0, library_->count() - 1));
++        if (view.page == Page::System) systemPane_ = view.pane;
++        if (view.page == Page::Design) settingsPane_ = view.pane;
++        if (view.page == Page::AppInfo) {
++            if (view.app >= apps_.size()) {
++                restorePreviousView();
++                return;
++            }
++            appSelected_ = view.app;
++        }
++        setPage(view.page);
++        switch (view.page) {
++            case Page::Detail:
++                openManagement(view.section);
++                reportPage_ = view.listPage;
++                break;
++            case Page::Apps:
++                appPage_ = std::min(view.listPage, apps_.empty() ? 0 : (apps_.size() - 1) / 10);
++                appIcons_.clear();
++                break;
++            case Page::Files:
++                choosingBackground_ = view.backgroundPicker;
++                filePath_ = std::move(view.path);
++                refreshFiles();
++                filePage_ = std::min(view.listPage, files_.empty() ? 0 : (files_.size() - 1) / 6);
++                break;
++            case Page::Gallery:
++                titleAlbum_ = view.titleAlbum;
++                if (titleAlbum_) {
++                    files_ = titlePictures_;
++                    preview_.reset();
++                    videoDetails_.reset();
++                    filesAvailable_ = true;
++                } else refreshFiles();
++                galleryPreviewPath_.clear();
++                filePage_ = std::min(view.listPage, files_.empty() ? 0 : (files_.size() - 1) / 6);
++                if (!view.path.empty()) {
++                    const auto image = std::find_if(files_.begin(), files_.end(),
++                        [&](const auto& item) { return item.path == view.path; });
++                    if (image != files_.end()) openFile(static_cast<int>(image - files_.begin()));
++                }
++                break;
++            case Page::Cheats:
++                cheatReturn_ = view.cheatOrigin;
++                cheatGameIndex_ = std::clamp(view.cheatGame, 0, std::max(0, library_->count() - 1));
++                cheatTitle_ = library_->idAt(cheatGameIndex_);
++                cheatQuery_ = std::move(view.path);
++                chooseCheatTab(view.cheatTab);
++                cheatPage_ = view.listPage;
++                cheatEntry_ = view.cheatEntry;
++                if (reportPending_ && !view.quickMenu) restoredCheatFocus_ = {view.row, view.column};
++                break;
++            default: break;
++        }
++        if (view.quickMenu) {
++            row_ = view.quickPageRow;
++            column_ = view.quickPageColumn;
++            showOverlay(Overlay::Quick);
++            quickProgress_ = 1;
++        }
++        row_ = view.row;
++        column_ = view.column;
++    }
++
++    void navigateBack() {
++        if (page_ == Page::Detail &&
++            (previousViews_.empty() || previousViews_.back().page != Page::Detail))
++            detailMotion_.close();
++        else restorePreviousView();
++    }
++
++    void setPage(Page page) {
++        controlCount_ = 0;
++        restoredCheatFocus_.reset();
++        if (page != Page::Files) choosingBackground_ = false;
+         if (page != Page::Apps) homebrewUsb_.leave();
+         if (page != Page::AppInfo) pendingHomebrewLaunch_ = false;
+         if (page != Page::Design) previewTheme_.reset();
+@@ -2772,8 +2959,14 @@ private:
+ 
+     void showOverlay(Overlay overlay) {
+         if (overlay == Overlay::Quick) {
++            quickPreviousRow_ = row_;
++            quickPreviousColumn_ = column_;
+             quickProgress_ = 0;
+             quickOpening_ = true;
++        } else if (overlay_ == Overlay::Quick || overlay_ == Overlay::None) {
++            dialogReturnsToQuick_ = overlay_ == Overlay::Quick;
++            dialogPreviousRow_ = row_;
++            dialogPreviousColumn_ = column_;
+         }
+         overlay_ = overlay;
+         row_ = 0;
+@@ -2790,30 +2983,32 @@ private:
+             if (moduleInstaller_.busy()) return;
+             if (installAfterDownload_) cancelSupportDownload();
+         }
+-        if (glassDialogOpen()) {
+-            if (overlay_ == Overlay::Users) clearProfiles();
++        if (overlay_ == Overlay::None) return;
++        if (overlay_ == Overlay::Quick) {
++            row_ = quickPreviousRow_;
++            column_ = quickPreviousColumn_;
+             overlay_ = Overlay::None;
++        } else {
++            if (overlay_ == Overlay::Users) clearProfiles();
+             row_ = dialogPreviousRow_;
+             column_ = dialogPreviousColumn_;
+-            controlCount_ = 0;
+-            return;
++            overlay_ = dialogReturnsToQuick_ ? Overlay::Quick : Overlay::None;
+         }
+-        overlay_ = Overlay::None;
+-        row_ = page_ == Page::Home && library_->count() == 0 ? 0 : 1;
+-        if (page_ == Page::Design) row_ = settingsPane_ + 1;
+-        else if (page_ == Page::System) row_ = systemPane_ + 1;
+-        column_ = page_ == Page::Home && library_->count() > 0 ? selected_ : 0;
++        dialogReturnsToQuick_ = false;
++        controlCount_ = 0;
+     }
+ 
+     void execute(const Control& item) {
+         switch (item.action) {
+-            case Action::Home:
+-                if (page_ == Page::Detail) {
+-                    openManagement(Section::Overview);
+-                    detailMotion_.close();
+-                } else show(Page::Home);
++            case Action::Home: goHome(); break;
++            case Action::System:
++                if (page_ != Page::System || systemPane_ != item.parameter) {
++                    if (page_ == Page::System) rememberView();
++                    show(Page::System);
++                    systemPane_ = item.parameter;
++                    row_ = systemPane_ + 1;
++                } else closeOverlay();
+                 break;
+-            case Action::System: systemPane_ = item.parameter; show(Page::System); break;
+             case Action::Design: show(Page::Design); break;
+             case Action::Quick: showOverlay(Overlay::Quick); break;
+             case Action::Launch: launchSelected(); break;
+@@ -2821,13 +3016,16 @@ private:
+             case Action::Manage:
+                 if (const auto section = ManagementSections[static_cast<size_t>(item.parameter)];
+                     section == Section::Cheats) openCheats();
+-                else openManagement(section);
++                else { rememberView(); openManagement(section); }
+                 break;
+-            case Action::Overview: backFromDetail(); break;
++            case Action::Overview: openDetailOverview(); break;
+             case Action::Previous: changeReportPage(false); break;
+             case Action::Next: changeReportPage(true); break;
+             case Action::Power: show(Page::Power); break;
+-            case Action::Apps: openApps(); break;
++            case Action::Apps:
++                if (page_ == Page::AppInfo) navigateBack();
++                else openApps();
++                break;
+             case Action::AppInfo: appSelected_ = item.parameter; show(Page::AppInfo); break;
+             case Action::LaunchApp:
+                 if (homebrewUsb_.active()) {
+@@ -2847,10 +3045,23 @@ private:
+             case Action::RefreshCheats: chooseCheatTab(cheatTab_); break;
+             case Action::Search: cheatSearch(); break;
+             case Action::GameSection:
+-                if (library_->count()) { show(Page::Detail); openManagement(static_cast<Section>(item.parameter)); }
+-                else notice("Wähle zuerst ein installiertes Spiel.");
++                if (!library_->count()) {
++                    notice("Wähle zuerst ein installiertes Spiel.");
++                } else {
++                    const auto target = static_cast<Section>(item.parameter);
++                    if (page_ != Page::Detail) {
++                        show(Page::Detail);
++                        openManagement(target);
++                    } else {
++                        const bool newSection = section_ != target;
++                        if (newSection) rememberView();
++                        closeOverlay();
++                        if (newSection) openManagement(target);
++                    }
++                }
+                 break;
+             case Action::Files:
++                show(Page::Files);
+                 choosingBackground_ = false;
+                 filePath_ = "sdmc:/";
+                 if (item.parameter == 1 && library_->count()) {
+@@ -2858,22 +3069,43 @@ private:
+                     std::snprintf(id, sizeof(id), "%016llX", static_cast<unsigned long long>(library_->idAt(selected_)));
+                     filePath_ = std::string("sdmc:/atmosphere/contents/") + id;
+                 }
+-                show(Page::Files);
+                 refreshFiles();
+                 break;
+-            case Action::Gallery: titleAlbum_ = false; show(Page::Gallery); refreshFiles(); break;
++            case Action::Gallery:
++                if (page_ != Page::Gallery || titleAlbum_) {
++                    if (page_ == Page::Gallery) rememberView();
++                    show(Page::Gallery);
++                    titleAlbum_ = false;
++                    refreshFiles();
++                } else closeOverlay();
++                break;
+             case Action::TitleGallery:
+-                titleAlbum_ = true;
+                 show(Page::Gallery);
++                titleAlbum_ = true;
+                 files_ = titlePictures_;
++                preview_.reset();
+                 videoDetails_.reset();
++                galleryPreviewPath_.clear();
+                 filesAvailable_ = true;
+                 filePage_ = 0;
+                 openFile(item.parameter);
+                 break;
+             case Action::Video: toggleVideo(); break;
+             case Action::OpenFile: openFile(item.parameter); break;
+-            case Action::Parent: filePath_.resize(std::max<size_t>(6, filePath_.find_last_of('/'))); refreshFiles(); break;
++            case Action::Parent: {
++                const auto parent = filePath_.substr(0, std::max<size_t>(6, filePath_.find_last_of('/')));
++                if (!previousViews_.empty() && previousViews_.back().page == Page::Files &&
++                    previousViews_.back().path == parent) {
++                    restorePreviousView();
++                } else if (parent != filePath_) {
++                    rememberView();
++                    filePath_ = parent;
++                    refreshFiles();
++                    row_ = 1;
++                    column_ = 0;
++                }
++                break;
++            }
+             case Action::Scroll: scroll(item.parameter); break;
+             case Action::Reload: appsScanned_ = false; openApps(); break;
+             case Action::Pane: {
+@@ -3056,7 +3288,7 @@ private:
+ 
+     void control(u64 pressed) {
+         if (page_ == Page::Detail && !detailMotion_.ready()) {
+-            if (pressed & HidNpadButton_B) detailMotion_.close();
++            if (pressed & HidNpadButton_B) navigateBack();
+             return;
+         }
+         const u64 combination = HidNpadButton_ZL | HidNpadButton_ZR;
+@@ -3070,12 +3302,7 @@ private:
+             if (previewTheme_ && overlay_ == Overlay::None) dismissThemePreview();
+             else if (overlay_ == Overlay::Quick) quickOpening_ = false;
+             else if (overlay_ != Overlay::None) closeOverlay();
+-            else if (page_ == Page::Detail) backFromDetail();
+-            else if (page_ == Page::Gallery && titleAlbum_) show(Page::Detail);
+-            else if (page_ == Page::Cheats) show(cheatReturn_);
+-            else if (page_ == Page::AppInfo) openApps();
+-            else if (page_ == Page::Files && choosingBackground_) { choosingBackground_ = false; show(Page::Design); }
+-            else if (page_ != Page::Home) show(Page::Home);
++            else navigateBack();
+         } else if (pressed & HidNpadButton_Minus) {
+             toggleVideo();
+         } else if (quick) {

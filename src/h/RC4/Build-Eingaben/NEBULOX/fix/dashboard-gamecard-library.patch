@@ -1,0 +1,396 @@
+diff --git a/source/library.cpp b/source/library.cpp
+index d4b8d57..ea3f4c2 100644
+--- a/source/library.cpp
++++ b/source/library.cpp
+@@ -1,6 +1,8 @@
+ #include "library.hpp"
+ #include "flow_motion.hpp"
+ #include "application_label.hpp"
++#include "game_card_library.hpp"
++#include "home_session.hpp"
+ 
+ #include <SDL_image.h>
+ #include <algorithm>
+@@ -11,6 +13,62 @@
+ #include <utility>
+ 
+ namespace {
++
++std::span<const u8> readControlData(Title& title, NsApplicationControlData& buffer) {
++    u64 size = 0;
++    const Result rc = nsGetApplicationControlData(
++        NsApplicationControlSource_Storage, title.id, &buffer, sizeof(buffer), &size);
++    std::span<const u8> image;
++    if (R_SUCCEEDED(rc) && size >= sizeof(buffer.nacp) && size <= sizeof(buffer)) {
++        const auto& metadata = buffer.nacp;
++        // Titles with startup account restrictions retain Horizon's user selector.
++        title.localProfileSelection = metadata.startup_user_account <= 1 &&
++                                      !metadata.required_network_service_license_on_launch;
++        NacpLanguageEntry* entry = nullptr;
++        if (R_SUCCEEDED(nacpGetLanguageEntry(&buffer.nacp, &entry)) && entry) {
++            if (entry->name[0]) title.name.assign(entry->name, strnlen(entry->name, sizeof(entry->name)));
++            title.publisher.assign(entry->author, strnlen(entry->author, sizeof(entry->author)));
++        }
++        const auto& version = buffer.nacp.display_version;
++        title.version.assign(version, strnlen(version, sizeof(version)));
++        const auto iconSize = size - offsetof(NsApplicationControlData, icon);
++        if (application_label::coverDimensions(buffer.icon, iconSize)) image = {buffer.icon, iconSize};
++    }
++    return image;
++}
++
++void rememberMountedTitle(u64 id, NsApplicationControlData& buffer) {
++    Title title;
++    title.id = id;
++    const auto liveCover = readControlData(title, buffer);
++    const auto cached = application_label::name(id);
++    game_card_library::Metadata metadata{
++        title.name.empty() ? cached.name : title.name,
++        title.publisher.empty() ? cached.publisher : title.publisher,
++        title.version.empty() ? cached.version : title.version,
++        liveCover.empty() ? application_label::cover(id) : std::vector<u8>(liveCover.begin(), liveCover.end())
++    };
++    if (!game_card_library::remember(id, std::move(metadata)))
++        native_home::logLifecycle("gamecard-library-save-failed", "title=%016llX", static_cast<unsigned long long>(id));
++}
++
++bool hasInstalledBase(u64 title) {
++    std::array<NsApplicationContentMetaStatus, 16> records{};
++    constexpr auto batchSize = static_cast<s32>(records.size());
++    for (s32 offset = 0; offset < 2048; offset += batchSize) {
++        s32 count = 0;
++        const Result rc = nsListApplicationContentMetaStatus(title, offset, records.data(), batchSize, &count);
++        if (R_FAILED(rc) || count < 0 || count > batchSize) return false;
++        for (s32 i = 0; i < count; ++i) {
++            const auto& entry = records[i];
++            if (entry.application_id == title && entry.meta_type == NcmContentMetaType_Application &&
++                (entry.storageID == NcmStorageId_SdCard || entry.storageID == NcmStorageId_BuiltInUser)) return true;
++        }
++        if (count < batchSize) break;
++    }
++    return false;
++}
++
+ bool hasOnlyDependentContent(u64 title) {
+     std::array<NsApplicationContentMetaStatus, 16> records{};
+     constexpr auto MaxRecords = 2048;
+@@ -69,11 +127,22 @@ GameCardSnapshot readGameCard() {
+ 
+ Library::Library(SDL_Renderer* renderer, std::optional<GameCardSnapshot> card)
+     : renderer_(renderer), result_(nsInitialize()), serviceOpen_(R_SUCCEEDED(result_)) {
++    const auto remembered = game_card_library::ids();
++    knownCards_.assign(remembered.begin(), remembered.end());
++    const auto append = [](auto& list, u64 id) {
++        if (std::ranges::find(list, id) == list.end()) list.push_back(id);
++    };
+     if (!serviceOpen_) {
+         gameCard_.result = result_;
++        ids_.assign(knownCards_.begin(), knownCards_.end());
++        cardOnly_ = ids_;
+         return;
+     }
+     gameCard_ = card ? std::move(*card) : readGameCard();
++    for (const auto id : gameCard_.titles) append(knownCards_, id);
++    rememberGameCard(gameCard_);
++    for (const auto id : knownCards_)
++        if (!hasInstalledBase(id)) cardOnly_.push_back(id);
+ 
+     std::array<NsApplicationRecord, 32> records{};
+     constexpr int MaxTitles = 4096;
+@@ -90,15 +159,19 @@ Library::Library(SDL_Renderer* renderer, std::optional<GameCardSnapshot> card)
+             if (!id) continue;
+             bool installed = false;
+             // Retain the original record if this start context cannot query installation status.
+-            if (std::ranges::find(gameCard_.titles, id) != gameCard_.titles.end() ||
++            if (std::ranges::find(knownCards_, id) != knownCards_.end() ||
+                 R_FAILED(nsIsAnyApplicationEntityInstalled(id, &installed)) ||
+-                (installed && !hasOnlyDependentContent(id))) ids_.push_back(id);
++                (installed && !hasOnlyDependentContent(id))) append(ids_, id);
+         }
+         if (read < static_cast<s32>(records.size())) break;
+     }
+     if (R_FAILED(result_)) ids_.clear();
+-    for (const u64 id : gameCard_.titles)
+-        if (std::ranges::find(ids_, id) == ids_.end()) ids_.push_back(id);
++    for (const auto id : knownCards_) append(ids_, id);
++}
++
++void Library::rememberGameCard(const GameCardSnapshot& card) {
++    if (card.state != GameCardState::Ready) return;
++    for (const auto id : card.titles) rememberMountedTitle(id, buffer_);
+ }
+ 
+ Library::~Library() {
+@@ -110,6 +183,10 @@ int Library::count() const { return static_cast<int>(ids_.size()); }
+ 
+ Result Library::error() const { return result_; }
+ 
++bool Library::requiresGameCard(u64 title) const {
++    return std::ranges::find(cardOnly_, title) != cardOnly_.end();
++}
++
+ u64 Library::idAt(int index) const {
+     return index >= 0 && index < count() ? ids_[index] : 0;
+ }
+@@ -198,34 +275,29 @@ void Library::load(Slot& slot, int index) {
+     slot.index = index;
+     auto& title = slot.title;
+     title.id = ids_[index];
+-    title.name = "Titelinformationen fehlen";
+ 
+-    u64 size = 0;
+-    const Result rc = nsGetApplicationControlData(
+-        NsApplicationControlSource_Storage, title.id, &buffer_, sizeof(buffer_), &size);
++    const bool mounted = std::ranges::find(gameCard_.titles, title.id) != gameCard_.titles.end();
++    const bool physical = requiresGameCard(title.id);
++    const bool readLive = serviceOpen_ && (!physical || mounted);
+     std::span<const u8> image;
+-    bool hasLiveName = false;
+-    if (R_SUCCEEDED(rc) && size >= sizeof(buffer_.nacp) && size <= sizeof(buffer_)) {
+-        const auto& metadata = buffer_.nacp;
+-        // Titles with startup account restrictions retain Horizon's user selector.
+-        title.localProfileSelection = metadata.startup_user_account <= 1 &&
+-                                      !metadata.required_network_service_license_on_launch;
+-        NacpLanguageEntry* entry = nullptr;
+-        if (R_SUCCEEDED(nacpGetLanguageEntry(&buffer_.nacp, &entry)) && entry) {
+-            hasLiveName = entry->name[0] != 0;
+-            if (hasLiveName) title.name.assign(entry->name, strnlen(entry->name, sizeof(entry->name)));
+-            title.publisher.assign(entry->author, strnlen(entry->author, sizeof(entry->author)));
+-        }
+-        const auto& version = buffer_.nacp.display_version;
+-        title.version.assign(version, strnlen(version, sizeof(version)));
+-        const auto iconSize = size - offsetof(NsApplicationControlData, icon);
+-        if (application_label::coverDimensions(buffer_.icon, iconSize)) image = {buffer_.icon, iconSize};
++    if (readLive) image = readControlData(title, buffer_);
++
++    const bool remembered = std::ranges::find(knownCards_, title.id) != knownCards_.end();
++    const auto saved = remembered ? game_card_library::read(title.id) : std::nullopt;
++    if (saved) {
++        if (title.name.empty()) title.name = saved->name;
++        if (title.publisher.empty()) title.publisher = saved->publisher;
++        if (title.version.empty()) title.version = saved->version;
++        if (image.empty()) image = saved->cover;
+     }
+-    if (!hasLiveName) {
++    if (title.name.empty()) {
+         auto cache = application_label::name(title.id);
+-        if (!cache.name.empty()) title.name = std::move(cache.name);
++        title.name = std::move(cache.name);
+         if (title.publisher.empty()) title.publisher = std::move(cache.publisher);
++        if (physical && title.version.empty()) title.version = std::move(cache.version);
+     }
++    if (title.name.empty()) title.name = "Titelinformationen fehlen";
++
+     const auto cachedIcon = image.empty() ? application_label::cover(title.id) : std::vector<u8>{};
+     if (!cachedIcon.empty()) image = cachedIcon;
+     if (!image.empty()) {
+diff --git a/source/library.hpp b/source/library.hpp
+index c509bea..8e6c301 100644
+--- a/source/library.hpp
++++ b/source/library.hpp
+@@ -48,7 +48,9 @@ public:
+     const Title* cached(int index) const;
+     u64 idAt(int index) const;
+     int indexOf(u64 id) const;
+-    bool sameTitles(const Library& other) const { return ids_ == other.ids_; }
++    bool sameTitles(const Library& other) const { return ids_ == other.ids_ && cardOnly_ == other.cardOnly_; }
++    bool requiresGameCard(u64 title) const;
++    void rememberGameCard(const GameCardSnapshot& card);
+     const GameCardSnapshot& gameCard() const { return gameCard_; }
+ 
+ private:
+@@ -62,6 +64,8 @@ private:
+     Result result_;
+     bool serviceOpen_;
+     std::vector<u64> ids_;
++    std::vector<u64> knownCards_;
++    std::vector<u64> cardOnly_;
+     GameCardSnapshot gameCard_;
+     std::array<Slot, CoverCacheSize> slots_;
+     unsigned frame_ = 0;
+diff --git a/source/main.cpp b/source/main.cpp
+index 89661fc..90296bc 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -41,6 +41,7 @@ constexpr const char* LogoPath = "romfs:/neboluxlogo_small.png";
+ constexpr int Margin = 42;
+ constexpr int FavoritesPerPage = 6;
+ constexpr int StarIcon = 16;
++constexpr int GameCardIcon = 17;
+ constexpr int FavoritesDetailRow = 8;
+ constexpr int TitleGalleryRow = 9;
+ constexpr int SystemToolsContentX = 458;
+@@ -407,6 +408,7 @@ private:
+     int quickPreviousColumn_ = 0;
+     bool dialogReturnsToQuick_ = false;
+     u64 profileTitle_ = 0;
++    native_home::GameLaunchNotice launchNotice_ = native_home::GameLaunchNotice::None;
+     int profileCount_ = 0;
+     std::array<ProfileChoice, ACC_USER_LIST_SIZE> profiles_{};
+ 
+@@ -611,6 +613,11 @@ private:
+             case 13: arc(10, 12, 9, Pi, 2 * Pi); line(10, 12, 15, 6); line(4, 16, 16, 16); break;
+             case 14: line(5, 2, 5, 18); line(5, 18, 17, 10); line(17, 10, 5, 2); break;
+             case 15: box(4, 4, 12, 14); box(7, 1, 6, 3); break;
++            case GameCardIcon:
++                line(4, 1, 12, 1); line(12, 1, 16, 5); line(16, 5, 16, 19);
++                line(16, 19, 4, 19); line(4, 19, 4, 1);
++                line(7, 14, 7, 17); line(10, 14, 10, 17); line(13, 14, 13, 17);
++                break;
+             case StarIcon: {
+                 constexpr SDL_Point points[]{{10, 0}, {13, 7}, {20, 7}, {15, 12}, {17, 19},
+                                             {10, 15}, {3, 19}, {5, 12}, {0, 7}, {7, 7}};
+@@ -827,8 +834,13 @@ private:
+         if (drawCovers) ui_.edgePulse(shortcuts, selectionLights_.pulse, polish::intensity(preferences_.effectLevel));
+         if (count > 0) {
+             const auto content = selected ? Graphics::Content::Verbatim : Graphics::Content::Interface;
+-            if (drawCovers) ui_.wrappedTitle(selected ? selected->name : "Wird geladen …", {42, 510, 323, 67}, content);
+-            else ui_.label(selected ? selected->name : "Wird geladen …", 42, 515, 22, White, 323, content);
++            const auto id = selected ? selected->id : library_->idAt(selected_);
++            const bool cardOnly = library_->requiresGameCard(id);
++            const int indent = cardOnly ? 27 : 0;
++            if (cardOnly) mark(GameCardIcon, 42, 515, gameCardReady(id) ? Cyan : Muted);
++            if (drawCovers) ui_.wrappedTitle(selected ? selected->name : "Wird geladen …",
++                                            {42 + indent, 510, 323 - indent, 67}, content);
++            else ui_.label(selected ? selected->name : "Wird geladen …", 42 + indent, 515, 22, White, 323 - indent, content);
+             refButton(startButton, "A  Starten", Action::Launch, 2, 0, -1, 0, true);
+         } else {
+             refButton(startButton, "Schnellmenü", Action::Quick, 2, 0);
+@@ -950,8 +962,12 @@ private:
+             const SDL_Rect box{901 + shift, 96 + i * 64, 331, 57};
+             const bool active = tileHighlight_[i] > 0.45f;
+             ui_.panel(box, active);
+-            mark(icons[i], box.x + 19, box.y + 18, active ? Cyan : InactiveIcon);
+-            ui_.label(labels[i], box.x + 57, box.y + 14, 22, active ? Cyan : White, box.w - 69);
++            const auto id = library_->idAt(selected_);
++            const bool cardOnly = i == 0 && library_->requiresGameCard(id);
++            const bool missing = cardOnly && !gameCardReady(id);
++            mark(cardOnly ? GameCardIcon : icons[i], box.x + 19, box.y + 18, active ? Cyan : InactiveIcon);
++            ui_.label(missing ? "Spielkarte einlegen" : labels[i], box.x + 57, box.y + 14,
++                      22, active ? Cyan : White, box.w - 69);
+             if (detailMotion_.ready())
+                 add(box, i == 0 ? Action::Launch : (i == 6 ? Action::Files : Action::Manage), i + 1, 0, i == 6 ? 1 : i);
+         }
+@@ -1675,9 +1691,26 @@ private:
+     void launchUpdateDialog() {
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 180});
+         ui_.panel({250, 214, 780, 292});
+-        ui_.label("Spiel-Update erforderlich", 290, 248, 34, White, 700);
+-        ui_.wrappedLabel("Bitte aktualisiere das Spiel auf den neuesten Patch und starte es danach erneut.",
+-                         {290, 315, 700, 83}, 23, White);
++        using Notice = native_home::GameLaunchNotice;
++        const char* heading = "Spiel-Update erforderlich";
++        const char* message = "Bitte aktualisiere das Spiel auf den neuesten Patch und starte es danach erneut.";
++        switch (launchNotice_) {
++            case Notice::CheckUpdate:
++                heading = "Spielstart blockiert";
++                message = "Prüfe im Nintendo-HOME, ob für dieses Spiel ein Software-Update erforderlich ist.";
++                break;
++            case Notice::InsertCard:
++                heading = "Spielkarte einlegen";
++                message = "Bitte lege die passende Spielkarte ein und starte das Spiel erneut.";
++                break;
++            case Notice::CardReadError:
++                heading = "Spielkarte konnte nicht gelesen werden.";
++                message = "Prüfe die Spielkarte und versuche es erneut.";
++                break;
++            default: break;
++        }
++        ui_.label(heading, 290, 248, 34, White, 700);
++        ui_.wrappedLabel(message, {290, 315, 700, 83}, 23, White);
+         refButton({775, 427, 215, 52}, "Schließen", Action::Cancel, 0, 0);
+     }
+ 
+@@ -1696,8 +1729,12 @@ private:
+         native_home::logLifecycle("video-handoff", "state=launch-canceled");
+     }
+ 
+-    void completeLaunch(Result result) {
+-        if (native_home::requiresGameUpdate(result)) {
++    void completeLaunch(native_home::GameLaunchResult launch, u64 title = 0) {
++        const Result result = launch.code;
++        launchNotice_ = native_home::gameLaunchNotice(launch);
++        if (launchNotice_ != native_home::GameLaunchNotice::None) {
++            native_home::logLifecycle("game-launch-notice", "title=%016llX notice=%u rc=0x%08X",
++                                      static_cast<unsigned long long>(title), static_cast<unsigned>(launchNotice_), result);
+             launchError_ = 0;
+             showGlassDialog(Overlay::GameUpdateRequired);
+             return;
+@@ -1719,20 +1756,23 @@ private:
+             return;
+         }
+         if (suspended) {
+-            launchAfterRecording([this] { completeLaunch(native_home::resumeGame()); });
++            launchAfterRecording([this] { completeLaunch({native_home::resumeGame()}); });
+             return;
+         }
+         const auto* info = library_->cached(selected_);
++        const bool needsCard = library_->requiresGameCard(title);
+         if (info && info->localProfileSelection) {
+-            const auto version = native_home::checkGameVersion(title);
+-            if (R_FAILED(version)) { completeLaunch(version); return; }
++            const auto version = native_home::checkGameVersion(title, needsCard);
++            if (R_FAILED(version.code)) { completeLaunch(version, title); return; }
+             if (loadProfiles()) {
+                 profileTitle_ = title;
+                 showGlassDialog(Overlay::Users);
+                 return;
+             }
+         }
+-        launchAfterRecording([this, title] { completeLaunch(native_home::launchGame(title)); });
++        launchAfterRecording([this, title] {
++            completeLaunch(native_home::launchGame(title, library_->requiresGameCard(title)), title);
++        });
+     }
+ 
+     void launchProfile(int index) {
+@@ -1740,14 +1780,18 @@ private:
+         const auto id = profiles_[index].id;
+         const auto title = profileTitle_;
+         closeOverlay();
+-        launchAfterRecording([this, title, id] { completeLaunch(native_home::launchGame(title, id)); });
++        launchAfterRecording([this, title, id] {
++            completeLaunch(native_home::launchGame(title, id, library_->requiresGameCard(title)), title);
++        });
+     }
+ 
+     void launchWithSystemProfiles() {
+         if (overlay_ != Overlay::Users) return;
+         const auto title = profileTitle_;
+         closeOverlay();
+-        launchAfterRecording([this, title] { completeLaunch(native_home::launchGame(title)); });
++        launchAfterRecording([this, title] {
++            completeLaunch(native_home::launchGame(title, library_->requiresGameCard(title)), title);
++        });
+     }
+ 
+     void infoLine(const std::string& label, const std::string& value, int x, int y, int width) {
+@@ -3451,17 +3495,25 @@ private:
+             notice(gameCardStatus());
+     }
+ 
++    bool gameCardReady(u64 title) const {
++        return observedGameCard_.state == GameCardState::Ready &&
++               std::ranges::find(observedGameCard_.titles, title) != observedGameCard_.titles.end();
++    }
++
+     void pollGameCard(Uint32 now) {
+         // The library's indices can be replaced only when HOME owns the game selection.
+         const bool canRefresh = page_ == Page::Home && overlay_ == Overlay::None && !pendingGameHandoff_;
+-        const bool showStatus = page_ == Page::System && systemPane_ == SystemInformationPane &&
+-                                overlay_ == Overlay::None;
++        const bool showStatus = page_ == Page::Detail || overlay_ == Overlay::Users ||
++                                (page_ == Page::System && systemPane_ == SystemInformationPane &&
++                                 overlay_ == Overlay::None);
+         if ((!canRefresh && !showStatus) || (now - lastGameCardPoll_ < 1800 &&
+             (!canRefresh || !libraryRefreshQueued_ || now - lastGameCardPoll_ < 250))) return;
+         lastGameCardPoll_ = now;
+         if (R_FAILED(library_->error()) && library_->gameCard().state == GameCardState::Unknown) return;
+ 
+-        observeGameCard(readGameCard());
++        auto card = readGameCard();
++        if (!canRefresh && card != observedGameCard_) library_->rememberGameCard(card);
++        observeGameCard(std::move(card));
+         if (!canRefresh) return;
+ 
+         const auto& loaded = library_->gameCard();

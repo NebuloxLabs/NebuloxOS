@@ -1,0 +1,230 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 95af84d..b530e20 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -81,7 +81,7 @@ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overvi
+                     Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, FileManagerPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, FileManagerPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldView, ShieldOperation, ShieldBackup, ShieldRestore, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+                     StorageOpen, StorageFilter, StorageSort, StorageScope, StorageSearch, StorageRefresh,
+                     StorageSelect, StoragePage, StorageRemove, StorageConfirm,
+                     Favorites, FavoriteGame, FavoritePage, ToggleFavorite,
+@@ -167,6 +167,7 @@ public:
+                         if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_ && !transferWorker_.busy()) goHome();
+                         break;
+                     case native_home::Event::Awake:
++                        invalidateShield();
+                         if (fanBoost_.active()) stopFanBoost();
+                         native_home::logMemory("wake");
+                         break;
+@@ -495,8 +496,11 @@ private:
+     network_shield::Worker shieldWorker_;
+     network_shield::Report shieldReport_;
+     network_shield::Action shieldAction_ = network_shield::Action::Inspect;
+-    bool shieldRestoreConfirm_ = false;
+-    bool shieldGateEnabled_ = false;
++    int shieldConfirm_ = 0, shieldView_ = 0;
++    bool shieldInvalidated_ = false;
++    Uint32 shieldRefreshed_ = 0;
++    std::string shieldOnlineProfile_;
++    std::optional<network_shield::Action> queuedShieldAction_;
+     std::vector<network_settings::Profile> wifiProfiles_;
+     network_settings::ProfileConnection wifiConnection_;
+     Result wifiProfilesResult_ = 0;
+@@ -1326,7 +1330,7 @@ private:
+     void startModTask(ModOp op, bool confirmed = false) {
+         if (page_ != Page::Detail || section_ != Section::Mods || worker_.busy() || download_.busy()) return;
+         if ((op == ModOp::Search || op == ModOp::Download) && !onlineAllowed()) {
+-            modNotice_ = "Network Shield: DNS-Test in den Netzwerkeinstellungen wiederholen.";
++            modNotice_ = "Network Shield: Onlineabruf in den Netzwerkeinstellungen vorübergehend freigeben.";
+             return;
+         }
+         const auto game = currentModGame();
+@@ -2713,108 +2717,7 @@ private:
+         return page_ == Page::Design && settingsPane_ == 3 && overlay_ == Overlay::None;
+     }
+
+-    bool onlineAllowed() {
+-        if (shieldWorker_.busy() && shieldAction_ == network_shield::Action::Test) {
+-            notice("DNS-Test läuft. Online-Abruf nach Abschluss erneut starten.");
+-            return false;
+-        }
+-        if (network_shield::allowsOnline(shieldReport_)) return true;
+-        notice("Network Shield: Online-Funktion gesperrt. DNS-Test in Einstellungen → Netzwerk wiederholen.");
+-        return false;
+-    }
+-
+-    void runShield(network_shield::Action action) {
+-        if (shieldWorker_.busy()) return;
+-        if (worker_.busy() || download_.busy()) {
+-            shieldReport_.notice = "Eine andere NEBULØX-Netzwerkaufgabe läuft.";
+-            return;
+-        }
+-        shieldAction_ = action;
+-        if (action == network_shield::Action::Test) {
+-            shieldReport_.checked = 0;
+-            shieldReport_.legacy = {};
+-            shieldReport_.cares = {};
+-        }
+-        if (!shieldWorker_.start(action)) shieldReport_.notice = "Prüfung konnte nicht gestartet werden.";
+-    }
+-
+-    void openShield() {
+-        if (!networkSettingsOpen()) return;
+-        showGlassDialog(Overlay::NetworkShield);
+-        shieldRestoreConfirm_ = false;
+-        shieldGateEnabled_ = network_shield::gateEnabled();
+-        row_ = 0;
+-        column_ = 0;
+-        runShield(network_shield::Action::Inspect);
+-    }
+-
+-    void pollShield() {
+-        network_shield::Report next;
+-        if (!shieldWorker_.take(next)) return;
+-        const bool configChanged = !shieldReport_.config.fingerprint.empty() &&
+-            shieldReport_.config.fingerprint != next.config.fingerprint;
+-        const bool profileChanged = !shieldReport_.profile.key.empty() && shieldReport_.profile.key != next.profile.key;
+-        next.changed |= configChanged;
+-        if (!configChanged && !profileChanged && shieldAction_ != network_shield::Action::Test) {
+-            next.checked = shieldReport_.checked;
+-            next.legacy = shieldReport_.legacy;
+-            next.cares = shieldReport_.cares;
+-        }
+-        if (profileChanged && next.notice.empty()) next.notice = "Netzwerkprofil geändert. DNS-Test erneut starten.";
+-        shieldReport_ = std::move(next);
+-    }
+-
+-    void shieldDialog() {
+-        using network_shield::Mmc;
+-        using network_shield::Resolver;
+-        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 220});
+-        ui_.panel({72, 55, 1136, 610});
+-        ui_.label("Network Shield", 102, 80, 34, White, 1040);
+-        ui_.line(102, 134, 1177, 134, paletteDivider());
+-        if (shieldRestoreConfirm_) {
+-            ui_.wrappedLabel("Letztes zum MMC-Typ passendes Backup verifizieren und als Wiederherstellungskopie ablegen? "
+-                             "Die Dateien im aktiven Atmosphère-Ordner werden dabei nicht ersetzt.",
+-                             {102, 166, 1040, 140}, 22, White);
+-            refButton({102, 585, 252, 50}, "Abbrechen", Action::ShieldRestore, 0, 0, -1, 0);
+-            refButton({795, 585, 381, 50}, "Kopie vorbereiten", Action::ShieldRestore, 0, 1, -1, 1);
+-            return;
+-        }
+-        const auto& state = shieldReport_;
+-        const char* current = state.config.mmc == Mmc::Emu ? "emuMMC" : state.config.mmc == Mmc::Sys ? "sysMMC" : "MMC unbekannt";
+-        ui_.label(std::string(current) + "  ·  " + (state.profile.name.empty() ? "Kein bestätigtes Netzwerkprofil" : state.profile.name),
+-                  102, 150, 22, White, 1044);
+-        if (!state.profile.dns.empty()) ui_.label("Profil-DNS  ·  " + state.profile.dns, 102, 182, 18, Muted, 1040);
+-        ui_.label("Hosts laut Startlog  ·  " + (state.config.selected.empty() ? std::string("Unbekannt") : state.config.selected),
+-                  102, 218, 18, White, 1040);
+-        ui_.label("Erwartet auf SD  ·  " + (state.config.expected.empty() ? std::string("Unbekannt") : state.config.expected),
+-                  102, 245, 18, Muted, 1040);
+-        ui_.wrappedLabel(state.config.notice, {102, 274, 1040, 44}, 18, state.config.ready ? Cyan : Muted);
+-        if (state.changed) ui_.label("Änderung gegenüber einer vorherigen Prüfung oder Sicherung erkannt.", 102, 320, 16, Muted, 1040);
+-        const auto summary = [](const Resolver& result) {
+-            if (!(result.blocked || result.resolved || result.unknown)) return std::string("Noch nicht getestet");
+-            return std::string(result.passed() ? "DNS-Test bestanden" : result.resolved ? "Sperrlücke im Test" : "DNS-Test unbestätigt") + "  ·  " +
+-                   std::to_string(result.blocked) + " blockiert / " + std::to_string(result.resolved) +
+-                   " aufgelöst / " + std::to_string(result.unknown) + " unklar";
+-        };
+-        ui_.label("Legacy  ·  " + summary(state.legacy), 102, 352, 18, White, 1040);
+-        ui_.label("c-ares  ·  " + summary(state.cares), 102, 381, 18, White, 1040);
+-        ui_.label("Systemweiter Schutz nicht vollständig nachgewiesen.", 102, 417, 18, Cyan, 1040);
+-        auto status = state.notice;
+-        if (shieldWorker_.busy()) {
+-            status = shieldAction_ == network_shield::Action::Test ?
+-                "DNS-Test läuft · " + std::to_string(shieldWorker_.completedQueries()) + " von " + std::to_string(network_shield::Domains.size() * 2) + " Abfragen abgeschlossen" :
+-                "Network Shield prüft …";
+-        }
+-        ui_.wrappedLabel(status, {102, 454, 1040, 47}, 18, Muted);
+-        if (!shieldWorker_.busy()) {
+-            refButton({102, 511, 262, 49}, "DNS-Test starten", Action::ShieldRun, 0, 0);
+-            refButton({379, 511, 245, 49}, "Backup erstellen", Action::ShieldBackup, 0, 1);
+-            refButton({639, 511, 537, 49}, "Wiederherstellung vorbereiten", Action::ShieldRestore, 0, 2, -1, 2);
+-            refButton({379, 585, 797, 50}, shieldGateEnabled_ ? "NEBULØX Online-Sperre · EIN" :
+-                      "NEBULØX Online-Sperre · AUS", Action::ShieldGate, 1, 1);
+-        }
+-        refButton({102, 585, 262, 50}, shieldWorker_.busy() && shieldAction_ == network_shield::Action::Test ? "Test abbrechen" : "Zurück", Action::Cancel, 1, 0);
+-    }
++    #include "network_shield_panel.inc"
+
+     void updateNetworkSettings() {
+         pollShield();
+@@ -2832,7 +2735,7 @@ private:
+
+     void toggleWifi() {
+         if (!networkSettingsOpen() || !networkState_.wifiEnabled) return;
+-        shieldReport_.checked = 0;
++        invalidateShield();
+         const bool enabled = !*networkState_.wifiEnabled;
+         if (!enabled) wifiConnection_.stop();
+         const auto result = network_settings::setWifiEnabled(enabled);
+@@ -2896,7 +2799,7 @@ private:
+         if (!connected && !expired && R_SUCCEEDED(rc)) return;
+         wifiConnectStart_.reset();
+         if (connected) {
+-            shieldReport_.checked = 0;
++            invalidateShield();
+             wifiProfileStatus_ = "WLAN verbunden. Network Shield bei Bedarf erneut prüfen.";
+         } else {
+             wifiConnection_.stop();
+@@ -2948,7 +2851,7 @@ private:
+         wifiProfileStatus_.clear();
+         finishDashboardRecording();
+         native_home::logLifecycle("wifi-setup-begin");
+-        shieldReport_.checked = 0;
++        invalidateShield();
+         const auto result = network_settings::openWifiSetup();
+         native_home::logLifecycle("wifi-setup-result", "rc=0x%08X", result);
+         reloadWifiProfiles();
+@@ -5337,7 +5240,10 @@ private:
+             if (storageRemovalBusy_) return;
+             storageRemoval_.reset();
+         }
+-        if (overlay_ == Overlay::NetworkShield && shieldAction_ == network_shield::Action::Test) shieldWorker_.cancel();
++        if (overlay_ == Overlay::NetworkShield) {
++            queuedShieldAction_.reset();
++            if (shieldAction_ == network_shield::Action::Test && shieldWorker_.busy()) invalidateShield();
++        }
+         if (overlay_ == Overlay::ModManager) {
+             if (modBusyWriting_) return;
+             if (modRequest_) worker_.cancelCheatPreview();
+@@ -5648,7 +5554,7 @@ private:
+                 });
+                 break;
+             }
+-            case Action::Standby: requestPower(native_home::PowerAction::Standby, "Standby"); break;
++            case Action::Standby: invalidateShield(); requestPower(native_home::PowerAction::Standby, "Standby"); break;
+             case Action::Restart: requestPower(native_home::PowerAction::Restart, "Neustart"); break;
+             case Action::Shutdown: requestPower(native_home::PowerAction::Shutdown, "Ausschalten"); break;
+             case Action::Hekate: openHekateTool(); break;
+@@ -5701,19 +5607,16 @@ private:
+             case Action::WifiToggle: toggleWifi(); break;
+             case Action::WifiProfiles: showWifiProfiles(); break;
+             case Action::ShieldOpen: openShield(); break;
+-            case Action::ShieldRun: runShield(network_shield::Action::Test); break;
+-            case Action::ShieldBackup: runShield(network_shield::Action::Backup); break;
+-            case Action::ShieldRestore:
+-                shieldRestoreConfirm_ = item.parameter == 2;
+-                if (item.parameter == 1) runShield(network_shield::Action::Restore);
+-                row_ = column_ = 0;
++            case Action::ShieldView:
++                shieldView_ = item.parameter;
+                 break;
+-            case Action::ShieldGate:
+-                if (network_shield::setGate(!shieldGateEnabled_)) {
+-                    shieldGateEnabled_ = !shieldGateEnabled_;
+-                    shieldReport_.notice = "Online-Sperre für NEBULØX gespeichert.";
+-                } else shieldReport_.notice = "Einstellung konnte nicht gespeichert werden.";
++            case Action::ShieldOperation:
++                if (item.parameter == 0) runShield(network_shield::Action::Prepare);
++                if (item.parameter == 1) runShield(network_shield::Action::PreparePolicy);
++                if (item.parameter == 2) runShield(network_shield::Action::Export);
+                 break;
++            case Action::ShieldBackup: runShield(network_shield::Action::Backup); break;
++            case Action::ShieldRestore: shieldCommand(item.parameter); break;
+             case Action::WifiProfileSelect: connectWifiProfile(item.parameter); break;
+             case Action::WifiProfilePage:
+                 wifiProfilePage_ = std::clamp(wifiProfilePage_ + item.parameter, 0, wifiLastProfilePage());

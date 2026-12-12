@@ -1,0 +1,65 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -87,7 +87,7 @@
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+ enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize, HomeUpdate };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+-enum class Action { UserEditSelect, UserEditOpen, UserEditApplet, DateTimeEdit, DateTimeCommit, DateTimeCancel, LibraryView, GridGame, Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
++enum class Action { UserEditSelect, UserEditOpen, UserEditApplet, UserCreate, DateTimeEdit, DateTimeCommit, DateTimeCancel, LibraryView, GridGame, Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+@@ -544,6 +544,7 @@
+     mission_control::Values missionDraft_;
+     int settingsPane_ = 0;
+     int settingsUser_ = -1;
++    bool settingsUsersLoaded_ = false;
+     std::optional<u64> pendingClock_;
+     std::optional<TimeLocationName> pendingZone_;
+     TimeLocationName pendingClockZone_{};
+@@ -1935,7 +1936,7 @@
+             }
+         }
+         accountExit();
+-        if (profileCount_ == count && count >= minimumUsers) return true;
++        if (R_SUCCEEDED(rc) && profileCount_ == count && count >= minimumUsers) return true;
+         clearProfiles();
+         return false;
+     }
+@@ -5483,6 +5484,7 @@
+         page_ = page;
+         overlay_ = Overlay::None;
+         if (page == Page::Favorites) refreshFavorites();
++        if (page == Page::Design && settingsPane_ == UserSettingsPane) refreshSettingsUsers();
+         row_ = 1;
+         if (page == Page::Design) row_ = settingsPane_ + 1;
+         else if (page == Page::System) row_ = systemPane_ + 1;
+@@ -5826,10 +5828,7 @@
+                     if (page_ == Page::Design) {
+                         cancelDateTimeEdit();
+                         if (settingsPane_ == DateTimeSettingsPane) dateTimeResult_.clear();
+-                        if (settingsPane_ == UserSettingsPane) {
+-                            settingsUser_ = -1;
+-                            clearProfiles();
+-                        }
++                        if (settingsPane_ == UserSettingsPane) refreshSettingsUsers();
+                         previewTheme_.reset();
+                         if (settingsPane_ == 0) originalThemeCategory_ = false;
+                     }
+@@ -5878,14 +5877,13 @@
+             case Action::GripOrder: pairController(false); break;
+             case Action::SystemControllers: pairController(true); break;
+             case Action::UserEditOpen:
+-                settingsUser_ = loadProfiles(1) ? 0 : -1;
+-                if (settingsUser_ < 0) notice("Keine lokalen Profile verfügbar.");
+-                controlCount_ = 0;
++                refreshSettingsUsers();
+                 break;
+             case Action::UserEditSelect:
+                 if (item.parameter >= 0 && item.parameter < profileCount_) settingsUser_ = item.parameter;
+                 break;
+             case Action::UserEditApplet: openSettingsProfileEditor(item.parameter == 1); break;
++            case Action::UserCreate: createSettingsUser(); break;
+             case Action::DateTimeEdit: editDateTime(item.parameter == 1); break;
+             case Action::DateTimeCommit: commitDateTimeEdit(); break;
+             case Action::DateTimeCancel: cancelDateTimeEdit(); controlCount_ = 0; break;

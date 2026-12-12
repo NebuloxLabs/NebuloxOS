@@ -1,0 +1,529 @@
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -118,15 +118,17 @@
+ }
+
+ void drawRounded(SDL_Renderer* renderer, SDL_Texture* image, SDL_Rect box, int radius,
+-                    SDL_Color color, const std::array<float, 4>& uv = {0, 0, 1, 1}) {
++                    SDL_Color color, const std::array<float, 4>& uv = {0, 0, 1, 1}, float tilt = 0) {
+     constexpr int Steps = glass::ArcSteps;
+     constexpr int Perimeter = 4 * Steps;
+     std::array<SDL_Vertex, Perimeter + 1> vertices{};
+     std::array<int, Perimeter * 3> indices{};
+     const auto point = [&](float x, float y) {
+-        return SDL_Vertex{{box.x + x, box.y + y}, color,
+-            {std::clamp(std::lerp(uv[0], uv[2], x / box.w), 0.0f, 1.0f),
+-             std::clamp(std::lerp(uv[1], uv[3], y / box.h), 0.0f, 1.0f)}};
++        const float u = x / box.w, v = y / box.h;
++        return SDL_Vertex{{box.x + x + (u - .5f) * (v - .5f) * tilt,
++                           box.y + y + (u - .5f) * tilt}, color,
++            {std::clamp(std::lerp(uv[0], uv[2], u), 0.0f, 1.0f),
++             std::clamp(std::lerp(uv[1], uv[3], v), 0.0f, 1.0f)}};
+     };
+     vertices[0] = point(box.w / 2.0f, box.h / 2.0f);
+     radius = std::clamp(radius, 0, std::min(box.w, box.h) / 2);
+@@ -230,7 +232,7 @@
+         box.y + (box.h - item->height) / 2, item->width, item->height});
+ }
+
+-void Graphics::roundedImage(SDL_Texture* image, SDL_Rect box, int radius) {
++void Graphics::roundedImage(SDL_Texture* image, SDL_Rect box, int radius, float tilt) {
+     int tw = 0, th = 0;
+     if (!image || box.w <= 0 || box.h <= 0 ||
+         SDL_QueryTexture(image, nullptr, nullptr, &tw, &th) != 0 || tw <= 0 || th <= 0) return;
+@@ -243,7 +245,7 @@
+     SDL_GetTextureBlendMode(image, &previous);
+     SDL_SetTextureBlendMode(image, SDL_BLENDMODE_BLEND);
+     drawRounded(renderer_, image, box, radius, {255, 255, 255, opacity_},
+-                {insetX, insetY, 1 - insetX, 1 - insetY});
++                {insetX, insetY, 1 - insetX, 1 - insetY}, tilt);
+     SDL_SetTextureBlendMode(image, previous);
+ }
+
+--- a/source/graphics.hpp
++++ b/source/graphics.hpp
+@@ -59,7 +59,7 @@
+     void wrappedTitle(const std::string& text, SDL_Rect box, Content content = Content::Verbatim);
+     void centered(const std::string& text, SDL_Rect box, int size, SDL_Color color,
+                   Content content = Content::Interface);
+-    void roundedImage(SDL_Texture* image, SDL_Rect box, int radius);
++    void roundedImage(SDL_Texture* image, SDL_Rect box, int radius, float tilt = 0);
+     void label(const std::string& text, int x, int y, int size, SDL_Color color, int maxWidth,
+                Content content = Content::Interface);
+     void texture(SDL_Texture* image, SDL_Rect dest, const SDL_Rect* source = nullptr);
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -65,6 +65,8 @@
+ constexpr int FavoritesPerPage = 6;
+ constexpr int StarIcon = 16;
+ constexpr int GameCardIcon = 17;
++constexpr int GridViewIcon = 18;
++constexpr int CoverflowViewIcon = 19;
+ constexpr int FavoritesDetailRow = 8;
+ constexpr int TitleGalleryRow = 9;
+ constexpr int SystemToolsContentX = 458;
+@@ -83,7 +85,7 @@
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+ enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize, HomeUpdate };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+-enum class Action { Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
++enum class Action { LibraryView, GridGame, Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+@@ -617,12 +619,13 @@
+     }
+
+     void add(SDL_Rect box, Action action, int row, int column, int parameter = 0) {
+-        if (controlCount_ < controls_.size()) controls_[controlCount_++] = {box, action, row, column, parameter};
++        if (!hiddenAction(action, parameter) && controlCount_ < controls_.size()) controls_[controlCount_++] = {box, action, row, column, parameter};
+     }
+
+     bool focus(int row, int column) const { return row_ == row && column_ == column; }
+
+     void button(SDL_Rect box, const std::string& text, Action action, int row, int column, int parameter = 0) {
++        if (hiddenAction(action, parameter)) return;
+         const bool active = focus(row, column);
+         ui_.panel(box, active);
+         ui_.label(text, box.x + 12, box.y + (box.h - 25) / 2, 18, active ? Cyan : White, box.w - 24);
+@@ -631,6 +634,7 @@
+
+     void tile(SDL_Rect box, const std::string& title, const std::string& caption, Action action,
+               int row, int column, int parameter = 0) {
++        if (hiddenAction(action, parameter)) return;
+         const bool active = focus(row, column);
+         ui_.panel(box, active);
+         if (caption.empty()) ui_.label(title, box.x + 12, box.y + (box.h - 25) / 2, 18, active ? Cyan : White, box.w - 24);
+@@ -717,6 +721,16 @@
+             case 13: arc(10, 12, 9, Pi, 2 * Pi); line(10, 12, 15, 6); line(4, 16, 16, 16); break;
+             case 14: line(5, 2, 5, 18); line(5, 18, 17, 10); line(17, 10, 5, 2); break;
+             case 15: box(4, 4, 12, 14); box(7, 1, 6, 3); break;
++            case GridViewIcon:
++                for (int row = 0; row < 2; ++row)
++                    for (int column = 0; column < 3; ++column)
++                        box(1 + column * 6, 4 + row * 7, 4, 5);
++                break;
++            case CoverflowViewIcon:
++                box(6, 2, 8, 16);
++                line(1, 6, 4, 4); line(1, 6, 1, 14); line(1, 14, 4, 16);
++                line(16, 4, 19, 6); line(19, 6, 19, 14); line(19, 14, 16, 16);
++                break;
+             case GameCardIcon:
+                 line(4, 1, 12, 1); line(12, 1, 16, 5); line(16, 5, 16, 19);
+                 line(16, 19, 4, 19); line(4, 19, 4, 1);
+@@ -737,6 +751,7 @@
+     }
+
+     void iconButton(SDL_Rect box, const char* label, Action action, int row, int column, int symbol, int parameter = 0) {
++        if (hiddenAction(action, parameter)) return;
+         const bool active = focus(row, column);
+         const bool iconOnly = label[0] == '\0';
+         ui_.panel(box, active, false, iconOnly);
+@@ -748,6 +763,7 @@
+
+     void refButton(SDL_Rect box, const char* label, Action action, int row, int column,
+                    int icon = -1, int parameter = 0, bool selected = false) {
++        if (hiddenAction(action, parameter)) return;
+         const bool active = focus(row, column);
+         ui_.panel(box, active, selected);
+         const SDL_Color color = active || selected ? Cyan : White;
+@@ -804,12 +820,29 @@
+         ui_.label(label, 42, 24, 34, White, 950);
+     }
+
++#include "glass_grid_panel.inc"
++
++    struct HomeShortcut { const char* text; Action action; int icon; };
++    static constexpr HomeShortcut homeShortcuts_[]{
++        {"Cheats", Action::Cheats, 9}, {"Homebrew", Action::Apps, 2}, {"Dateimanager", Action::Files, 6},
++        {"Screenshots", Action::Gallery, 7}, {"Systemtools", Action::System, 13}, {"Einstellungen", Action::Design, 4}
++    };
++
++    int homeShortcutCount() const {
++        return static_cast<int>(std::ranges::count_if(homeShortcuts_, [this](const auto& shortcut) {
++            return !hiddenAction(shortcut.action);
++        }));
++    }
++
+     void header() {
+         ui_.texture(logo_.get(), {42, 81, 230, 40}, &Wordmark);
+         ui_.label("OS", 282, 82, 26, Cyan, 70);
+         iconButton({Width / 2 - 129, 76, 74, 55}, "", Action::Home, 0, 0, 0);
+         iconButton({Width / 2 - 37, 76, 74, 55}, "", Action::Favorites, 0, 1, StarIcon);
+         iconButton({Width / 2 + 55, 76, 74, 55}, "", Action::Power, 0, 2, 5);
++        if (page_ == Page::Home)
++            iconButton({Width / 2 + 147, 76, 74, 55}, "", Action::LibraryView, 0, 3,
++                       preferences_.libraryView.enabled ? CoverflowViewIcon : GridViewIcon);
+         status(1038, 29);
+     }
+
+@@ -936,23 +969,26 @@
+         const auto shortcuts = rect(layout.shortcuts);
+         if (!layout.floatingShortcuts) ui_.panel(shortcuts);
+         if (drawCovers) ui_.edgePulse(shortcuts, selectionLights_.pulse, polish::intensity(preferences_.effectLevel));
+-        constexpr const char* labels[]{"Cheats", "Homebrew", "Dateimanager", "Screenshots", "Systemtools", "Einstellungen"};
+-        constexpr Action actions[]{Action::Cheats, Action::Apps, Action::Files, Action::Gallery, Action::System, Action::Design};
+-        constexpr int icons[]{9, 2, 6, 7, 13, 4};
+-        for (int i = 0; i < 6; ++i) {
+-            const auto button = rect(layout.shortcut(i));
+-            if (layout.rail == themes::Rail::Bottom) iconButton(button, labels[i], actions[i], 3, i, icons[i]);
+-            else refButton(button, labels[i], actions[i], 3, i, icons[i]);
++        const int count = homeShortcutCount();
++        int slot = 0;
++        for (const auto& shortcut : homeShortcuts_) {
++            if (hiddenAction(shortcut.action)) continue;
++            const auto button = rect(layout.shortcut(slot, count));
++            if (layout.rail == themes::Rail::Bottom)
++                iconButton(button, shortcut.text, shortcut.action, 3, slot, shortcut.icon);
++            else refButton(button, shortcut.text, shortcut.action, 3, slot, shortcut.icon);
++            ++slot;
+         }
+     }
+
+     void home(bool drawCovers = true) {
+-        if (!themes_.active().original()) { themedHome(drawCovers); return; }
++        if (!gridHome() && !themes_.active().original()) { themedHome(drawCovers); return; }
+         const int count = library_->count();
+         const Title* selected = library_->cached(selected_);
+
+         if (count != 0) {
+-            if (drawCovers) {
++            if (drawCovers && gridHome()) drawGrid();
++            else if (drawCovers) {
+                 coverHits_ = coverflow_.draw(*library_, coverFocused(), selected_, selectionLights_.sweep,
+                                             polish::intensity(preferences_.effectLevel));
+             }
+@@ -992,18 +1028,18 @@
+         } else {
+             refButton(startButton, "Schnellmenü", Action::Quick, 2, 0);
+         }
+-        constexpr const char* labels[]{"Cheats", "Homebrew", "Dateimanager", "Screenshots", "Systemtools", "Einstellungen"};
+-        constexpr Action actions[]{Action::Cheats, Action::Apps, Action::Files, Action::Gallery, Action::System, Action::Design};
+-        constexpr int marks[]{9, 2, 6, 7, 13, 4};
+-        constexpr int tiles = static_cast<int>(std::size(labels));
++        const int tiles = homeShortcutCount();
+         constexpr int paddingX = 11;
+         constexpr int paddingY = 6;
+         constexpr int tileGap = 8;
+-        constexpr int tileWidth = (shortcuts.w - 2 * paddingX - (tiles - 1) * tileGap) / tiles;
+-        for (int i = 0; i < tiles; ++i) {
+-            const SDL_Rect tile{shortcuts.x + paddingX + i * (tileWidth + tileGap), shortcuts.y + paddingY,
++        const int tileWidth = (shortcuts.w - 2 * paddingX - (tiles - 1) * tileGap) / tiles;
++        int slot = 0;
++        for (const auto& shortcut : homeShortcuts_) {
++            if (hiddenAction(shortcut.action)) continue;
++            const SDL_Rect tile{shortcuts.x + paddingX + slot * (tileWidth + tileGap), shortcuts.y + paddingY,
+                                 tileWidth, shortcuts.h - 2 * paddingY};
+-            iconButton(tile, labels[i], actions[i], 3, i, marks[i]);
++            iconButton(tile, shortcut.text, shortcut.action, 3, slot, shortcut.icon);
++            ++slot;
+         }
+     }
+
+@@ -1099,14 +1135,19 @@
+             {"Zuletzt gespielt", "Nicht verfügbar"}, {"Title-ID", titleId()}
+         };
+         for (size_t i = 0; i < std::size(info); ++i) {
+-            const int y = 253 + static_cast<int>(i) * 27;
++            if ((i == 3 || i == 4) && parentalPolicy_.isHidden(ProtectedArea::Cheats)) continue;
++            const int y = 253 + static_cast<int>(i - (i > 4 && parentalPolicy_.isHidden(ProtectedArea::Cheats) ? 2 : 0)) * 27;
+             ui_.label(info[i].first, x, y, 18, Muted, 185);
+             ui_.label(info[i].second, x + 192, y, 18, White, 221);
+         }
+         constexpr const char* labels[]{"Starten", "Cheats", "Mods", "Updates", "Speicherdaten", "Spiel verwalten", "Dateien öffnen"};
+         constexpr int icons[]{14, 9, 4, 12, 6, 15, 7};
++        int detailSlot = 0;
+         for (int i = 0; i < 7; ++i) {
+-            const SDL_Rect box{901 + shift, 96 + i * 64, 331, 57};
++            const auto action = i == 0 ? Action::Launch : (i == 6 ? Action::Files : Action::Manage);
++            const int parameter = i == 6 ? 1 : i;
++            if (hiddenAction(action, parameter)) continue;
++            const SDL_Rect box{901 + shift, 96 + detailSlot++ * 64, 331, 57};
+             const bool active = tileHighlight_[i] > 0.45f;
+             ui_.panel(box, active);
+             const auto id = library_->idAt(selected_);
+@@ -1119,7 +1160,7 @@
+                 add(box, i == 0 ? Action::Launch : (i == 6 ? Action::Files : Action::Manage), i + 1, 0, i == 6 ? 1 : i);
+         }
+         if (library_->count() > 0) {
+-            const SDL_Rect box{901 + shift, 544, 331, 57};
++            const SDL_Rect box{901 + shift, 96 + detailSlot * 64, 331, 57};
+             const bool active = tileHighlight_.back() > 0.45f;
+             const bool favorite = favorites_.contains(library_->idAt(selected_));
+             ui_.panel(box, active, favorite);
+@@ -2814,10 +2855,12 @@
+     void sidebar(std::span<const char* const> names, int selected, SDL_Rect bounds, std::span<const int> icons) {
+         ui_.panel(bounds);
+         const int step = names.size() > 8 ? (bounds.h - 20) / static_cast<int>(names.size()) : 67;
++        int slot = 0;
+         for (size_t i = 0; i < names.size(); ++i) {
+-            const SDL_Rect item{bounds.x + 13, bounds.y + 12 + static_cast<int>(i) * step, bounds.w - 26, step - 10};
+             const auto action = page_ == Page::System && i >= GamingStatisticsTool && i <= RescueModeTool
+                 ? Action::ExpansionTool : Action::Pane;
++            if (hiddenAction(action, static_cast<int>(i))) continue;
++            const SDL_Rect item{bounds.x + 13, bounds.y + 12 + slot++ * step, bounds.w - 26, step - 10};
+             refButton(item, names[i], action, static_cast<int>(i) + 1, 0,
+                       icons[i], static_cast<int>(i), selected == static_cast<int>(i));
+         }
+@@ -3921,8 +3964,9 @@
+             const auto state = [](bool value) { return value ? "Ein" : "Aus"; };
+             row(0, "Hintergrundanimationen", state(preferences_.motion), 0);
+             row(1, "Benutzerdefinierter Hintergrund", state(preferences_.customBackground), 1);
+-            row(2, "Startsound", premium::Unavailable, 3);
+-            row(3, "Symbolstil", premium::Unavailable, 4);
++            row(2, "Spieleansicht", preferences_.libraryView.enabled ? "Glass Grid" : "3D Coverflow", 16);
++            constexpr const char* gridSizes[]{"Groß · 4", "Standard · 5", "Kompakt · 6"};
++            row(3, "Rastergröße", gridSizes[preferences_.libraryView.columns - 4], 17);
+             row(4, "Transparenz", std::to_string(preferences_.transparency) + " %", 5);
+             row(5, "Hintergrundbild auswählen", "Datei auswählen", 2);
+             row(6, "Cover-Glanzreflexionen", state(preferences_.reflections), 7);
+@@ -4098,9 +4142,12 @@
+         constexpr const char* names[]{"Standby", "Neustart", "Zurück zu Hekate", "Ausschalten"};
+         constexpr int icons[]{11, 12, 0, 5};
+         constexpr Action actions[]{Action::Standby, Action::Restart, Action::Hekate, Action::Shutdown};
+-        for (int i = 0; i < 4; ++i)
+-            refButton({365, 204 + i * 83, 550, 68}, names[i], actions[i], 1 + i, 0, icons[i]);
+-        ui_.centered("Hekate-Neustart im Atmosphère-Tool mit Minus bestätigen", {359, 528, 562, 35}, 16, Muted);
++        int slot = 0;
++        for (int i = 0; i < 4; ++i) {
++            if (hiddenAction(actions[i])) continue;
++            refButton({365, 204 + slot++ * 83, 550, 68}, names[i], actions[i], 1 + i, 0, icons[i]);
++        }
++        if (!hiddenAction(Action::Hekate)) ui_.centered("Hekate-Neustart im Atmosphère-Tool mit Minus bestätigen", {359, 528, 562, 35}, 16, Muted);
+         refButton({464, 605, 352, 49}, "Zurück zu HOME", Action::Home, 5, 0);
+     }
+
+@@ -4315,6 +4362,11 @@
+             case 13: p.coverSweep = !p.coverSweep; break;
+             case 14: p.shortcutPulse = !p.shortcutPulse; break;
+             case 15: p.effectLevel = (p.effectLevel + 1) % 3; break;
++            case 16: flipLibraryView(); return;
++            case 17:
++                p.libraryView.columns = p.libraryView.columns == 6 ? 4 : p.libraryView.columns + 1;
++                resetGridScroll();
++                break;
+             default: notice(premium::Unavailable); return;
+         }
+         savePreferences();
+@@ -4978,14 +5030,22 @@
+                 ui_.panel({x + 252, 543, 243, 103});
+                 ui_.centered(title->name, {x + 263, 573, 217, 55}, 18, White, Graphics::Content::Verbatim);
+             }
+-            constexpr const char* names[]{"Spiel fortsetzen", "Cheats", "Mods", "Speicherdaten",
++            const char* names[]{"Spiel fortsetzen", "Cheats", "Mods", "Speicherdaten",
+                                            "Screenshot", "Controller", "Leistung & Lüfter", "Beenden"};
+             constexpr Action actions[]{Action::Resume, Action::Cheats, Action::GameSection, Action::GameSection,
+                                          Action::Gallery, Action::PairController, Action::System, Action::Quit};
+-            constexpr int params[]{0, 0, static_cast<int>(Section::Mods), static_cast<int>(Section::Saves), 0, 0, 1, 0};
++            int params[]{0, 0, static_cast<int>(Section::Mods), static_cast<int>(Section::Saves), 0, 0, 1, 0};
+             constexpr int icons[]{14, 9, 4, 6, 7, 1, 13, 5};
++            const bool performance = !parentalPolicy_.isHidden(ProtectedArea::Performance);
++            const bool fan = !parentalPolicy_.isHidden(ProtectedArea::Fan);
++            if (!performance && fan) {
++                names[6] = "Lüftersteuerung";
++                params[6] = 2;
++            } else if (performance && !fan) names[6] = "Leistung";
++            int slot = 0;
+             for (int i = 0; i < 8; ++i) {
+-                const SDL_Rect box{x + 13, 155 + i * 63, 227, 57};
++                if (hiddenAction(actions[i], params[i])) continue;
++                const SDL_Rect box{x + 13, 155 + slot++ * 63, 227, 57};
+                 if (i == 0) tile(box, names[i], native_home::suspendedTitle() ? "Pausiertes Spiel" : "Kein pausiertes Spiel", actions[i], i, 0);
+                 else refButton(box, names[i], actions[i], i, 0, icons[i], params[i]);
+             }
+@@ -5112,7 +5172,8 @@
+         auto veil = uiColor(glass::Background);
+         veil.a = character ? (page_ == Page::Home ? 62 : 101) : (page_ == Page::Power ? 25 : 44);
+         ui_.rect({0, 0, Width, Height}, veil);
+-        if (page_ == Page::Home || page_ == Page::Detail || page_ == Page::Cheats) {
++        if (gridHome()) gridTick(seconds);
++        else if (page_ == Page::Home || page_ == Page::Detail || page_ == Page::Cheats) {
+             const int game = page_ == Page::Cheats ? cheatGameIndex_ : selected_;
+             const auto drag = coverTouchActive_ && coverTouchAvailable() && coverTouch_.dragging()
+                 ? std::optional<float>(coverTouch_.position()) : std::nullopt;
+@@ -5366,6 +5427,7 @@
+             statsCanceled_.store(true, std::memory_order_relaxed);
+         if (page_ == Page::Storage && storageRemovalBusy_) return;
+         if (page != page_) {
++            gridTouchOwned_ = gridDragging_ = false;
+             shieldOnlineRequest_.reset();
+             navigation_.blockHeld();
+             pendingListFocus_.reset();
+@@ -5587,6 +5649,11 @@
+             case Action::Quick: showOverlay(Overlay::Quick); break;
+             case Action::Launch: launchSelected(); break;
+             case Action::Details: show(Page::Detail); break;
++            case Action::LibraryView: flipLibraryView(); break;
++            case Action::GridGame:
++                if (item.parameter == selected_) show(Page::Detail);
++                else selectTouchedCover(item.parameter);
++                break;
+             case Action::Favorites:
+                 if (page_ != Page::Favorites) {
+                     favoritePage_ = 0;
+@@ -5923,7 +5990,9 @@
+     }
+
+     bool rowExists(int row) const {
+-        if (overlay_ == Overlay::Quick) return row >= 0 && row <= 7;
++        if (overlay_ == Overlay::Quick || page_ == Page::Power)
++            return std::ranges::any_of(std::span(controls_.data(), controlCount_),
++                [row](const Control& item) { return item.row == row; });
+         if (overlay_ == Overlay::Exit) return row == 0;
+         if (page_ == Page::Home && row >= 1 && row <= 3) return row != 1 || library_->count() > 0;
+         if (page_ == Page::Detail && section_ == Section::Overview) {
+@@ -5937,9 +6006,9 @@
+         if (overlay_ == Overlay::Quick) return 0;
+         if (overlay_ == Overlay::Exit) return 1;
+         if (page_ == Page::Home) {
+-            if (row == 0) return 2;
++            if (row == 0) return 3;
+             if (row == 1) return library_->count() - 1;
+-            if (row == 3) return 5;
++            if (row == 3) return homeShortcutCount() - 1;
+             return 0;
+         }
+         if (page_ == Page::Detail && section_ == Section::Overview && row == 10) return 1;
+@@ -5960,9 +6029,16 @@
+         }
+         if (spatialPage() || glassDialogOpen()) { moveSpatial(dx, dy); return; }
+         const bool home = page_ == Page::Home && overlay_ == Overlay::None;
+-        if (home) {
++        if (home && gridHome() && row_ == 1 && (dx || dy)) {
++            const int target = glass_grid::move(selected_, library_->count(), preferences_.libraryView.columns, dx, dy);
++            if (target >= 0) {
++                selectTouchedCover(target);
++                return;
++            }
++        }
++        if (home && !gridHome()) {
+             const auto next = themes::railMove(themes_.active().layout.rail, {row_, column_}, dx, dy,
+-                                               selected_, library_->count() > 0);
++                                               selected_, library_->count() > 0, homeShortcutCount());
+             if (next) { row_ = next->row; column_ = next->column; return; }
+         }
+         if (home && row_ == 1 && dy > 0) {
+@@ -5977,6 +6053,15 @@
+         }
+         if (dy) {
+             int next = row_ + dy;
++            if (overlay_ == Overlay::Quick || (overlay_ == Overlay::None &&
++                ((page_ == Page::Detail && section_ == Section::Overview) || page_ == Page::Power))) {
++                int best = row_;
++                for (const auto& candidate : std::span(controls_.data(), controlCount_))
++                    if ((candidate.row - row_) * dy > 0 &&
++                        (best == row_ || (candidate.row - best) * dy < 0)) best = candidate.row;
++                if (best != row_) { row_ = best; column_ = 0; }
++                return;
++            }
+             if (page_ == Page::Detail && section_ == Section::Overview &&
+                 next == TitleGalleryRow && titlePictures_.empty()) next += dy;
+             // The empty home view skips its game tiles and retains the footer action.
+@@ -6077,7 +6162,7 @@
+     }
+
+     bool coverTouchAvailable() const {
+-        return library_ && library_->count() > 0 && !boot_ && page_ == Page::Home &&
++        return library_ && library_->count() > 0 && !boot_ && page_ == Page::Home && !gridHome() &&
+                overlay_ == Overlay::None && !pendingGameHandoff_ && !removalBusy_ && !gameDataBusy_;
+     }
+
+@@ -6093,10 +6178,12 @@
+             if (touchOwner_ == owner && event.type == SDL_FINGERUP) {
+                 touchOwner_.reset();
+                 coverTouchActive_ = coverTouchOwned_ = false;
++                gridTouchOwned_ = gridDragging_ = false;
+             }
+             return;
+         }
+         const float x = Width * event.x, y = Height * event.y;
++        if (gridFinger(event, static_cast<int>(x), static_cast<int>(y))) return;
+         const auto stage = coverflow_.stage();
+         const bool inside = x >= stage.x && x < stage.x + stage.w &&
+                             y >= stage.y && y < stage.y + stage.h;
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -155,6 +155,8 @@
+                     (automatic == 0 || automatic == 1)) {
+                     settings.autoUpdate = automatic == 1;
+                     if (home_update::version(dismissed)) settings.dismissedUpdate = dismissed;
++                    if (fgets(path, sizeof(path), file.get()) && fgets(path, sizeof(path), file.get()))
++                        settings.libraryView = glass_grid::decode(std::string_view(path, strcspn(path, "\r\n")));
+                 }
+             }
+         }
+@@ -167,12 +169,13 @@
+     if (!nebulox::sd::ensureDirectory(paths.config)) return false;
+     FILE* file = fopen(paths.settingsPending, "w");
+     if (!file) return false;
+-    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\nMUSIC1 %d %d\n%s\nREPO1 %s\nWIFI1 %s\nUPDATES1 %d %s\n",
++    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\nMUSIC1 %d %d\n%s\nREPO1 %s\nWIFI1 %s\nUPDATES1 %d %s\nVIEW1 %d %d\n",
+         s.theme, s.motion, s.reflections, s.analog, s.customBackground, s.transparency, s.intensity, s.rounding,
+         s.shadows, s.quickKey, s.backgroundPath.c_str(), s.glassEffects, s.coverSweep, s.shortcutPulse, s.effectLevel,
+         static_cast<int>(s.language), s.musicEnabled, s.musicVolume, s.musicTrack.c_str(),
+         s.releaseRepo.c_str(), s.wifiProfile.c_str(), s.autoUpdate,
+-        s.dismissedUpdate.empty() ? "-" : s.dismissedUpdate.c_str()) > 0;
++        s.dismissedUpdate.empty() ? "-" : s.dismissedUpdate.c_str(),
++        s.libraryView.enabled, s.libraryView.columns) > 0;
+     const bool closed = fclose(file) == 0;
+     if (!wrote || !closed) return false;
+     if (rename(paths.settingsPending, paths.settings) == 0) return true;
+--- a/source/premium_data.hpp
++++ b/source/premium_data.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+
+ #include "localization.hpp"
++#include "glass_grid.hpp"
+
+ #include <SDL.h>
+ #include <cstdint>
+@@ -35,6 +36,7 @@
+     std::string wifiProfile{};
+     bool autoUpdate = true;
+     std::string dismissedUpdate{};
++    glass_grid::Options libraryView{};
+ };
+
+ Preferences loadPreferences();
+--- a/source/theme_model.hpp
++++ b/source/theme_model.hpp
+@@ -40,14 +40,14 @@
+     float sweepSeconds = .78f;
+     bool floatingShortcuts = false;
+
+-    constexpr Box shortcut(int index) const {
++    constexpr Box shortcut(int index, int count = 6) const {
+         if (rail == Rail::Bottom) {
+             const int gap = 12;
+-            const int width = (shortcuts.w - 7 * gap) / 6;
++            const int width = (shortcuts.w - (count + 1) * gap) / count;
+             return {shortcuts.x + gap + index * (width + gap), shortcuts.y + 5, width, shortcuts.h - 10};
+         }
+         constexpr int gap = 7;
+-        const int height = (shortcuts.h - 7 * gap) / 6;
++        const int height = (shortcuts.h - (count + 1) * gap) / count;
+         return {shortcuts.x + 9, shortcuts.y + gap + index * (height + gap), shortcuts.w - 18, height};
+     }
+ };
+@@ -160,16 +160,16 @@
+ struct Focus { int row, column; };
+
+ inline constexpr std::optional<Focus> railMove(Rail rail, Focus focus, int dx, int dy,
+-                                                int selected, bool hasGames) {
++                                                int selected, bool hasGames, int shortcuts = 6) {
+     if (rail == Rail::Bottom) return {};
+     const int towardRail = rail == Rail::Left ? -1 : 1;
+     if (focus.row == 3) {
+         if (dx == -towardRail) return hasGames ? Focus{1, selected} : Focus{2, 0};
+         if (dy < 0 && focus.column == 0) return Focus{0, 0};
+-        if (dy > 0 && focus.column == 5) return Focus{2, 0};
+-        return Focus{3, std::clamp(focus.column + dy, 0, 5)};
++        if (dy > 0 && focus.column == shortcuts - 1) return Focus{2, 0};
++        return Focus{3, std::clamp(focus.column + dy, 0, shortcuts - 1)};
+     }
+-    if (focus.row == 2 && dx) return dx == towardRail ? Focus{3, 5} : focus;
++    if (focus.row == 2 && dx) return dx == towardRail ? Focus{3, shortcuts - 1} : focus;
+     if (focus.row == 0 && dy > 0 && !hasGames) return Focus{3, 0};
+     return {};
+ }

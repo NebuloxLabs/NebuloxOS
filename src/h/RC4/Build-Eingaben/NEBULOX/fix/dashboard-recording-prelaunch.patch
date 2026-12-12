@@ -1,0 +1,170 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 5d816bc..f409fe0 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -26,6 +26,7 @@
+ #include <array>
+ #include <cstdio>
+ #include <ctime>
++#include <functional>
+ #include <memory>
+ #include <string>
+ #include <string_view>
+@@ -118,6 +119,7 @@ public:
+                 }
+                 switch (native_home::pollEvent()) {
+                     case native_home::Event::Home:
++                        pendingGameHandoff_ = {};
+                         if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_) goHome();
+                         break;
+                     case native_home::Event::Awake:
+@@ -134,6 +136,7 @@ public:
+                 }
+             }
+             if (!boot_ && !native_home::dashboardHasFocus()) {
++                pendingGameHandoff_ = {};
+                 if (pinSettingsOpen()) closeOverlay();
+                 if (fanBoost_.active()) stopFanBoost();
+                 homebrewUsb_.update(false, SDL_GetTicks());
+@@ -176,7 +179,14 @@ public:
+                 native_home::logMemory("first-home-frame");
+                 firstHomeFrame = false;
+             }
+-            control(pressed);
++            if (pendingGameHandoff_) {
++                if (pressed & HidNpadButton_B) cancelPendingGameHandoff();
++                else if (running_ && !recorder_.busy()) {
++                    auto launch = std::exchange(pendingGameHandoff_, {});
++                    native_home::logLifecycle("video-handoff", "state=recorder-closed");
++                    launch();
++                }
++            } else control(pressed);
+             pollManagement();
+             pollSupportInstallation();
+         }
+@@ -238,6 +248,7 @@ private:
+     std::optional<themes::Id> previewTheme_;
+     float themeTime_ = 0;
+     video::DashboardRecorder recorder_;
++    std::function<void()> pendingGameHandoff_;
+     CoverHits coverHits_;
+     polish::SelectionLights selectionLights_;
+     polish::MenuSweep menuSweep_;
+@@ -1485,6 +1496,21 @@ private:
+         refButton({775, 427, 215, 52}, "Schließen", Action::Cancel, 0, 0);
+     }
+ 
++    void launchAfterRecording(std::function<void()> launch) {
++        if (!recorder_.busy()) {
++            launch();
++            return;
++        }
++        recorder_.stop("before-game-handoff");
++        native_home::logLifecycle("video-handoff", "state=waiting-for-recorder");
++        pendingGameHandoff_ = std::move(launch);
++    }
++
++    void cancelPendingGameHandoff() {
++        pendingGameHandoff_ = {};
++        native_home::logLifecycle("video-handoff", "state=launch-canceled");
++    }
++
+     void completeLaunch(Result result) {
+         if (native_home::requiresGameUpdate(result)) {
+             launchError_ = 0;
+@@ -1494,7 +1520,6 @@ private:
+         launchError_ = result;
+         launchErrorTime_ = SDL_GetTicks();
+         if (R_SUCCEEDED(result)) {
+-            recorder_.stop("game-handoff");
+             native_home::logMemory("application-handoff");
+             running_ = false;
+         }
+@@ -1509,7 +1534,7 @@ private:
+             return;
+         }
+         if (suspended) {
+-            completeLaunch(native_home::resumeGame());
++            launchAfterRecording([this] { completeLaunch(native_home::resumeGame()); });
+             return;
+         }
+         const auto* info = library_->cached(selected_);
+@@ -1522,7 +1547,7 @@ private:
+                 return;
+             }
+         }
+-        completeLaunch(native_home::launchGame(title));
++        launchAfterRecording([this, title] { completeLaunch(native_home::launchGame(title)); });
+     }
+ 
+     void launchProfile(int index) {
+@@ -1530,14 +1555,14 @@ private:
+         const auto id = profiles_[index].id;
+         const auto title = profileTitle_;
+         closeOverlay();
+-        completeLaunch(native_home::launchGame(title, id));
++        launchAfterRecording([this, title, id] { completeLaunch(native_home::launchGame(title, id)); });
+     }
+ 
+     void launchWithSystemProfiles() {
+         if (overlay_ != Overlay::Users) return;
+         const auto title = profileTitle_;
+         closeOverlay();
+-        completeLaunch(native_home::launchGame(title));
++        launchAfterRecording([this, title] { completeLaunch(native_home::launchGame(title)); });
+     }
+ 
+     void infoLine(const std::string& label, const std::string& value, int x, int y, int width) {
+@@ -4093,6 +4118,15 @@ private:
+             ui_.label(status, Margin + 12, 673, 18, {255, 157, 145, 255}, 1152);
+         }
+         if (overlay_ != Overlay::None) modal();
++        if (pendingGameHandoff_) {
++            ui_.rect({0, 0, Width, Height}, {0, 5, 12, 180});
++            ui_.panel({291, 232, 698, 236});
++            ui_.label("HOME-Aufnahme wird gespeichert", 321, 263, 28, White, 640);
++            ui_.wrappedLabel("Das Spiel öffnet sich, sobald die Videodatei geschlossen ist.",
++                             {321, 318, 631, 60}, 20, Muted);
++            ui_.panel({730, 397, 222, 46}, true);
++            ui_.label("B  Start abbrechen", 749, 410, 20, Cyan, 201);
++        }
+         if (!notice_.empty() && SDL_GetTicks() - noticeTick_ < 4200) {
+             ui_.panel({52, 660, 1176, 44});
+             ui_.label(notice_, 68, 672, 18, White, 1140);
+@@ -4497,15 +4531,15 @@ private:
+             case Action::Preference: editPreference(item.parameter); break;
+             case Action::Resume: {
+                 if (!native_home::suspendedTitle()) { notice("Kein pausiertes Spiel."); break; }
+-                const Result rc = native_home::resumeGame();
+-                if (R_SUCCEEDED(rc)) {
+-                    recorder_.stop("game-handoff");
+-                    running_ = false;
+-                } else {
+-                    char code[52]{};
+-                    std::snprintf(code, sizeof(code), "Fortsetzen fehlgeschlagen (0x%08X).", rc);
+-                    notice(code);
+-                }
++                launchAfterRecording([this] {
++                    const Result rc = native_home::resumeGame();
++                    if (R_SUCCEEDED(rc)) running_ = false;
++                    else {
++                        char code[52]{};
++                        std::snprintf(code, sizeof(code), "Fortsetzen fehlgeschlagen (0x%08X).", rc);
++                        notice(code);
++                    }
++                });
+                 break;
+             }
+             case Action::Standby: requestPower(native_home::PowerAction::Standby, "Standby"); break;
+@@ -4777,6 +4811,11 @@ private:
+     }
+ 
+     void touch(float x, float y) {
++        if (pendingGameHandoff_) {
++            if (x * Width >= 730 && x * Width < 952 && y * Height >= 397 && y * Height < 443)
++                cancelPendingGameHandoff();
++            return;
++        }
+         if (removalBusy_ || gameDataBusy_) return;
+         if ((page_ == Page::Detail && !detailMotion_.ready()) ||
+             (overlay_ == Overlay::Quick && (quickProgress_ < 0.88f || !quickOpening_))) return;

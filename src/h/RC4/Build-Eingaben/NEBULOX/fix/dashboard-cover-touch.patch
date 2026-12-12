@@ -1,0 +1,234 @@
+diff --git a/source/cover_case.hpp b/source/cover_case.hpp
+--- a/source/cover_case.hpp
++++ b/source/cover_case.hpp
+@@ -29,6 +29,11 @@
+             velocity_ = 0;
+         }
+     }
++    void place(float position, float velocity, int count) {
++        position_ = std::clamp(position, 0.0f, static_cast<float>(std::max(0, count - 1)));
++        velocity_ = velocity;
++    }
++
+     float position() const { return position_; }
+     float velocity() const { return velocity_; }
+
+diff --git a/source/coverflow.hpp b/source/coverflow.hpp
+--- a/source/coverflow.hpp
++++ b/source/coverflow.hpp
+@@ -8,6 +8,7 @@
+ #include "theme_model.hpp"
+
+ #include <array>
++#include <optional>
+
+ struct CoverHit {
+     int index;
+@@ -28,7 +29,9 @@
+     bool reduced() const { return budget_.reduced(); }
+     void setStyle(bool reflections, int rounding, int shadows, int pace);
+     void setHomeProfile(float scale, float reflections) { homeScale_ = scale; homeReflections_ = reflections; }
+-    void update(Library& library, int selected, float seconds);
++    float touchPosition() const { return homeSlide_.position(); }
++    void placeFromTouch(float position, float velocity, int count);
++    void update(Library& library, int selected, float seconds, std::optional<float> touch = std::nullopt);
+     void background(const Title* selected, float seconds);
+     CoverHits draw(const Library& library, bool focused, int selected, polish::Light sweep, float strength) const;
+     void drawDetail(const Library& library, int selected, const flow::DetailPose& detail,
+diff --git a/source/coverflow.cpp b/source/coverflow.cpp
+--- a/source/coverflow.cpp
++++ b/source/coverflow.cpp
+@@ -205,11 +205,19 @@
+     return projected;
+ }
+
+-void Coverflow::update(Library& library, int selected, float seconds) {
++void Coverflow::placeFromTouch(float position, float velocity, int count) {
++    homeSlide_.place(position, velocity, count);
++    position_ = homeSlide_.position();
++}
++
++void Coverflow::update(Library& library, int selected, float seconds, std::optional<float> touch) {
+     budget_.observe(seconds);
+     const float elapsed = seconds * pace_ * theme_->layout.pace;
+-    position_ = flow::advance(position_, selected, elapsed);
+-    homeSlide_.advance(selected, library.count(), elapsed);
++    if (touch) placeFromTouch(*touch, 0.0f, library.count());
++    else {
++        position_ = flow::advance(position_, selected, elapsed);
++        homeSlide_.advance(selected, library.count(), elapsed);
++    }
+     const int center = static_cast<int>(std::lround(position_));
+     library.updateVisible(center, selected);
+ }
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -26,6 +26,7 @@
+ #include "network_settings.hpp"
+ #include "network_shield.hpp"
+ #include "system_memory.hpp"
++#include "cover_touch.hpp"
+ #include "overclock_pin.hpp"
+ #include "overclock_focus.hpp"
+ #include "mission_config.hpp"
+@@ -201,6 +202,8 @@
+                     recorder_.stop("focus-lost");
+                     native_home::logLifecycle("video-stop", "reason=focus-lost");
+                 }
++                touchOwner_.reset();
++                coverTouchActive_ = coverTouchOwned_ = false;
+                 padUpdate(&pad_);
+                 svcSleepThread(16'000'000);
+                 continue;
+@@ -212,11 +215,14 @@
+             padUpdate(&pad_);
+             const u64 pressed = coverRepeat(padGetButtonsDown(&pad_) | stickPress());
+             if (!boot_) reconcileParental();
++            bool touchOwnsInput = coverTouchOwned_;
++            if (!coverTouchAvailable()) coverTouchActive_ = false;
+             SDL_Event event;
+             while (SDL_PollEvent(&event)) {
+                 if (event.type == SDL_QUIT) running_ = false;
+-                if (event.type == SDL_FINGERUP && !boot_) {
+-                    touch(event.tfinger.x, event.tfinger.y);
++                if (!boot_ && (event.type == SDL_FINGERDOWN || event.type == SDL_FINGERMOTION || event.type == SDL_FINGERUP)) {
++                    handleFinger(event.tfinger);
++                    touchOwnsInput |= coverTouchOwned_;
+                 }
+             }
+
+@@ -251,7 +257,7 @@
+                     native_home::logLifecycle("video-handoff", "state=recorder-closed");
+                     launch();
+                 }
+-            } else control(pressed);
++            } else if (!touchOwnsInput) control(pressed);
+             expansionTask_.poll();
+             pollManagement();
+             pollSaveTransfer();
+@@ -334,6 +340,9 @@
+     video::DashboardRecorder recorder_;
+     std::function<void()> pendingGameHandoff_;
+     CoverHits coverHits_;
++    cover_touch::Gesture coverTouch_;
++    std::optional<std::pair<SDL_TouchID, SDL_FingerID>> touchOwner_;
++    bool coverTouchActive_ = false, coverTouchOwned_ = false;
+     polish::SelectionLights selectionLights_;
+     polish::MenuSweep menuSweep_;
+     flow::DetailMotion detailMotion_;
+@@ -3631,6 +3640,7 @@
+         libraryRefreshQueued_ = false;
+         if (!resolved && loaded.state == GameCardState::Ready) return;
+
++        coverTouchActive_ = false;
+         auto refreshed = std::make_unique<Library>(renderer_, observedGameCard_);
+         native_home::logLifecycle("gamecard-library", "games=%d rc=0x%08X", refreshed->count(), refreshed->error());
+         if (R_FAILED(refreshed->error()) || (!cardChanged && library_->sameTitles(*refreshed))) return;
+@@ -4968,7 +4978,9 @@
+         ui_.rect({0, 0, Width, Height}, veil);
+         if (page_ == Page::Home || page_ == Page::Detail || page_ == Page::Cheats) {
+             const int game = page_ == Page::Cheats ? cheatGameIndex_ : selected_;
+-            coverflow_.update(*library_, game, seconds);
++            const auto drag = coverTouchActive_ && coverTouchAvailable() && coverTouch_.dragging()
++                ? std::optional<float>(coverTouch_.position()) : std::nullopt;
++            coverflow_.update(*library_, game, seconds, drag);
+             if (library_->count() > 0) coverflow_.background(library_->cached(game), seconds);
+         }
+         if (page_ == Page::Detail) {
+@@ -5893,6 +5905,72 @@
+         }
+     }
+
++    bool coverTouchAvailable() const {
++        return library_ && library_->count() > 0 && !boot_ && page_ == Page::Home &&
++               overlay_ == Overlay::None && !pendingGameHandoff_ && !removalBusy_ && !gameDataBusy_;
++    }
++
++    void selectTouchedCover(int index) {
++        selected_ = index;
++        row_ = 1;
++        column_ = index;
++    }
++
++    void handleFinger(const SDL_TouchFingerEvent& event) {
++        const auto owner = std::pair{event.touchId, event.fingerId};
++        if (!std::isfinite(event.x) || !std::isfinite(event.y)) {
++            if (touchOwner_ == owner && event.type == SDL_FINGERUP) {
++                touchOwner_.reset();
++                coverTouchActive_ = coverTouchOwned_ = false;
++            }
++            return;
++        }
++        const float x = Width * event.x, y = Height * event.y;
++        const auto stage = coverflow_.stage();
++        const bool inside = x >= stage.x && x < stage.x + stage.w &&
++                            y >= stage.y && y < stage.y + stage.h;
++        if (event.type == SDL_FINGERDOWN) {
++            if (touchOwner_) return;
++            touchOwner_ = owner;
++            coverTouchActive_ = coverTouchOwned_ = coverTouchAvailable() && inside;
++            if (coverTouchActive_)
++                coverTouch_.begin(x, y, coverflow_.touchPosition(), stage.w / 6.0f, event.timestamp);
++            return;
++        }
++        if (touchOwner_ != owner) return;
++        if (event.type == SDL_FINGERMOTION) {
++            if (coverTouchActive_ && coverTouchAvailable() && coverTouch_.move(x, y, library_->count(), event.timestamp))
++                selectTouchedCover(coverTouch_.nearest());
++            return;
++        }
++
++        touchOwner_.reset();
++        const bool coverOwned = std::exchange(coverTouchOwned_, false);
++        const bool coverActive = std::exchange(coverTouchActive_, false);
++        if (!coverOwned) {
++            if (!coverTouchAvailable() || !inside) touch(event.x, event.y);
++            return;
++        }
++        if (!coverActive || !coverTouchAvailable()) return;
++        const auto released = coverTouch_.finish(x, y, library_->count(), event.timestamp);
++        if (released.kind == cover_touch::End::Kind::Drag) {
++            coverflow_.placeFromTouch(released.position, released.velocity, library_->count());
++            selectTouchedCover(released.target);
++            controlCount_ = 0;
++            coverHits_ = {};
++        } else if (released.kind == cover_touch::End::Kind::Tap && inside) {
++            for (size_t i = coverHits_.count; i > 0; --i) {
++                const auto& hit = coverHits_.items[i - 1];
++                if (!flow::contains(hit.face, {x, y})) continue;
++                if (hit.index == selected_) show(Page::Detail);
++                else selectTouchedCover(hit.index);
++                controlCount_ = 0;
++                coverHits_ = {};
++                return;
++            }
++        }
++    }
++
+     void touch(float x, float y) {
+         if (pendingGameHandoff_) {
+             if (x * Width >= 730 && x * Width < 952 && y * Height >= 397 && y * Height < 443)
+@@ -5903,22 +5981,6 @@
+         if ((page_ == Page::Detail && !detailMotion_.ready()) ||
+             (overlay_ == Overlay::Quick && (quickProgress_ < 0.88f || !quickOpening_))) return;
+         const SDL_Point point{static_cast<int>(Width * x), static_cast<int>(Height * y)};
+-        const auto stage = coverflow_.stage();
+-        if (page_ == Page::Home && overlay_ == Overlay::None && SDL_PointInRect(&point, &stage)) {
+-            for (size_t i = coverHits_.count; i > 0; --i) {
+-                const auto& hit = coverHits_.items[i - 1];
+-                if (!flow::contains(hit.face, {x * Width, y * Height})) continue;
+-                if (hit.index == selected_) show(Page::Detail);
+-                else {
+-                    selected_ = hit.index;
+-                    row_ = 1;
+-                    column_ = selected_;
+-                }
+-                controlCount_ = 0;
+-                coverHits_ = {};
+-                return;
+-            }
+-        }
+         for (size_t idx = 0; idx < controlCount_; ++idx) {
+             const auto& item = controls_[idx];
+             if (SDL_PointInRect(&point, &item.box)) {

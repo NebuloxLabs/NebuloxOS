@@ -1,0 +1,167 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 4569ec2..479ebd7 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -412,7 +412,6 @@ private:
+     bool dialogReturnsToQuick_ = false;
+     u64 profileTitle_ = 0;
+     native_home::GameLaunchNotice launchNotice_ = native_home::GameLaunchNotice::None;
+-    u64 launchNoticeTitle_ = 0;
+     int profileCount_ = 0;
+     std::array<ProfileChoice, ACC_USER_LIST_SIZE> profiles_{};
+ 
+@@ -1753,17 +1752,14 @@ private:
+ 
+     void launchUpdateDialog() {
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 180});
+-        ui_.panel({250, 214, 780, 292});
++        ui_.panel({250, 190, 780, 340});
+         using Notice = native_home::GameLaunchNotice;
+         const char* heading = "Spiel-Update erforderlich";
+-        const char* message = "Bitte aktualisiere das Spiel auf den neuesten Patch und starte es danach erneut.";
++        const char* message = "Für dieses Spiel wird ein Software-Update benötigt. Bitte installiere eine passende Update-Version, bevor du das Spiel startest.";
+         switch (launchNotice_) {
+             case Notice::CheckUpdate:
+                 heading = "Spielstart blockiert";
+-                // Nintendo HOME required an update for Victor Vran in the hardware comparison.
+-                message = launchNoticeTitle_ == 0x0100BB400B276000ULL
+-                    ? "Überprüfen Sie die Version Ihres Spiels. Nintendo-HOME hat für Victor Vran ein Software-Update verlangt."
+-                    : "Die Switch hat den Start bei der Versionsprüfung blockiert. Überprüfen Sie die Version Ihres Spiels.";
++                message = "Die Versionsprüfung hat den Spielstart verhindert. Bitte prüfe, ob ein erforderliches Software-Update fehlt.";
+                 break;
+             case Notice::InsertCard:
+                 heading = "Spielkarte einlegen";
+@@ -1775,9 +1771,9 @@ private:
+                 break;
+             default: break;
+         }
+-        ui_.label(heading, 290, 248, 34, White, 700);
+-        ui_.wrappedLabel(message, {290, 315, 700, 83}, 23, White);
+-        refButton({775, 427, 215, 52}, "Schließen", Action::Cancel, 0, 0);
++        ui_.label(heading, 290, 229, 34, White, 700);
++        ui_.wrappedLabel(message, {290, 297, 700, 120}, 22, White);
++        refButton({775, 446, 215, 52}, "Schließen", Action::Cancel, 0, 0);
+     }
+ 
+     void launchAfterRecording(std::function<void()> launch) {
+@@ -1798,7 +1794,6 @@ private:
+     void completeLaunch(native_home::GameLaunchResult launch, u64 title = 0) {
+         const Result result = launch.code;
+         launchNotice_ = native_home::gameLaunchNotice(launch);
+-        launchNoticeTitle_ = title;
+         if (launchNotice_ != native_home::GameLaunchNotice::None) {
+             native_home::logLifecycle("game-launch-notice", "title=%016llX notice=%u rc=0x%08X",
+                                       static_cast<unsigned long long>(title), static_cast<unsigned>(launchNotice_), result);
+@@ -3264,6 +3259,7 @@ private:
+     }
+ 
+     const char* storageFallback(const storage_center::Item& item) const {
++        if (!item.versionKnown) return "Unbekannter Titel";
+         switch (item.selection.type) {
+             case NcmContentMetaType_AddOnContent: return "Unbekannter DLC";
+             case NcmContentMetaType_Patch: return "Unbekanntes Update";
+@@ -3383,7 +3379,7 @@ private:
+             ui_.label(item.name.empty() ? ui_.localized(storageFallback(item)) : item.name,
+                       65, y + 2, 18, active || selected ? Cyan : White, 455, Graphics::Content::Verbatim);
+             const auto info = ui_.localized(storageType(item)) + " · " + hexId(key.id) + " · " +
+-                              ui_.localized(volumeName(key.storage));
++                ui_.localized(item.status == Status::RecordOnly ? stateName(item.status) : volumeName(key.storage));
+             ui_.label(info, 65, y + 22, 16, Muted, 475);
+             ui_.label(storageItemSize(item), 555, y + 10, 18, White, 160);
+             add({54, y, 681, 42}, Action::StorageSelect, row, 0, static_cast<int>(i));
+@@ -3406,32 +3402,32 @@ private:
+         ui_.wrappedLabel(name, {855, 284, 350, 49}, 22, White, Graphics::Content::Verbatim);
+         ui_.label(ui_.localized(storageType(*item)) + " · " + ui_.localized(stateName(item->status)),
+                   855, 335, 16, Muted, 350);
+-        ui_.label("Title-ID " + hexId(key.id), 770, 367, 16, White, 440);
+-        auto owner = ui_.localized("Zugehöriges Spiel") + " · ";
+-        if (!key.owner) owner += ui_.localized("Unbekannt");
+-        else {
+-            owner += hexId(key.owner);
+-            if (!item->ownerInstalled) owner += " · " + ui_.localized("Basis fehlt");
+-        }
+-        ui_.label(owner, 770, 391, 16, Muted, 440);
+-        std::string version = ui_.localized("Inhaltsversion") + " " + std::to_string(key.version);
+-        if (!item->displayVersion.empty()) version += " · " + ui_.localized("Software") + " " + item->displayVersion;
++        ui_.label("Content-Title-ID " + hexId(key.id), 770, 367, 16, White, 440);
++        const auto owner = key.owner ? hexId(key.owner) : ui_.localized("Unbekannt");
++        ui_.label("Base-Title-ID " + owner, 770, 391, 16, Muted, 440);
++        const auto metaVersion = item->versionKnown ? std::to_string(key.version) : ui_.localized("Unbekannt");
++        std::string version = ui_.localized("Inhaltsversion") + " " + metaVersion;
++        const bool base = key.type == NcmContentMetaType_Application;
++        if (base && !item->displayVersion.empty()) version += " · " + ui_.localized("Software") + " " + item->displayVersion;
+         ui_.label(version, 770, 415, 16, Muted, 440);
+         ui_.label(ui_.localized(volumeName(key.storage)) + " · " + storageItemSize(*item), 770, 439, 18, Cyan, 440);
+-        if (key.owner) {
++        ui_.label(baseStateName(item->base), 770, 467, 18, Muted, 440);
++        if (base && item->ownerInstalled) {
+             const auto& stats = storageSelectedTotals_;
+-            ui_.label(ui_.localized("Basis") + " " + premium::storageSize(stats.base) + " · " +
+-                      ui_.localized("Updates") + " " + premium::storageSize(stats.update), 770, 469, 16, Muted, 440);
+-            ui_.label("DLC " + premium::storageSize(stats.dlc) + " (" + std::to_string(stats.addons) +
+-                      ") · " + ui_.localized("Gesamt") + " " + premium::storageSize(stats.all), 770, 492, 16, Muted, 440);
++            ui_.label(ui_.localized("Gesamt") + " " + premium::storageSize(stats.all) + " · " +
++                      ui_.localized("Updates") + " " + premium::storageSize(stats.update) +
++                      " · DLC " + premium::storageSize(stats.dlc), 770, 498, 16, Muted, 440);
+         }
+         if (item->canRemove && !worker_.busy()) {
+-            refButton({770, 534, 439, 42}, "Deinstallieren", Action::StorageRemove, 6, 1, -1, 0);
+-            if (item->ownerInstalled && storageSnapshot_->complete)
++            const auto action = key.type == NcmContentMetaType_Patch ? "Update deinstallieren" : "Deinstallieren";
++            refButton({770, 534, 439, 42}, action, Action::StorageRemove, 6, 1, -1, 0);
++            if (base && item->ownerInstalled && storageSnapshot_->complete)
+                 refButton({770, 584, 439, 42}, "Gesamte Software deinstallieren", Action::StorageRemove, 7, 1, -1, 1);
+         } else if (!item->canRemove) {
+-            ui_.wrappedLabel("Für diesen Eintrag ist keine sichere Deinstallation verfügbar.",
+-                             {770, 534, 439, 75}, 16, Muted);
++            const char* reason = "Für diesen Eintrag ist keine sichere Deinstallation verfügbar.";
++            if (item->ownershipConflict) reason = "Die Titelzuordnung ist nicht eindeutig.";
++            else if (item->status == Status::RecordOnly) reason = "Lokale Inhaltsdateien konnten nicht bestätigt werden.";
++            ui_.wrappedLabel(reason, {770, 534, 439, 75}, 18, Muted);
+         }
+     }
+ 
+@@ -3442,7 +3438,8 @@ private:
+         storage_center::Request request;
+         request.whole = whole;
+         if (whole) {
+-            if (!item->ownerInstalled || !storageSnapshot_->complete) return;
++            if (item->selection.type != NcmContentMetaType_Application || !item->ownerInstalled ||
++                !storageSnapshot_->complete) return;
+             for (const auto& piece : storageSnapshot_->items) {
+                 if (piece.selection.owner != item->selection.owner) continue;
+                 if (!piece.canRemove) { notice("Die Software enthält nicht eindeutig entfernbare Bestandteile."); return; }
+@@ -3460,8 +3457,9 @@ private:
+         const auto* item = storageSelected();
+         if (!item) return;
+         const auto& key = item->selection;
+-        ui_.label(storageRemovalBusy_ ? "Deinstallation läuft …" :
+-            storageRemoval_->whole ? "Gesamte Software deinstallieren?" : "Diesen Inhalt deinstallieren?",
++        const bool update = !storageRemoval_->whole && key.type == NcmContentMetaType_Patch;
++        ui_.label(storageRemovalBusy_ ? "Deinstallation läuft …" : storageRemoval_->whole ?
++            "Gesamte Software deinstallieren?" : update ? "Update deinstallieren?" : "Diesen Inhalt deinstallieren?",
+             268, 183, 26, White, 744);
+         ui_.label(item->name.empty() ? ui_.localized(storageFallback(*item)) : item->name,
+                   268, 247, 26, White, 744, Graphics::Content::Verbatim);
+@@ -3475,12 +3473,17 @@ private:
+                       ui_.localized("Updates") + " " + premium::storageSize(stats.update) + " · DLC " +
+                       premium::storageSize(stats.dlc) + " · " + ui_.localized("Gesamt") + " " + premium::storageSize(stats.all),
+                       268, 324, 18, Muted, 744);
+-        }
+-        ui_.label("Freigegeben wird nur exklusiv belegter Speicher.", 268, 373, 18, Muted, 744);
+-        ui_.label("Spielstände bleiben erhalten.", 268, 412, 22, White, 744);
++        } else if (update) {
++            ui_.label(ui_.localized("Inhaltsversion") + " " + std::to_string(key.version) +
++                      " · Base-Title-ID " + storage_center::hexId(key.owner), 268, 324, 18, Muted, 744);
++        }
++        ui_.label(update ? "Nur das ausgewählte Update wird entfernt." : "Freigegeben wird nur exklusiv belegter Speicher.",
++                  268, 373, 18, Muted, 744);
++        ui_.label(update ? "Basisspiel, DLC und Spielstände bleiben erhalten." : "Spielstände bleiben erhalten.",
++                  268, 412, 22, White, 744);
+         if (storageRemovalBusy_) return;
+         refButton({268, 483, 348, 52}, "Abbrechen", Action::Cancel, 0, 0);
+-        refButton({644, 483, 368, 52}, "Deinstallieren", Action::StorageConfirm, 0, 1);
++        refButton({644, 483, 368, 52}, update ? "Update deinstallieren" : "Deinstallieren", Action::StorageConfirm, 0, 1);
+     }
+ 
+     void confirmStorageRemoval() {

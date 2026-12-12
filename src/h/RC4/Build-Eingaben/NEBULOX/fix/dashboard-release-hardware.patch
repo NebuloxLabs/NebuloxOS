@@ -1,0 +1,146 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -2693,6 +2693,10 @@
+             case Connection::Wifi: connection = "WLAN verbunden"; break;
+             case Connection::Ethernet: connection = "LAN verbunden"; break;
+         }
++        if (state.connection != Connection::Wifi && state.connection != Connection::Ethernet && !state.ipv4.empty())
++            connection = "IPv4 vorhanden · Systemtest offen";
++        else if (state.connection == Connection::Wifi && state.ipv4.empty())
++            connection = "WLAN · keine IPv4 gemeldet";
+         const auto wifiEnabled = state.wifiEnabled;
+         infoLine("WLAN", wifiEnabled ? (*wifiEnabled ? "Ein" : "Aus") : premium::Unavailable, x, 165, 798);
+         infoLine("Verbindung", connection, x, 230, 798);
+@@ -2704,6 +2708,8 @@
+         refButton({x + 367, 443, 430, 56}, "WLAN-Netzwerke", Action::WifiProfiles, 4, 2);
+         const char* hint = "Gespeicherte WLANs anzeigen und verbinden.";
+         if (state.canSetWifi && wifiEnabled && !*wifiEnabled) hint = "Schalte WLAN ein, um nach Netzwerken zu suchen.";
++        else if (!state.ipv4.empty() && state.connection != Connection::Wifi && state.connection != Connection::Ethernet)
++            hint = "IPv4 ist vorhanden. DNS separat im Network Shield prüfen.";
+         else if (!state.canSetWifi) hint = "Der WLAN-Schalter ist in diesem Systemkontext nicht verfügbar.";
+         ui_.wrappedLabel(hint, {x, 512, 798, 28}, 18, Muted);
+         refButton({x, 560, 798, 54}, "Network Shield", Action::ShieldOpen, 5, 1);
+@@ -2793,6 +2799,12 @@
+         }
+         wifiConnectStart_ = wifiConnectPoll_ = SDL_GetTicks();
+         wifiProfileStatus_ = "Verbindet mit " + profile.name + " …";
++    }
++
++    void logWifiResult(const char* phase, Result result, const network_settings::State& state) {
++        native_home::logLifecycle(phase, "rc=0x%08X nifm=0x%08X status=%u ip_rc=0x%08X ipv4=%u", result,
++            state.statusResult.value_or(0xFFFFFFFF), state.nifmStatus.value_or(0xFFFFFFFF),
++            state.ipv4Result.value_or(0xFFFFFFFF), static_cast<unsigned>(!state.ipv4.empty()));
+     }
+ 
+     void pollWifiProfile() {
+@@ -2805,14 +2817,19 @@
+         const bool expired = now - *wifiConnectStart_ >= 15'000;
+         if (!connected && !expired && R_SUCCEEDED(rc)) return;
+         wifiConnectStart_.reset();
++        networkState_ = network_settings::read();
++        logWifiResult(expired && !connected ? "wifi-profile-timeout" : "wifi-profile-result", rc, networkState_);
+         if (connected) {
+             invalidateShield();
+-            wifiProfileStatus_ = "WLAN verbunden. Network Shield bei Bedarf erneut prüfen.";
++            wifiProfileStatus_ = networkState_.ipv4.empty() ? "WLAN · keine IPv4 gemeldet." :
++                                 "WLAN verbunden. Network Shield bei Bedarf erneut prüfen.";
+         } else {
+             wifiConnection_.stop();
+-            wifiProfileStatus_ = expired ? "Zeitüberschreitung beim Verbinden." : "WLAN-Verbindung fehlgeschlagen.";
++            wifiProfileStatus_ = !networkState_.ipv4.empty() ? "IPv4 vorhanden · Systemtest offen." :
++                                 expired ? "Zeitüberschreitung beim Verbinden." : "WLAN-Verbindung fehlgeschlagen.";
+             if (R_FAILED(rc)) showActionFailure("WLAN-Verbindung", rc);
+         }
++        networkSampleReady_ = false;
+         reloadWifiProfiles();
+         metricsReady_ = false;
+     }
+@@ -2864,7 +2881,11 @@
+         native_home::logLifecycle("wifi-setup-begin");
+         invalidateShield();
+         const auto result = network_settings::openWifiSetup();
+-        native_home::logLifecycle("wifi-setup-result", "rc=0x%08X", result);
++        networkState_ = network_settings::read();
++        logWifiResult("wifi-setup-result", result, networkState_);
++        if (!networkState_.ipv4.empty() && networkState_.connection != network_settings::Connection::Wifi &&
++            networkState_.connection != network_settings::Connection::Ethernet)
++            wifiProfileStatus_ = "IPv4 vorhanden · Systemtest offen.";
+         reloadWifiProfiles();
+         networkSampleReady_ = false;
+         metricsReady_ = false;
+@@ -4172,6 +4193,17 @@
+         const Control* current = nullptr;
+         for (size_t i = 0; i < controlCount_; ++i)
+             if (focus(controls_[i].row, controls_[i].column)) { current = &controls_[i]; break; }
++        const bool parentalContent = parentalContentFocused();
++        if (!current && parentalContent) {
++            const auto end = controls_.begin() + controlCount_;
++            const auto first = std::find_if(controls_.begin(), end, [](const Control& item) {
++                return item.action == Action::ParentalCommand;
++            });
++            if (first == end) return;
++            row_ = first->row;
++            column_ = first->column;
++            current = &*first;
++        }
+         if (!current) current = &controls_[0];
+         const bool currentPaneLocked = current->action == Action::Pane && paneNeedsPin(page_, current->parameter);
+         if (moveDesignShortcut(*current, dy)) return;
+@@ -4199,6 +4231,7 @@
+         for (size_t i = 0; i < controlCount_; ++i) {
+             const auto& candidate = controls_[i];
+             if (currentPaneLocked && candidate.column != 0) continue;
++            if (parentalContent && candidate.action != Action::ParentalCommand) continue;
+             const auto target = center(candidate.box);
+             const int forward = dy ? (target.y - origin.y) * dy : (target.x - origin.x) * dx;
+             if (forward <= 2) continue;
+@@ -5072,6 +5105,10 @@
+     }
+ 
+     void navigateBack() {
++        if (parentalContentFocused()) {
++            parentalCommand(LeaveParental);
++            return;
++        }
+         if (leaveExpansionSubpage()) return;
+         if (page_ == Page::Detail &&
+             (previousViews_.empty() || previousViews_.back().page != Page::Detail))
+@@ -5799,6 +5836,7 @@
+         for (size_t idx = 0; idx < controlCount_; ++idx) {
+             const auto& item = controls_[idx];
+             if (SDL_PointInRect(&point, &item.box)) {
++                if (parentalContentFocused() && item.action != Action::ParentalCommand) return;
+                 row_ = item.row;
+                 column_ = item.column;
+                 if (page_ == Page::Design && settingsPane_ == 0 && item.action == Action::Preference &&
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -89,14 +89,27 @@
+     const auto& paths = nebulox::sd::layout();
+     Stream file(nullptr, fclose);
+     int theme, motion, reflections, analog, custom, transparency, intensity, rounding, shadows, quick;
++    bool settingsMissing = true;
+     for (const auto* path : {paths.settings, paths.settingsBackup}) {
+         file.reset(fopen(path, "r"));
++        if (file || errno != ENOENT) settingsMissing = false;
+         if (file && fscanf(file.get(), "NBLX1 %3d %3d %3d %3d %3d %3d %3d %3d %3d %3d", &theme, &motion,
+                           &reflections, &analog, &custom, &transparency, &intensity, &rounding, &shadows, &quick) == 10)
+             break;
+         file.reset();
+     }
+-    if (!file) return settings;
++    if (!file) {
++        if (!settingsMissing) return settings;
++        file.reset(fopen(paths.settingsPending, "r"));
++        if (file || errno != ENOENT) return settings;
++        const auto soundtrack = std::string(home_music::Directory) + '/' + home_music::OriginalSoundtrack;
++        file.reset(fopen(soundtrack.c_str(), "rb"));
++        if (file && home_music::inspect(file.get())) {
++            settings.musicTrack = home_music::OriginalSoundtrack;
++            settings.musicEnabled = true;
++        }
++        return settings;
++    }
+     settings = {std::clamp(theme, 0, 4), motion == 1, reflections == 1, analog == 1, custom == 1,
+                 std::clamp(transparency, 50, 100), std::clamp(intensity, 50, 150),
+                 std::clamp(rounding, 0, 20), std::clamp(shadows, 0, 100), std::clamp(quick, 0, 1), {}};

@@ -1,0 +1,81 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index f409fe0..01c8313 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1161,6 +1161,7 @@ private:
+ 
+     void requestModChange(ModOp op) {
+         if (worker_.busy() || modRequest_) return;
++        if (op == ModOp::Install && (!modPlan_ || !modPlan_->conflict.empty())) return;
+         if (op == ModOp::Toggle && modLegacy_ < 0 && modItem_ &&
+             (modItem_->state == ModState::Enabled || !modItem_->experimental)) {
+             startModTask(op);
+@@ -1265,7 +1266,10 @@ private:
+                 : "Experimentelle Aktivierung. Die Änderung greift ab dem nächsten Spielstart.";
+             else text = "Stellt die gesicherte Installation im ausgeschalteten Zustand wieder her.";
+             ui_.wrappedLabel(text,{101,301,1020,98},22,Muted);
+-            if (modItem_ && !modItem_->path.empty()) ui_.wrappedLabel(modItem_->path,{101,402,1020,85},16,Muted);
++            if (operation == ModOp::Install && modPlan_)
++                ui_.wrappedLabel("Ziel beim Aktivieren  " + modPlan_->installTarget,{101,402,1020,85},16,Muted);
++            else if (modItem_ && !modItem_->path.empty())
++                ui_.wrappedLabel(modItem_->path,{101,402,1020,85},16,Muted);
+             refButton({101,586,258,49},"Abbrechen",Action::ModBack,0,0);
+             refButton({814,586,361,49},operation == ModOp::Purge ? "Endgültig löschen" : "Bestätigen",Action::ModConfirm,0,1);
+             return;
+@@ -1273,17 +1277,34 @@ private:
+ 
+         if (modPlan_) {
+             const auto& plan = *modPlan_;
+-            ui_.label(plan.package.name,101,208,26,White,1050);
+-            ui_.label(std::string(mod_package::name(*plan.package.kind)) + " · " + std::to_string(plan.files.size()) +
+-                      " Dateien · " + std::to_string(plan.size) + " Bytes",101,250,18,Muted,1030);
+-            ui_.label(plan.package.experimental ? "Kompatibilität offen · experimentelle Installation" :
+-                      "NSO-Build-ID bestätigt · Laufzeit auf Switch offen",101,282,18,Cyan,1030);
+-            if (!plan.build.empty()) ui_.label("NSO-Build-ID " + plan.build,101,311,16,Muted,1050);
+-            for (std::size_t i = 0; i < std::min<std::size_t>(5,plan.files.size()); ++i)
+-                ui_.label(plan.files[i].path,101,346+static_cast<int>(i)*29,16,White,1045);
+-            if (plan.files.size() > 5) ui_.label("Weitere Dateien: " + std::to_string(plan.files.size()-5),101,497,16,Muted,1045);
+-            ui_.wrappedLabel(modNotice_,{101,529,1050,46},16,Muted);
+-            refButton({815,586,360,49},"Deaktiviert installieren",Action::ModChange,0,1,-1,static_cast<int>(ModOp::Install));
++            const auto& item = plan.package;
++            const bool ips = item.kind == mod_package::Kind::Ips;
++            const auto title = library_->idAt(selected_);
++            char titleId[17]{};
++            std::snprintf(titleId,sizeof(titleId),"%016llX",static_cast<unsigned long long>(title));
++            ui_.label(item.modName.empty() ? item.name : item.modName,101,190,26,White,1050);
++            ui_.label(std::string(modSource(item.source)) + (item.author.empty() ? "" : " · " + item.author) +
++                      " · " + plan.archiveFormat + " · " + std::to_string(plan.archiveSize) + " Bytes",
++                      101,225,18,Muted,1050);
++            ui_.label(std::string(mod_package::name(*item.kind)) + " · " + std::to_string(plan.files.size()) +
++                      " Dateien · Title-ID " + titleId + (plan.titleExplicit ? " (Archiv)" : " (Auswahl)"),
++                      101,251,18,White,1050);
++            ui_.label(ips ? "NSO-Build-ID geprüft · Laufzeit auf Switch offen" :
++                      "Spielkompatibilität offen · experimentelle Installation",101,277,18,Cyan,1050);
++            if (!plan.build.empty())
++                ui_.label(std::string(ips ? "NSO-Build-ID " : "Ermittelte Spiel-Build-ID ") + plan.build,
++                          101,301,16,Muted,1050);
++            if (!plan.documentedVersion.empty())
++                ui_.label("Anleitung nennt Spielversion " + plan.documentedVersion,
++                          plan.build.empty() ? 101 : 800,301,16,Muted,374);
++            ui_.wrappedLabel("Ziel beim Aktivieren  " + plan.installTarget,{101,331,1050,50},18,White);
++            for (std::size_t i = 0; i < std::min<std::size_t>(4,plan.files.size()); ++i)
++                ui_.label(plan.files[i].path,101,385+static_cast<int>(i)*23,16,Muted,1045);
++            if (plan.files.size() > 4)
++                ui_.label("Weitere Dateien " + std::to_string(plan.files.size()-4),101,478,16,Muted,1045);
++            ui_.wrappedLabel(modNotice_,{101,513,1050,60},18,plan.conflict.empty() ? Muted : White);
++            if (plan.conflict.empty())
++                refButton({815,586,360,49},"Deaktiviert installieren",Action::ModChange,0,1,-1,static_cast<int>(ModOp::Install));
+         } else if (modItem_) {
+             const auto& item = *modItem_;
+             ui_.label(item.name,101,204,26,White,1050);
+@@ -1299,8 +1320,9 @@ private:
+             if (item.size && !item.kind) ui_.label(std::to_string(item.size) + " Bytes",101,y,16,Muted,790);
+             if (!item.version.empty())
+                 ui_.label((item.managed ? "Spielversion " : "Mod-Version ") + item.version,101,y+23,16,Muted,1050);
+-            ui_.wrappedLabel(modNotice_,{101,474,1050,48},16,Muted);
++            ui_.wrappedLabel(modNotice_,{101,474,1050,62},18,Muted);
+             if (item.managed || modLegacy_ >= 0) {
++                ui_.label("Änderungen greifen beim nächsten Spielstart.",101,544,18,Muted,1050);
+                 if (item.state == ModState::Disabled || item.state == ModState::Enabled)
+                     refButton({379,586,254,49},item.state == ModState::Disabled ? "Aktivieren" : "Deaktivieren",
+                               Action::ModChange,0,1,-1,static_cast<int>(ModOp::Toggle));

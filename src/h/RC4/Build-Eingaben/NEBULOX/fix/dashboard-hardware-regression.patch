@@ -1,0 +1,217 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -25,6 +25,7 @@
+ #include "homebrew_usb.hpp"
+ #include "network_settings.hpp"
+ #include "network_shield.hpp"
++#include "system_memory.hpp"
+ #include "overclock_pin.hpp"
+ #include "overclock_focus.hpp"
+ #include "mission_config.hpp"
+@@ -147,6 +148,7 @@
+                 if (native_home::takeCloseResult(closeResult)) {
+                     native_home::logLifecycle("game-close-result", "rc=0x%08X", closeResult);
+                     if (R_SUCCEEDED(closeResult)) {
++                        if (page_ == Page::Cheats && cheatTab_ == 0) chooseCheatTab(0);
+                         notice("Spiel geschlossen.");
+                     } else {
+                         char code[52]{};
+@@ -174,6 +176,7 @@
+                         sealParental();
+                         parentalPolicy_ = parental_.policy();
+                         shieldAwoke();
++                        memoryTick_.reset();
+                         if (fanBoost_.active()) stopFanBoost();
+                         native_home::logMemory("wake");
+                         break;
+@@ -415,6 +418,7 @@
+     std::size_t cheatPreviewEntry_ = 0;
+     std::size_t cheatPreviewCodePage_ = 0;
+     bool cheatWorkflowWriting_ = false;
++    shared_cheats::Operation cheatWorkflowOp_ = shared_cheats::Operation::InspectSd;
+     std::optional<unsigned> modRequest_;
+     std::optional<mod_manager::Item> modItem_;
+     std::optional<mod_manager::Plan> modPlan_;
+@@ -474,6 +478,10 @@
+     int sampledPerformancePane_ = -1;
+     Uint32 performanceTick_ = 0;
+     performance::ClockState clockState_;
++    std::optional<performance::PendingClockOverride> clockPending_;
++    Uint32 clockPendingTick_ = 0;
++    system_memory::Sample memory_;
++    std::optional<Uint32> memoryTick_;
+     std::optional<performance::ClockState> clockResetExpected_;
+     Uint32 clockResetTick_ = 0;
+     u64 clockReferenceTitle_ = 0;
+@@ -2325,6 +2333,7 @@
+         }
+         if (cheatPage_) button({56, 612, 156, 36}, "Vorherige", Action::Scroll, 10, 0, -1);
+         if (end < rows.size()) button({222, 612, 143, 36}, "Nächste", Action::Scroll, 10, 1, 1);
++        if (cheats && cheatEntry_ < 0 && first < end) cheatEntry_ = rows[first];
+         const bool valid = cheatEntry_ >= 0 && cheatEntry_ < static_cast<int>(report_.entries.size());
+         if (valid) ui_.wrappedTitle(report_.entries[cheatEntry_].title, {688, 292, 515, 75});
+         else ui_.label("Eintrag auswählen", 688, 298, 26, White, 512);
+@@ -2387,6 +2396,7 @@
+     void startCheatWorkflow(shared_cheats::Workflow request) {
+         cheatWorkflowRequest_ = ++reportRequest_;
+         cheatWorkflowWriting_ = request.confirmed;
++        cheatWorkflowOp_ = request.operation;
+         cheatWorkflowMessage_.clear();
+         worker_.start(Section::Cheats, cheatTitle_, {}, *cheatWorkflowRequest_, {}, {}, {}, std::move(request));
+     }
+@@ -2435,7 +2445,7 @@
+         cheatWorkflowMessage_ = std::move(result.message);
+         native_home::logLifecycle("cheat-workflow", "title=%016llX operation=%u write=%d ok=%d",
+                                   static_cast<unsigned long long>(cheatTitle_),
+-                                  static_cast<unsigned>(cheatWorkflow_.operation), wrote, result.success);
++                                  static_cast<unsigned>(cheatWorkflowOp_), wrote, result.success);
+         if (wrote) {
+             if (result.success || cheatWorkflow_.operation == CheatOp::DisableAll) {
+                 cheatWorkflow_.candidates.clear();
+@@ -2653,7 +2663,7 @@
+         }
+         if (selected) {
+             const auto label = std::to_string(selected) + (op == CheatOp::Install ?
+-                (cheatWorkflow_.mergeExisting ? " an TXT anhängen" : " in neuer TXT installieren") : " speichern");
++                (cheatWorkflow_.mergeExisting ? " an TXT anhängen" : " in neuer TXT installieren") : (op == CheatOp::Online || op == CheatOp::InspectSd ? " in Datenbank speichern" : " speichern"));
+             refButton({815, 586, 360, 50}, label.c_str(), Action::CheatCommit, 7, 3);
+         }
+     }
+@@ -3151,7 +3161,9 @@
+             ui_.label(clockStandard(i), x + 123, y, 22, White, 177);
+             const auto hz = ready && clockState_.currentHz[i] ? clockState_.currentHz[i] : observed[i];
+             ui_.label(clockFrequency(hz), x + 311, y, 22, White, 196);
+-            if (ready && !clockResetExpected_) {
++            if (clockPending_ && clockPending_->module == i && clockPending_->sameContext(clockState_)) {
++                ui_.label(clockOverride(clockPending_->requestedHz), x + 517, y, 22, Cyan, 230);
++            } else if (ready && !clockResetExpected_ && !clockPending_) {
+                 const auto label = clockOverride(clockState_.overrideHz[i]);
+                 refButton({x + 517, y - 7, 230, 44}, label.c_str(), Action::ClockConfigure,
+                           overclock_focus::Cpu.row + static_cast<int>(i), overclock_focus::Cpu.column,
+@@ -3174,12 +3186,13 @@
+         infoLine("sys-clk", status, x, 395, 747);
+         const char* explanation = "Zum Ändern ist ein laufender kompatibler sys-clk-Dienst erforderlich.";
+         if (clockResetExpected_) explanation = "sys-clk bestätigt den Reset …";
++        else if (clockPending_) explanation = "Taktvorgabe gesendet. Warte auf Bestätigung von sys-clk …";
+         else if (ready) explanation = "Standard zeigt den zuletzt vor einer Vorgabe gemessenen Takt im aktiven Leistungsprofil. Automatik folgt dem System oder einem sys-clk-Profil.";
+         ui_.wrappedLabel(explanation, {x, 461, 740, 56}, 18, Muted);
+         refButton({x, 570, 260, 52}, "GitHub & Hilfe", Action::SupportHelp,
+                   overclock_focus::Help.row, overclock_focus::Help.column, -1,
+                   static_cast<int>(support_links::Topic::Clock));
+-        if (ready && !clockResetExpected_)
++        if (ready && !clockResetExpected_ && !clockPending_)
+             refButton({x + 370, 570, 377, 52}, "Auf Standard zurücksetzen", Action::ClockResetOpen,
+                       overclock_focus::Reset.row, overclock_focus::Reset.column);
+     }
+@@ -3662,8 +3675,17 @@
+             chip(105, 8, "CPU", metrics_.cpu);
+             chip(188, 13, "GPU", metrics_.gpu);
+             ui_.label("RAM", x + 14, 271, 18, White, 315);
+-            ui_.label("Belegung nicht verfügbar", x + 450, 271, 16, Muted, 280);
+-            track({x + 14, 302, 730, 12}, std::nullopt);
++            if (memory_.total) {
++                const auto used = premium::storageSize(memory_.used);
++                const auto available = premium::storageSize(memory_.total - memory_.used);
++                const auto percent = static_cast<unsigned>(memory_.fraction() * 100.0f + 0.5f);
++                ui_.label(ui_.localized("Belegt") + " " + used + " / " + premium::storageSize(memory_.total) +
++                          "  ·  " + ui_.localized("Frei") + " " + available + "  ·  " + std::to_string(percent) + " %",
++                          x + 178, 271, 16, White, 552);
++            } else {
++                ui_.label("Belegung nicht verfügbar", x + 450, 271, 16, Muted, 280);
++            }
++            track({x + 14, 302, 730, 12}, memory_.total ? std::optional<float>(memory_.fraction()) : std::nullopt);
+             const auto used = metrics_.sdTotal >= metrics_.sdFree ? metrics_.sdTotal - metrics_.sdFree : 0;
+             ui_.label("Speicher · microSD", x + 14, 337, 18, White, 315);
+             const std::string capacity = metrics_.sdTotal ?
+@@ -3999,6 +4021,18 @@
+         }
+     }
+
++    void checkClockOverride(Uint32 now) {
++        if (!clockPending_) return;
++        if (clockPending_->confirmed(clockState_)) {
++            const auto requested = clockPending_->requestedHz;
++            clockPending_.reset();
++            notice(requested ? "Taktvorgabe bestätigt." : "Automatik bestätigt.");
++        } else if (clockPending_->conflicts(clockState_) || now - clockPendingTick_ >= 6000) {
++            clockPending_.reset();
++            notice("sys-clk hat die Taktvorgabe nicht bestätigt.");
++        }
++    }
++
+     void drawTemperatureTrace(SDL_Rect chart, int labelX, Uint32 windowMs) {
+         if (!tempCount_) {
+             ui_.label(premium::Unavailable, chart.x, chart.y + 16, 18, Muted, chart.w);
+@@ -4064,7 +4098,7 @@
+             return;
+         }
+         if (overlay_ != Overlay::None) return;
+-        const Uint32 interval = systemPane_ == 1 && clockResetExpected_ ? 400 :
++        const Uint32 interval = systemPane_ == 1 && (clockResetExpected_ || clockPending_) ? 350 :
+             (systemPane_ == 2 && fanBoost_.active() ? 1000 : 3000);
+         if (sampledPerformancePane_ == systemPane_ && now - performanceTick_ < interval) return;
+         performanceTick_ = now;
+@@ -4072,6 +4106,7 @@
+         if (systemPane_ == 1) {
+             refreshClockState();
+             checkClockReset(now);
++            checkClockOverride(now);
+         } else {
+             fanState_ = fanBoost_.refresh();
+             addTemperatureSample(fanState_.temperatures.socC, now);
+@@ -4082,6 +4117,17 @@
+     void updateMetrics() {
+         const bool extended = page_ == Page::System;
+         const Uint32 now = SDL_GetTicks();
++        if (extended && systemPane_ == 0) {
++            if (!memoryTick_ || now - *memoryTick_ >= 1000) {
++                const auto next = system_memory::read();
++                if (R_FAILED(next.result) && (!memoryTick_ || next.result != memory_.result))
++                    native_home::logLifecycle("memory-system", "rc=0x%08X pool=%u", next.result, next.pool);
++                memory_ = next;
++                memoryTick_ = now;
++            }
++        } else {
++            memoryTick_.reset();
++        }
+         if (metricsReady_ && extended == sampledExtended_ && now - metricsTick_ < (extended ? 5000 : 2500)) return;
+         metrics_ = premium::sample(extended);
+         if (metrics_.network != "WLAN" && metrics_.network != "LAN" && shieldMode_ != ShieldMode::Offline) {
+@@ -4411,7 +4457,7 @@
+
+     void openClockDialog(int module) {
+         if (page_ != Page::System || systemPane_ != 1 || overlay_ != Overlay::None ||
+-            clockResetExpected_ || module < 0 || module >= static_cast<int>(clockNames.size())) return;
++            clockResetExpected_ || clockPending_ || module < 0 || module >= static_cast<int>(clockNames.size())) return;
+         if (!allowArea(ProtectedArea::Performance)) return;
+         clockEditing_ = static_cast<performance::Clock>(module);
+         refreshClockState();
+@@ -4433,20 +4479,23 @@
+     void applyClockDialog() {
+         if (overlay_ != Overlay::ClockOverride) return;
+         const auto selected = clockChoiceHz_;
+-        const auto previous = clockState_.overrideHz[static_cast<std::size_t>(clockEditing_)];
++        const auto module = static_cast<std::size_t>(clockEditing_);
++        const auto previous = clockState_.overrideHz[module];
+         closeOverlay();
+         if (selected == previous) return;
+         const auto rc = performance::applyClockOverride(clockEditing_, selected, clockState_);
+         sampledPerformancePane_ = -1;
+         if (R_FAILED(rc)) showActionFailure("Taktänderung", rc);
+         else {
+-            if (selected) clockOverrideSeen_[static_cast<std::size_t>(clockEditing_)] = true;
+-            notice(selected ? "Taktvorgabe an sys-clk übergeben." : "Entfernen der Vorgabe an sys-clk übergeben.");
++            if (selected) clockOverrideSeen_[module] = true;
++            clockPending_ = performance::PendingClockOverride{
++                clockState_.applicationId, clockState_.profile, module, selected, previous};
++            clockPendingTick_ = SDL_GetTicks();
+         }
+     }
+
+     void openClockReset() {
+-        if (page_ != Page::System || systemPane_ != 1 || overlay_ != Overlay::None || clockResetExpected_) return;
++        if (page_ != Page::System || systemPane_ != 1 || overlay_ != Overlay::None || clockResetExpected_ || clockPending_) return;
+         refreshClockState();
+         if (clockState_.status != performance::ClockStatus::Ready) {
+             notice("Der sys-clk-Dienst ist zurzeit nicht verfügbar.");

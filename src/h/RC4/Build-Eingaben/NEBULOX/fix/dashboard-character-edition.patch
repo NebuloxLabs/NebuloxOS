@@ -1,0 +1,328 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -77,9 +77,9 @@
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize, CharacterThemes };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+-enum class Action { Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
++enum class Action { Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, CharacterOpen, CharacterPick, CharacterPreview, CharacterApply, CharacterReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+@@ -278,6 +278,7 @@
+ #include "parental_panel.inc"
+ #include "audio_settings.inc"
+ #include "tv_size_panel.inc"
++#include "character_theme_panel.inc"
+     bool prepareHome() {
+         if (!background_) {
+             native_home::logLifecycle("background-begin");
+@@ -656,7 +657,33 @@
+     }
+
+     void mark(int kind, int x, int y, SDL_Color color) {
+-        auto line = [&](int ax, int ay, int bx, int by) { ui_.line(x + ax, y + ay, x + bx, y + by, color); };
++        const auto& theme = themes_.active();
++        const auto material = theme.style.material;
++        if (theme.character()) {
++            const auto shine = uiColor(theme.palette.shine);
++            if (material == themes::Material::Crystal) {
++                ui_.line(x + 16, y + 3, x + 20, y + 3, shine);
++                ui_.line(x + 18, y + 1, x + 18, y + 5, shine);
++            } else if (material == themes::Material::Alloy) {
++                ui_.rect({x - 3, y + 3, 1, 15}, shine);
++                ui_.rect({x + 22, y + 3, 1, 15}, shine);
++            } else if (material == themes::Material::Enamel || material == themes::Material::Organic) {
++                auto halo = uiColor(theme.palette.secondary);
++                halo.a = 105;
++                ui_.roundedRect({x - 3, y - 3, 26, 26}, halo, 13);
++            }
++        }
++        auto line = [&](int ax, int ay, int bx, int by) {
++            if (material == themes::Material::Pixel) {
++                const int dx = (bx - ax) / 2, dy = (by - ay) / 2;
++                const int steps = std::max(std::abs(dx), std::abs(dy));
++                for (int i = 0; i <= steps; ++i) {
++                    const int u = ax / 2 + (steps ? i * dx / steps : 0);
++                    const int v = ay / 2 + (steps ? i * dy / steps : 0);
++                    ui_.rect({x + 2 * u, y + 2 * v, 2, 2}, color);
++                }
++            } else ui_.line(x + ax, y + ay, x + bx, y + by, color);
++        };
+         auto box = [&](int px, int py, int w, int h) {
+             line(px, py, px + w, py);
+             line(px, py, px, py + h);
+@@ -2992,6 +3019,10 @@
+     }
+
+     void track(SDL_Rect box, std::optional<float> value) {
++        if (themes_.active().character()) {
++            ui_.characterProgress(box, value.value_or(0.0f));
++            return;
++        }
+         ui_.roundedRect(box, {41, 59, 77, 193});
+         if (value) ui_.roundedRect({box.x, box.y, static_cast<int>(box.w * std::clamp(*value, 0.0f, 1.0f)), box.h}, {72, 171, 186, 235});
+     }
+@@ -3858,6 +3889,7 @@
+         if (settingsPane_ == 0) {
+             themeGallery(x);
+             if (previewTheme_) return;
++            refButton({x + 236, 96, 219, 42}, "Character Edition", Action::CharacterOpen, 0, 3);
+             refButton({x + 474, 96, 330, 42}, "Bildschirmgröße anpassen", Action::TvSizeOpen, 0, 5);
+             const auto row = [&](int i, const char* text, const std::string& value, int control, bool effects = false) {
+                 const int column = effects ? 4 : 1;
+@@ -4406,7 +4438,7 @@
+
+     bool glassDialogOpen() const {
+         return overlay_ == Overlay::Credits || overlay_ == Overlay::StorageRemoval || overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+-               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset || overlay_ == Overlay::TvSize ||
++               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset || overlay_ == Overlay::TvSize || overlay_ == Overlay::CharacterThemes ||
+                overlay_ == Overlay::GameUpdateRequired ||
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::NetworkShield || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+@@ -4893,6 +4925,7 @@
+         controlCount_ = 0;
+         if (overlay_ == Overlay::Credits) { creditsDialog(); return; }
+         if (overlay_ == Overlay::TvSize) { tvSizeDialog(); return; }
++        if (overlay_ == Overlay::CharacterThemes) { characterThemeDialog(); return; }
+         if (overlay_ == Overlay::ModManager) { modManagerDialog(); return; }
+         if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+@@ -5028,10 +5061,13 @@
+         ui_.begin();
+         const float animation = profileAnimation();
+         const int drift = preferences_.motion ? static_cast<int>(5.0f * animation * std::sin(SDL_GetTicks() * 0.00045f)) : 0;
++        const auto& activeTheme = themes_.active();
++        const bool character = activeTheme.character();
++        ui_.setCharacterMotion(preferences_.motion && animation > 0);
+         const bool usingGallery = wallpaperThemeLoaded_ == static_cast<int>(themes_.active().id) && activeWallpaper_;
+         const bool stockWallpaper = wallpaperThemeLoaded_ == static_cast<int>(themes_.active().id) && wallpaperDefault_;
+-        const bool usingCustom = !stockWallpaper && preferences_.customBackground && customBackground_;
+-        const SDL_Rect backgroundBox{-5 + drift, 0, Width + 10, Height};
++        const bool usingCustom = !character && !stockWallpaper && preferences_.customBackground && customBackground_;
++        const SDL_Rect backgroundBox = character ? SDL_Rect{0, 0, Width, Height} : SDL_Rect{-5 + drift, 0, Width + 10, Height};
+         if (usingGallery) {
+             ui_.useThemeBackdrop(seconds, wallpaperBackdrop_.get(), backgroundBox);
+             ui_.texture(activeWallpaper_.get(), backgroundBox);
+@@ -5041,6 +5077,9 @@
+             if (themes_.active().id == themes::Id::Aurora && preferences_.motion && animation > 0 && !coverflow_.reduced()) {
+                 themeTime_ = std::fmod(themeTime_ + animation * std::clamp(seconds, 0.0f, 0.1f), 628.0f);
+                 themes::drawAuroraLight(renderer_, themeTime_);
++            } else if (character && preferences_.motion && animation > 0 && !coverflow_.reduced()) {
++                themeTime_ = std::fmod(themeTime_ + animation * std::clamp(seconds, 0.0f, 0.1f), 60.0f);
++                themes::drawCharacterLight(renderer_, activeTheme, themeTime_);
+             }
+         } else if (usingCustom) {
+             ui_.setGlassScene(seconds, preferences_.backgroundPath, backgroundBox);
+@@ -5050,7 +5089,7 @@
+             ui_.texture(background_.get(), backgroundBox);
+         }
+         auto veil = uiColor(glass::Background);
+-        veil.a = page_ == Page::Power ? 25 : 44;
++        veil.a = character ? (page_ == Page::Home ? 62 : 101) : (page_ == Page::Power ? 25 : 44);
+         ui_.rect({0, 0, Width, Height}, veil);
+         if (page_ == Page::Home || page_ == Page::Detail || page_ == Page::Cheats) {
+             const int game = page_ == Page::Cheats ? cheatGameIndex_ : selected_;
+@@ -5391,6 +5430,7 @@
+             if (installAfterDownload_) cancelSupportDownload();
+         }
+         if (overlay_ == Overlay::None) return;
++        if (overlay_ == Overlay::CharacterThemes) themes_.releaseCharacterPreviews();
+         if (overlay_ == Overlay::Quick) {
+             row_ = quickPreviousRow_;
+             column_ = quickPreviousColumn_;
+@@ -5661,6 +5701,13 @@
+             case Action::CancelTheme: dismissThemePreview(); break;
+             case Action::Preference: editPreference(item.parameter); break;
+             case Action::TvSizeOpen: openTvSize(); break;
++            case Action::CharacterOpen: openCharacterThemes(); break;
++            case Action::CharacterPick: selectCharacter(static_cast<std::size_t>(item.parameter)); break;
++            case Action::CharacterPreview:
++                if (overlay_ == Overlay::CharacterThemes) characterLargePreview_ = !characterLargePreview_;
++                break;
++            case Action::CharacterApply: applyCharacter(false); break;
++            case Action::CharacterReset: applyCharacter(true); break;
+             case Action::TvSizeCommand: tvSizeCommand(static_cast<TvSizeAction>(item.parameter)); break;
+             case Action::Language: chooseLanguage(item.parameter); break;
+             case Action::Music: musicCommand(item.parameter); break;
+--- a/source/graphics.hpp
++++ b/source/graphics.hpp
+@@ -39,6 +39,8 @@
+     std::string localized(std::string_view text) const;
+     using Content = localization::Content;
+     bool setTheme(const themes::Spec& theme);
++    void setCharacterMotion(bool enabled) { characterMotion_ = enabled; }
++    void characterProgress(SDL_Rect box, float fraction);
+     void useThemeBackdrop(float seconds, SDL_Texture* backdrop, SDL_Rect viewport);
+     void setGlassScene(float seconds, std::string_view image, SDL_Rect viewport);
+     void setGlass(int value, bool effects) { glass_ = value; glassEffects_ = effects; }
+@@ -86,6 +88,8 @@
+     std::array<SDL_Texture*, 4> panels_{};
+     std::array<SDL_Texture*, 4> themePanels_{};
+     const themes::Palette* palette_ = nullptr;
++    const themes::Spec* character_ = nullptr;
++    bool characterMotion_ = true;
+     SDL_Texture* themeBackdrop_ = nullptr;
+     glass::FocusMotion focus_;
+     SDL_Texture* backdrop_ = nullptr;
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics.hpp"
++#include "character_skin.hpp"
+ #include "fallback_font.hpp"
+
+ #include <algorithm>
+@@ -11,15 +12,16 @@
+
+ namespace {
+ SDL_Texture* makePanelSkin(SDL_Renderer* renderer, bool focus, bool polished, bool header = false,
+-                           const themes::Palette* palette = nullptr) {
++                           const themes::Palette* palette = nullptr, const themes::Spec* character = nullptr) {
+     auto* surface = SDL_CreateRGBSurfaceWithFormat(0, glass::SkinWidth, glass::SkinHeight, 32,
+                                                    SDL_PIXELFORMAT_RGBA32);
+     if (!surface) return nullptr;
+     for (int y = 0; y < glass::SkinHeight; ++y) {
+         auto* pixels = reinterpret_cast<Uint32*>(static_cast<Uint8*>(surface->pixels) + y * surface->pitch);
+         for (int x = 0; x < glass::SkinWidth; ++x) {
+-            auto c = glass::sample(x, y, focus, polished, header);
+-            if (palette) {
++            auto c = character ? themes::characterSkin(x, y, focus, polished, header, *character)
++                               : glass::sample(x, y, focus, polished, header);
++            if (palette && !character) {
+                 const auto& target = focus ? palette->accent : palette->metal;
+                 const float weight = c.b / (focus ? 217.0f : 114.0f);
+                 const auto channel = [&](Uint8 dark, Uint8 light) {
+@@ -49,14 +51,18 @@
+     return indices;
+ }
+
+-void drawSkin(SDL_Renderer* renderer, SDL_Texture* image, SDL_Rect box, Uint8 alpha) {
+-    constexpr float u[]{0, (glass::Feather + glass::Radius) / static_cast<float>(glass::SkinWidth),
+-                         1 - (glass::Feather + glass::Radius) / static_cast<float>(glass::SkinWidth), 1};
+-    constexpr float v[]{0, (glass::Feather + glass::Radius) / static_cast<float>(glass::SkinHeight),
+-                         1 - (glass::Feather + glass::Radius) / static_cast<float>(glass::SkinHeight), 1};
++void drawSkin(SDL_Renderer* renderer, SDL_Texture* image, SDL_Rect box, Uint8 alpha, int radius) {
++    const float u[]{0, (glass::Feather + radius) / static_cast<float>(glass::SkinWidth),
++                     1 - (glass::Feather + radius) / static_cast<float>(glass::SkinWidth), 1};
++    const float v[]{0, (glass::Feather + radius) / static_cast<float>(glass::SkinHeight),
++                     1 - (glass::Feather + radius) / static_cast<float>(glass::SkinHeight), 1};
+     constexpr auto indices = panelIndices();
+-    const auto xs = glass::panelAxis(box.x, box.w);
+-    const auto ys = glass::panelAxis(box.y, box.h);
++    const auto axis = [radius](int start, int size) {
++        const int cap = std::min(radius, std::max(0, (size - 1) / 2));
++        return std::array{start - glass::Feather, start + cap, start + size - cap, start + size + glass::Feather};
++    };
++    const auto xs = axis(box.x, box.w);
++    const auto ys = axis(box.y, box.h);
+     std::array<SDL_Vertex, 16> vertices{};
+     for (int row = 0; row < 4; ++row)
+         for (int col = 0; col < 4; ++col)
+@@ -249,12 +255,13 @@
+ bool Graphics::setTheme(const themes::Spec& theme) {
+     const auto* palette = theme.original() ? nullptr : &theme.palette;
+     if (palette == palette_) return true;
++    const auto* character = theme.character() ? &theme : nullptr;
+     std::array<SDL_Texture*, 4> prepared{};
+     if (palette) {
+-        prepared = {makePanelSkin(renderer_, false, true, false, palette),
+-                    makePanelSkin(renderer_, true, true, false, palette),
+-                    makePanelSkin(renderer_, false, false, false, palette),
+-                    makePanelSkin(renderer_, false, true, true, palette)};
++        prepared = {makePanelSkin(renderer_, false, true, false, palette, character),
++                    makePanelSkin(renderer_, true, true, false, palette, character),
++                    makePanelSkin(renderer_, false, false, false, palette, character),
++                    makePanelSkin(renderer_, false, true, true, palette, character)};
+         if (std::ranges::any_of(prepared, [](const auto* panel) { return !panel; })) {
+             for (auto* panel : prepared) SDL_DestroyTexture(panel);
+             return false;
+@@ -263,6 +270,7 @@
+     for (auto* panel : themePanels_) SDL_DestroyTexture(panel);
+     themePanels_ = prepared;
+     palette_ = palette;
++    character_ = character;
+     themeBackdrop_ = nullptr;
+     return true;
+ }
+@@ -311,14 +319,17 @@
+
+ void Graphics::panel(SDL_Rect box, bool focused, bool selected, bool header) {
+     if (box.w <= 0 || box.h <= 0 || !opacity_) return;
+-    const float motion = focus_.amount({box.x, box.y, box.w, box.h}, focused);
+-    box.y -= static_cast<int>(std::lround(2 * motion));
++    const int radius = character_ ? character_->style.radius : glass::Radius;
++    const bool animate = !character_ || characterMotion_;
++    const float motion = animate ? focus_.amount({box.x, box.y, box.w, box.h}, focused) : float(focused);
++    const float lift = character_ ? character_->style.lift : 1.f;
++    if (animate) box.y -= static_cast<int>(std::lround(2 * lift * motion));
+
+     auto* backdrop = themeBackdrop_;
+     if (!header && glassEffects_ && backdrop && box.w >= 320 && box.h >= 130 && backdropBox_.w > 0 && backdropBox_.h > 0) {
+         const float x = static_cast<float>(box.x - backdropBox_.x) / backdropBox_.w;
+         const float y = static_cast<float>(box.y - backdropBox_.y) / backdropBox_.h;
+-        drawRounded(renderer_, backdrop, box, glass::Radius, {255, 255, 255, glass::byte(opacity_ * 0.24f)},
++        drawRounded(renderer_, backdrop, box, radius, {255, 255, 255, glass::byte(opacity_ * 0.24f)},
+                     {x, y, x + static_cast<float>(box.w) / backdropBox_.w,
+                            y + static_cast<float>(box.h) / backdropBox_.h});
+     }
+@@ -326,16 +337,44 @@
+     const auto& panels = palette_ ? themePanels_ : panels_;
+     auto* skin = panels[!glassEffects_ && panels[2] ? 2 : 0];
+     if (header && panels[3]) skin = panels[3];
+-    drawSkin(renderer_, skin, box, header ? opacity_ : opacity_ * glass_ / 100);
++    const int glass = character_ ? std::max(82, static_cast<int>(glass_)) : glass_;
++    drawSkin(renderer_, skin, box, header ? opacity_ : opacity_ * glass / 100, radius);
+     const float highlight = selected ? std::max(0.35f, motion) : motion;
+     if (highlight > 0) {
+-        drawSkin(renderer_, panels[1], box, glass::byte(opacity_ * highlight * (glassEffects_ ? 1.0f : 0.55f)));
+-    }
+-    if (glassEffects_) drawReflection(renderer_, box, motion, opacity_,
++        drawSkin(renderer_, panels[1], box, glass::byte(opacity_ * highlight * (glassEffects_ ? 1.0f : (character_ ? 0.72f : 0.55f))), radius);
++    }
++    if (glassEffects_ && animate) drawReflection(renderer_, box, motion, character_ ?
++        glass::byte(opacity_ * character_->style.reflection) : opacity_,
+         palette_ ? uiColor(palette_->shine) : SDL_Color{149, 234, 255, 255});
+ }
+
++void Graphics::characterProgress(SDL_Rect box, float fraction) {
++    if (!character_ || box.w <= 0 || box.h <= 0) return;
++    auto track = uiColor(character_->palette.metal);
++    const auto accent = uiColor(character_->palette.accent);
++    const auto shine = uiColor(character_->palette.shine);
++    const int width = std::clamp(static_cast<int>(box.w * fraction), 0, box.w);
++    const bool pixel = character_->style.material == themes::Material::Pixel;
++    const int radius = character_->style.radius / 2;
++    if (pixel) {
++        rect(box, track);
++        if (width > 0) rect({box.x, box.y, width, box.h}, accent);
++        for (int x = 8; x < width; x += 8)
++            rect({box.x + x, box.y, 1, box.h}, track);
++        return;
++    }
++    roundedRect(box, track, radius);
++    if (width <= 0) return;
++    roundedRect({box.x, box.y, width, box.h}, accent, radius);
++    if (box.h >= 3 && width > 6 && glassEffects_) {
++        auto stripe = shine;
++        stripe.a = 200;
++        line(box.x + 3, box.y + 1, box.x + width - 3, box.y + 1, stripe);
++    }
++}
++
+ void Graphics::panelSweep(SDL_Rect box, polish::Light light, float strength) {
++    if (character_ && !characterMotion_) return;
+     if (!glassEffects_ || light.opacity <= 0 || box.w < 16 || box.h < 16) return;
+     const float inset = std::clamp(box.w * .095f, 5.0f, 14.0f);
+     const float side = std::clamp(box.w * .22f, 7.0f, 34.0f);
+@@ -359,6 +398,7 @@
+ }
+
+ void Graphics::edgePulse(SDL_Rect box, polish::Light light, float strength) {
++    if (character_ && !characterMotion_) return;
+     if (light.opacity <= 0) return;
+     const float x = box.x + box.w / 2.0f;
+     const float y = box.y + 1.5f;

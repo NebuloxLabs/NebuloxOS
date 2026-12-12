@@ -1,0 +1,438 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 9c2f51a..e41c9c6 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -45,14 +45,14 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -291,6 +291,14 @@ private:
+ 
+     std::vector<ViewState> previousViews_;
+     std::optional<std::pair<int, int>> restoredCheatFocus_;
++    shared_cheats::Workflow cheatWorkflow_;
++    std::vector<bool> cheatMarked_;
++    std::string cheatWorkflowMessage_;
++    std::optional<unsigned> cheatWorkflowRequest_;
++    std::size_t cheatPreviewPage_ = 0;
++    std::size_t cheatPreviewEntry_ = 0;
++    std::size_t cheatPreviewCodePage_ = 0;
++    bool cheatWorkflowWriting_ = false;
+     Page page_ = Page::Home;
+     Overlay overlay_ = Overlay::None;
+     int row_ = 0;
+@@ -1026,6 +1034,11 @@ private:
+ 
+     void pollManagement() {
+         if (auto done = worker_.poll()) {
++            if (done->cheatWorkflow) {
++                if (overlay_ == Overlay::CheatWorkflow && cheatWorkflowRequest_ == done->request)
++                    completeCheatWorkflow(std::move(*done->cheatWorkflow));
++                return;
++            }
+             if (gameDataBusy_ && done->request == reportRequest_) {
+                 gameDataBusy_ = false;
+                 if (overlay_ == Overlay::SaveTools) closeOverlay();
+@@ -1545,7 +1558,11 @@ private:
+         for (int i = 0; i < 4; ++i)
+             refButton({42 + 165 * i, 205, 152, 48}, tabs[i], Action::CheatTab, 1, i, -1, i, cheatTab_ == i);
+         if (cheatReturn_ == Page::Home && library_->count() > 1)
+-            ui_.label("L / R  Spiel wählen", 773, 222, 18, Muted, 440);
++            ui_.label("L / R  Spiel wählen", 520, 168, 16, Muted, 232);
++        if (cheats) {
++            refButton({713, 205, 247, 48}, "Online suchen", Action::CheatOnline, 1, 4);
++            refButton({972, 205, 258, 48}, "SD-Import", Action::CheatSd, 1, 5);
++        }
+         ui_.panel({42, 271, 602, 385});
+         ui_.panel({662, 271, 568, 385});
+         if (cheatTab_ == 3) {
+@@ -1594,12 +1611,23 @@ private:
+                 const char* savedStatus = state->savedEnabled
+                     ? (*state->savedEnabled ? "Gespeichert · EIN" : "Gespeichert · AUS") : "Gespeichert · kein Eintrag";
+                 ui_.label(liveStatus, 688, 414, 18, Muted, 510);
+-                ui_.label(savedStatus, 688, 444, 18, Muted, 510);
++                ui_.label(savedStatus, 688, 440, 18, Muted, 510);
++                ui_.label(state->source, 688, 467, 18, Muted, 510);
++                if (state->startupWritable)
++                    ui_.label(state->startupEnabled ? (*state->startupEnabled ? "Start · EIN" : "Start · AUS")
++                                                    : "Start · Atmosphère-Standard", 688, 494, 18, Cyan, 510);
+             }
+             if (canApplyCheat(state))
+                 refButton({688, 523, 515, 48}, *state->liveEnabled ? "Cheat ausschalten" : "Cheat einschalten", Action::ApplyCheat, 11, 1);
++            else if (state && state->startupWritable && !reportPending_)
++                refButton({688, 523, 515, 48}, state->startupEnabled.value_or(false) ? "Beim Start ausschalten" : "Beim Start einschalten",
++                          Action::CheatStartup, 11, 1);
++            else if (state && liveView && (liveView->process || liveView->loaderProcess) &&
++                     state->build == liveView->build && state->source == "Datenbank" && !reportPending_)
++                refButton({688, 523, 515, 48}, liveView->installedTxt ? "Atmosphère-TXT ergänzen" : "Atmosphère-TXT erstellen",
++                          Action::CheatInstall, 11, 1);
+             else ui_.wrappedLabel(reportPending_ ? "Cheat-Status wird geprüft …" : report_.message,
+-                                  {688, 475, 515, 93}, 18, Muted);
++                                  {688, state ? 496 : 475, 515, state ? 79 : 93}, 18, Muted);
+         } else if (codes && state) {
+             ui_.label("Profil  " + state->build, 688, 372, 18, Cyan, 515);
+             std::string_view code(state->code);
+@@ -1620,6 +1648,201 @@ private:
+             refButton({688, 584, 515, 46}, "Erneut prüfen", Action::RefreshCheats, 12, 1);
+     }
+ 
++
++    using CheatOp = shared_cheats::Operation;
++    static constexpr std::size_t CheatPreviewPageSize = 7;
++
++    void startCheatWorkflow(shared_cheats::Workflow request) {
++        cheatWorkflowRequest_ = ++reportRequest_;
++        cheatWorkflowWriting_ = request.confirmed;
++        cheatWorkflowMessage_.clear();
++        worker_.start(Section::Cheats, cheatTitle_, {}, *cheatWorkflowRequest_, {}, {}, {}, std::move(request));
++    }
++
++    void openCheatPreview(CheatOp op) {
++        if (page_ != Page::Cheats || !cheatTitle_ || worker_.busy() || reportPending_) return;
++        if (op == CheatOp::Online && download_.busy()) {
++            notice("Ein anderer Download läuft. Bitte danach erneut suchen.");
++            return;
++        }
++        cheatWorkflow_ = {};
++        cheatWorkflow_.operation = op;
++        cheatWorkflow_.title = cheatTitle_;
++        cheatMarked_.clear();
++        cheatPreviewPage_ = cheatPreviewEntry_ = cheatPreviewCodePage_ = 0;
++        showGlassDialog(Overlay::CheatWorkflow);
++        startCheatWorkflow(cheatWorkflow_);
++    }
++
++    void completeCheatWorkflow(shared_cheats::WorkflowResult result) {
++        const bool wrote = cheatWorkflowWriting_;
++        cheatWorkflowRequest_.reset();
++        cheatWorkflowWriting_ = false;
++        cheatWorkflowMessage_ = std::move(result.message);
++        native_home::logLifecycle("cheat-workflow", "title=%016llX operation=%u write=%d ok=%d",
++                                  static_cast<unsigned long long>(cheatTitle_),
++                                  static_cast<unsigned>(cheatWorkflow_.operation), wrote, result.success);
++        if (wrote) {
++            if (result.success) {
++                cheatWorkflow_.candidates.clear();
++                cheatMarked_.clear();
++                reportPending_ = true;
++                ++reportRequest_;
++                row_ = column_ = 0;
++            }
++        } else if (result.success) {
++            cheatWorkflow_ = std::move(result.preview);
++            cheatMarked_.assign(cheatWorkflow_.candidates.size(), false);
++        }
++    }
++
++    void markCheatPreview(int index) {
++        if (index < 0 || static_cast<std::size_t>(index) >= cheatMarked_.size()) return;
++        const auto i = static_cast<std::size_t>(index);
++        if (cheatPreviewEntry_ != i) cheatPreviewCodePage_ = 0;
++        cheatPreviewEntry_ = i;
++        const auto& candidate = cheatWorkflow_.candidates[i];
++        if (!candidate.duplicate && !candidate.conflict) cheatMarked_[i] = !cheatMarked_[i];
++    }
++
++    void openCheatCommit(CheatOp op) {
++        if (page_ != Page::Cheats || !cheatTitle_ || worker_.busy() || reportPending_ || cheatTab_ != 0) return;
++        const auto* entry = cheatState(cheatEntry_);
++        if (!entry) return;
++        const auto& view = *report_.cheatView;
++        const auto process = view.process ? view.process : view.loaderProcess;
++        if ((op == CheatOp::Startup && !entry->startupWritable) ||
++            (op == CheatOp::Install && (!process || entry->liveEnabled.has_value() ||
++                                       entry->build != view.build || entry->source != "Datenbank"))) return;
++        cheatWorkflowMessage_.clear();
++        cheatMarked_.clear();
++        cheatWorkflow_ = {};
++        cheatWorkflow_.operation = op;
++        cheatWorkflow_.title = cheatTitle_;
++        cheatWorkflow_.build = entry->build;
++        cheatWorkflow_.process = process;
++        cheatWorkflow_.mergeExisting = view.installedTxt;
++        cheatPreviewEntry_ = 0;
++        if (op == CheatOp::Install) {
++            for (const auto& saved : view.entries) {
++                if (saved.build != view.build || saved.source != "Datenbank") continue;
++                if (&saved == entry) cheatPreviewEntry_ = cheatWorkflow_.candidates.size();
++                cheatWorkflow_.candidates.push_back({saved, false});
++                cheatMarked_.push_back(&saved == entry);
++            }
++            cheatPreviewPage_ = cheatPreviewEntry_ / CheatPreviewPageSize;
++            cheatPreviewCodePage_ = 0;
++            cheatWorkflowMessage_ = view.installedTxt
++                ? "Auswahl an vorhandene TXT anhängen. Das Original wird vorher gesichert."
++                : "Neue TXT erstellen. Beim Spielstart gelten die Aktivierungseinstellungen von Atmosphère.";
++        } else {
++            cheatWorkflow_.candidates.push_back({*entry, false});
++            cheatWorkflow_.enabled = !entry->startupEnabled.value_or(false);
++        }
++        showGlassDialog(Overlay::CheatWorkflow);
++    }
++
++    void commitCheatWorkflow() {
++        if (overlay_ != Overlay::CheatWorkflow || worker_.busy() || cheatWorkflow_.title != cheatTitle_) return;
++        auto request = cheatWorkflow_;
++        if (request.operation == CheatOp::Online || request.operation == CheatOp::InspectSd ||
++            request.operation == CheatOp::Install) {
++            if (request.operation != CheatOp::Install) request.operation = CheatOp::Save;
++            request.candidates.clear();
++            for (std::size_t i = 0; i < cheatMarked_.size(); ++i)
++                if (cheatMarked_[i]) request.candidates.push_back(cheatWorkflow_.candidates[i]);
++        }
++        if (request.candidates.empty()) return;
++        request.confirmed = true;
++        startCheatWorkflow(std::move(request));
++    }
++
++    void cheatWorkflowDialog() {
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 176});
++        ui_.panel({72, 56, 1136, 609});
++        const auto op = cheatWorkflow_.operation;
++        const auto* title = library_->cached(cheatGameIndex_);
++        const char* heading = op == CheatOp::Online ? "Online-Cheats" : op == CheatOp::InspectSd ? "SD-Cheats importieren" :
++                              op == CheatOp::Install ? (cheatWorkflow_.mergeExisting ? "Atmosphère-TXT ergänzen" : "Atmosphère-TXT erstellen")
++                                                      : "Startzustand speichern";
++        ui_.label(heading, 101, 82, 34, White, 1070);
++        if (title) ui_.label(title->name, 101, 130, 22, White, 1074);
++        ui_.line(101, 171, 1175, 171, paletteDivider());
++        if (cheatWorkflowRequest_) {
++            ui_.label(cheatWorkflowWriting_ ? "Wird gespeichert und geprüft …" : "Quellen werden geprüft …",
++                      101, 204, 22, Muted, 1050);
++            if (!cheatWorkflowWriting_) refButton({101, 586, 204, 50}, "Abbrechen", Action::Cancel, 0, 0);
++            return;
++        }
++        const auto& candidates = cheatWorkflow_.candidates;
++        if (op == CheatOp::Startup) {
++            if (!candidates.empty()) {
++                const auto& entry = candidates.front().entry;
++                ui_.label(entry.name, 101, 203, 28, White, 1050);
++                ui_.label("Build-ID " + entry.build, 101, 255, 20, Cyan, 1050);
++                const std::string explanation = "Startzustand für diesen Code auf " +
++                    std::string(cheatWorkflow_.enabled ? "EIN" : "AUS") +
++                    " setzen? Die Einstellung greift beim nächsten Spielstart.";
++                ui_.wrappedLabel(explanation, {101, 302, 1040, 130}, 22, Muted);
++                ui_.wrappedLabel(cheatWorkflowMessage_, {101, 447, 1040, 101}, 19, White);
++                refButton({815, 586, 360, 50}, "Startzustand speichern",
++                          Action::CheatCommit, 0, 1);
++            } else ui_.wrappedLabel(cheatWorkflowMessage_, {101, 204, 1050, 150}, 22, White);
++            refButton({101, 586, 204, 50}, candidates.empty() ? "Zurück" : "Abbrechen", Action::Cancel, 0, 0);
++            return;
++        }
++
++        ui_.wrappedLabel(cheatWorkflowMessage_, {101, 184, 1068, 52}, 18, Muted);
++        if (candidates.empty()) {
++            if (op == CheatOp::InspectSd)
++                ui_.wrappedLabel("SD-Eingang: NEBULOX/cheats/inbox/<Title-ID>/<Build-ID>.txt "
++                                 "oder ein Breeze-Archiv im Eingangsordner.", {101, 252, 1020, 100}, 20, Muted);
++            refButton({101, 586, 204, 50}, "Zurück", Action::Cancel, 0, 0);
++            return;
++        }
++        const auto first = cheatPreviewPage_ * CheatPreviewPageSize;
++        const auto end = std::min(first + CheatPreviewPageSize, candidates.size());
++        for (std::size_t i = first; i < end; ++i) {
++            const auto& candidate = candidates[i];
++            const int row = static_cast<int>(i - first);
++            const SDL_Rect rowBox{101, 235 + row * 44, 510, 40};
++            ui_.panel(rowBox, focus(row, 0) || cheatPreviewEntry_ == i);
++            ui_.label(candidate.conflict ? "Namenskonflikt" : candidate.duplicate ? "Vorhanden" :
++                      cheatMarked_[i] ? "Ausgewählt" : "Auswählen",
++                      113, rowBox.y + 9, 15, candidate.duplicate || candidate.conflict ? Muted : Cyan, 108);
++            ui_.label(candidate.entry.name, 226, rowBox.y + 6, 19, White, 373);
++            add(rowBox, Action::CheatPreviewEntry, row, 0, static_cast<int>(i));
++        }
++        ui_.panel({629, 235, 546, 308});
++        const auto& candidate = candidates[cheatPreviewEntry_];
++        ui_.label(candidate.entry.source, 649, 250, 19, Cyan, 501);
++        ui_.label("Build-ID " + candidate.entry.build, 649, 278, 17, Muted, 501);
++        ui_.label(candidate.entry.name, 649, 304, 22, White, 501);
++        std::string_view code(candidate.entry.code);
++        constexpr unsigned linesPerPage = 6;
++        auto advance = [&code](std::size_t newline) {
++            code.remove_prefix(newline == std::string_view::npos ? code.size() : newline + 1);
++        };
++        for (std::size_t i = 0; i < cheatPreviewCodePage_ * linesPerPage && !code.empty(); ++i)
++            advance(code.find('\n'));
++        for (unsigned line = 0; line < linesPerPage && !code.empty(); ++line) {
++            const auto newline = code.find('\n');
++            ui_.label(std::string(code.substr(0, newline)), 649, 340 + 23 * line, 16, White, 505);
++            advance(newline);
++        }
++        if (cheatPreviewCodePage_) refButton({649, 496, 160, 34}, "Code zurück", Action::CheatCodePage, 6, 1, -1);
++        if (!code.empty()) refButton({995, 496, 160, 34}, "Code weiter", Action::CheatCodePage, 6, 2, 1);
++        if (first) refButton({318, 586, 138, 50}, "Vorherige", Action::CheatPreviewPage, 7, 1, -1);
++        if (end < candidates.size()) refButton({470, 586, 138, 50}, "Nächste", Action::CheatPreviewPage, 7, 2, 1);
++        refButton({101, 586, 204, 50}, "Zurück", Action::Cancel, 7, 0);
++        const auto selected = std::ranges::count(cheatMarked_, true);
++        if (selected) {
++            const auto label = std::to_string(selected) + (op == CheatOp::Install ?
++                (cheatWorkflow_.mergeExisting ? " an TXT anhängen" : " in neuer TXT installieren") : " speichern");
++            refButton({815, 586, 360, 50}, label.c_str(), Action::CheatCommit, 7, 3);
++        }
++    }
++
+     void cheatSearch() {
+         SwkbdConfig keyboard{};
+         if (R_FAILED(swkbdCreate(&keyboard, 0))) { notice("Tastatur nicht verfügbar."); return; }
+@@ -2692,8 +2915,10 @@ private:
+         if (!current) current = &controls_[0];
+         if (page_ == Page::Cheats && overlay_ == Overlay::None && cheatTab_ == 0 && !dy) {
+             if (dx > 0 && current->action == Action::CheatEntry && current->parameter == cheatEntry_ &&
+-                focusCheatControl(Action::ApplyCheat)) return;
+-            if (dx < 0 && current->action == Action::ApplyCheat && focusCheatControl(Action::CheatEntry)) return;
++                (focusCheatControl(Action::ApplyCheat) || focusCheatControl(Action::CheatInstall) ||
++                 focusCheatControl(Action::CheatStartup))) return;
++            if (dx < 0 && (current->action == Action::ApplyCheat || current->action == Action::CheatInstall ||
++                           current->action == Action::CheatStartup) && focusCheatControl(Action::CheatEntry)) return;
+         }
+         const auto center = [](SDL_Rect rect) { return SDL_Point{rect.x + rect.w / 2, rect.y + rect.h / 2}; };
+         const auto origin = center(current->box);
+@@ -2721,7 +2946,7 @@ private:
+                pinSettingsOpen() || overlay_ == Overlay::GameUpdateRequired ||
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+-               overlay_ == Overlay::SupportInstallConfirm;
++               overlay_ == Overlay::SupportInstallConfirm || overlay_ == Overlay::CheatWorkflow;
+     }
+ 
+     void showGlassDialog(Overlay overlay) {
+@@ -3164,6 +3389,7 @@ private:
+     }
+ 
+     void modal() {
++        if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         controlCount_ = 0;
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+         if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+@@ -3551,6 +3777,13 @@ private:
+     }
+ 
+     void closeOverlay() {
++        if (overlay_ == Overlay::CheatWorkflow) {
++            if (cheatWorkflowWriting_) return;
++            if (cheatWorkflowRequest_) worker_.cancelCheatPreview();
++            cheatWorkflowRequest_.reset();
++            cheatWorkflow_ = {};
++            cheatMarked_.clear();
++        }
+         if (gameDataBusy_) return;
+         if (overlay_ == Overlay::SaveTools) restoreOperation_.reset();
+         if (overlay_ == Overlay::ClockPinSettings) clockPin_.lockSettings();
+@@ -3631,6 +3864,21 @@ private:
+                 applySelectedCheat();
+                 focusCheatControl(Action::CheatEntry);
+                 break;
++            case Action::CheatOnline: openCheatPreview(CheatOp::Online); break;
++            case Action::CheatSd: openCheatPreview(CheatOp::InspectSd); break;
++            case Action::CheatPreviewEntry: markCheatPreview(item.parameter); break;
++            case Action::CheatPreviewPage:
++                cheatPreviewPage_ = item.parameter < 0 ? cheatPreviewPage_ - 1 : cheatPreviewPage_ + 1;
++                cheatPreviewEntry_ = cheatPreviewPage_ * CheatPreviewPageSize;
++                cheatPreviewCodePage_ = 0;
++                row_ = column_ = 0;
++                break;
++            case Action::CheatCodePage:
++                cheatPreviewCodePage_ = item.parameter < 0 ? cheatPreviewCodePage_ - 1 : cheatPreviewCodePage_ + 1;
++                break;
++            case Action::CheatCommit: commitCheatWorkflow(); break;
++            case Action::CheatInstall: openCheatCommit(CheatOp::Install); break;
++            case Action::CheatStartup: openCheatCommit(CheatOp::Startup); break;
+             case Action::RefreshCheats: chooseCheatTab(cheatTab_); break;
+             case Action::Search: cheatSearch(); break;
+             case Action::GameSection:
+diff --git a/source/management_worker.cpp b/source/management_worker.cpp
+index 28e472e..69d79ad 100644
+--- a/source/management_worker.cpp
++++ b/source/management_worker.cpp
+@@ -4,7 +4,7 @@
+ #include <utility>
+ 
+ namespace management {
+-Worker::~Worker() { join(); }
++Worker::~Worker() { cancelCheatPreview(); join(); }
+ 
+ void Worker::join() {
+     if (!running_) return;
+@@ -15,7 +15,7 @@ void Worker::join() {
+ 
+ void Worker::start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
+                    std::optional<shared_cheats::Change> change, std::optional<RemovalRequest> removal,
+-                   std::optional<DataRequest> data) {
++                   std::optional<DataRequest> data, std::optional<shared_cheats::Workflow> workflow) {
+     if (active_) return;
+     active_ = true;
+     done_.store(false, std::memory_order_relaxed);
+@@ -25,6 +25,8 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     cheatChange_ = std::move(change);
+     removal_ = std::move(removal);
+     data_ = std::move(data);
++    workflow_ = std::move(workflow);
++    cancelPreview_.store(false, std::memory_order_relaxed);
+     result_ = {request, {}};
+ 
+     Result rc = threadCreate(&thread_, run, this, nullptr, 0x20000, 0x2C, -2);
+@@ -40,12 +42,19 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     std::snprintf(message, sizeof(message), "Lesedienst konnte nicht gestartet werden (0x%08X)", rc);
+     if (removal_) result_.removal = RemovalResult{"Deinstallation konnte nicht gestartet werden", rc};
+     else if (data_) result_.dataNotice = message;
++    else if (workflow_) result_.cheatWorkflow = shared_cheats::WorkflowResult{{}, message};
+     else result_.report.message = message;
+     done_.store(true, std::memory_order_release);
+ }
+ 
+ void Worker::run(void* context) {
+     auto& worker = *static_cast<Worker*>(context);
++    if (worker.workflow_) {
++        worker.result_.cheatWorkflow = shared_cheats::runWorkflow(*worker.workflow_, worker.cancelPreview_);
++        worker.workflow_.reset();
++        worker.done_.store(true, std::memory_order_release);
++        return;
++    }
+     if (worker.removal_) {
+         worker.result_.removal = removeInstalledContent(*worker.removal_);
+         worker.done_.store(true, std::memory_order_release);
+diff --git a/source/management_worker.hpp b/source/management_worker.hpp
+index 03a365a..b59e05a 100644
+--- a/source/management_worker.hpp
++++ b/source/management_worker.hpp
+@@ -14,6 +14,7 @@ public:
+         Report report;
+         std::optional<RemovalResult> removal = {};
+         std::optional<std::string> dataNotice = {};
++        std::optional<shared_cheats::WorkflowResult> cheatWorkflow = {};
+     };
+ 
+     Worker() = default;
+@@ -24,7 +25,9 @@ public:
+     bool busy() const { return active_; }
+     void start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
+                std::optional<shared_cheats::Change> change = {},
+-               std::optional<RemovalRequest> removal = {}, std::optional<DataRequest> data = {});
++               std::optional<RemovalRequest> removal = {}, std::optional<DataRequest> data = {},
++               std::optional<shared_cheats::Workflow> workflow = {});
++    void cancelCheatPreview() { cancelPreview_.store(true, std::memory_order_relaxed); }
+     std::optional<Completion> poll();
+ 
+ private:
+@@ -38,6 +41,8 @@ private:
+     std::optional<shared_cheats::Change> cheatChange_;
+     std::optional<RemovalRequest> removal_;
+     std::optional<DataRequest> data_;
++    std::optional<shared_cheats::Workflow> workflow_;
++    std::atomic_bool cancelPreview_{false};
+     Completion result_;
+ 
+     static void run(void* context);

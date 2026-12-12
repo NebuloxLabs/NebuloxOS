@@ -1,0 +1,21 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1305,11 +1305,12 @@ private:
+             process += code;
+         }
+         infoLine("Systemprozess", process, x, 295, 747);
+-        refButton({x, 371, 320, 54}, "Controller öffnen", Action::PairController, 2, 1, 1);
+-        refButton({x + 333, 371, 318, 54}, "SD-Status neu einlesen", Action::MissionRefresh, 2, 2);
+-        infoLine("Aktuelle Eingabe", padIsConnected(&pad_) ? "Verbunden" : "Nicht verbunden", x, 446, 747);
+-        infoLine("Analog-Navigation", preferences_.analog ? "An" : "Aus", x, 508, 747);
+-        ui_.label("Kopplung und Spielerreihenfolge im Nintendo-Systemdialog.", x, 588, 17, Muted, 747);
++        infoLine("MissionControl-Firmware", "Bis 23.5.0 · Release 0.16.1", x, 350, 747);
++        refButton({x, 410, 320, 52}, "Controller öffnen", Action::PairController, 2, 1, 1);
++        refButton({x + 333, 410, 318, 52}, "SD-Status neu einlesen", Action::MissionRefresh, 2, 2);
++        infoLine("Aktuelle Eingabe", padIsConnected(&pad_) ? "Verbunden" : "Nicht verbunden", x, 482, 747);
++        infoLine("Analog-Navigation", preferences_.analog ? "An" : "Aus", x, 539, 747);
++        ui_.label("Für Firmware 23.5.0 ist Atmosphère 1.12.2 oder neuer erforderlich.", x, 605, 17, Muted, 747);
+     }
+ 
+     void missionSettingsView(int x) {

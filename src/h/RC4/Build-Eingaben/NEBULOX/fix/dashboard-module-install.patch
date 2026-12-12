@@ -1,0 +1,227 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index d7028b7..24e31b1 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -10,6 +10,7 @@
+ #include "performance_clock.hpp"
+ #include "performance_fan.hpp"
+ #include "support_topics.hpp"
++#include "support_install_worker.hpp"
+ #include "theme_engine.hpp"
+ #include "theme_preview.hpp"
+ #include <span>
+@@ -36,14 +37,14 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, SupportLinks };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, SupportLinks, SupportInstallConfirm };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, FanRefresh,
+-                    SupportHelp, SupportDownload, SupportCancel };
++                    SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -108,7 +109,7 @@ public:
+                 }
+                 switch (native_home::pollEvent()) {
+                     case native_home::Event::Home:
+-                        if (library_) show(Page::Home);
++                        if (library_ && !moduleInstaller_.busy()) show(Page::Home);
+                         break;
+                     case native_home::Event::Awake:
+                         native_home::logMemory("wake");
+@@ -163,6 +164,7 @@ public:
+             }
+             control(pressed);
+             pollManagement();
++            pollSupportInstallation();
+         }
+         return true;
+     }
+@@ -292,6 +294,10 @@ private:
+     support_links::Topic supportTopic_ = support_links::Topic::Clock;
+     std::optional<support_links::Topic> activeDownload_;
+     support_download::Worker download_;
++    std::optional<support_links::Topic> installAfterDownload_;
++    std::optional<support_links::Topic> installationTopic_;
++    bool installationPending_ = false;
++    support_install::Worker moduleInstaller_;
+     performance::Clock clockEditing_ = performance::Clock::Cpu;
+     int clockChoice_ = 0;
+     ControllerTab controllerTab_ = ControllerTab::Status;
+@@ -2005,7 +2011,8 @@ private:
+ 
+     bool glassDialogOpen() const {
+         return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+-               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::SupportLinks;
++               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::SupportLinks ||
++               overlay_ == Overlay::SupportInstallConfirm;
+     }
+ 
+     void showGlassDialog(Overlay overlay) {
+@@ -2185,12 +2192,89 @@ private:
+         showGlassDialog(Overlay::SupportLinks);
+     }
+ 
+-    void startSupportDownload() {
+-        if (overlay_ != Overlay::SupportLinks || download_.busy()) return;
++    void startSupportDownload(bool install) {
++        const auto expectedOverlay = install ? Overlay::SupportInstallConfirm : Overlay::SupportLinks;
++        if (overlay_ != expectedOverlay || download_.busy() || moduleInstaller_.busy()) return;
+         const auto& info = support_links::Topics[static_cast<std::size_t>(supportTopic_)];
+         if (!info.asset) return;
++        if (install) {
++            showOverlay(Overlay::SupportLinks);
++            controlCount_ = 0;
++        }
++        if (installationTopic_ == supportTopic_) installationTopic_.reset();
+         activeDownload_ = supportTopic_;
+-        if (!download_.start(*info.asset)) notice("Download konnte nicht gestartet werden.");
++        if (download_.start(*info.asset)) {
++            if (install) installAfterDownload_ = supportTopic_;
++        } else notice("Download konnte nicht gestartet werden.");
++    }
++
++    void cancelSupportDownload() {
++        installAfterDownload_.reset();
++        download_.cancel();
++    }
++
++    void openSupportInstallPreview() {
++        if (overlay_ != Overlay::SupportLinks || download_.busy() || moduleInstaller_.busy()) return;
++        if (!support_links::Topics[static_cast<std::size_t>(supportTopic_)].asset) return;
++        showOverlay(Overlay::SupportInstallConfirm);
++        controlCount_ = 0;
++    }
++
++    void pollSupportInstallation() {
++        if (installAfterDownload_ && !download_.busy()) {
++            const auto topic = *installAfterDownload_;
++            installAfterDownload_.reset();
++            const auto status = download_.state();
++            if (status == support_download::State::Saved || status == support_download::State::AlreadyPresent) {
++                const auto module = topic == support_links::Topic::Clock ? support_install::Module::Clock
++                                                                        : support_install::Module::Mission;
++                const auto& info = support_links::Topics[static_cast<std::size_t>(topic)];
++                installationTopic_ = topic;
++                installationPending_ = moduleInstaller_.start(module, *info.asset);
++            }
++        }
++        if (installationPending_ && !moduleInstaller_.busy()) {
++            installationPending_ = false;
++            if (moduleInstaller_.state() == support_install::State::Installed) notice("Neustart erforderlich");
++        }
++    }
++
++    std::string supportInstallationStatus() const {
++        if (installationTopic_ != supportTopic_) return {};
++        using support_install::State;
++        switch (moduleInstaller_.state()) {
++            case State::Running: return "Installation läuft · Dateien werden geprüft";
++            case State::Installed: return "Neustart erforderlich";
++            case State::AlreadyPresent: return "Die Moduldateien sind bereits vorhanden.";
++            case State::ArchiveMissing: return "Installationsarchiv fehlt.";
++            case State::VerificationFailed: return "ZIP-Prüfsumme weicht ab. Installation gestoppt.";
++            case State::ContentRejected: return "ZIP-Inhalt weicht vom Originalpaket ab.";
++            case State::StorageError: return "Installation vor dem Abschluss gestoppt. Prüfe die microSD.";
++            case State::RolledBack: return "Installation fehlgeschlagen. Änderungen wurden zurückgenommen.";
++            case State::RecoveryRequired: return "Rückfall unvollständig. Sicherung vor Neustart prüfen.";
++            case State::Idle: return {};
++        }
++        return {};
++    }
++
++    void supportInstallConfirmDialog() {
++        const auto& info = support_links::Topics[static_cast<std::size_t>(supportTopic_)];
++        const bool clock = supportTopic_ == support_links::Topic::Clock;
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 183});
++        ui_.panel({125, 90, 1030, 539});
++        ui_.label(clock ? "sys-clk installieren" : "MissionControl installieren", 167, 121, 33, White, 945);
++        ui_.label(info.asset->fileName, 167, 178, 22, Cyan, 945);
++        ui_.wrappedLabel("Gleiche Firmware und Atmosphère zuerst mit den offiziellen Release-Hinweisen ab. "
++                         "NEBULØX bestätigt die Kompatibilität deiner Kombination nicht.",
++                         {167, 225, 945, 86}, 21, White);
++        ui_.label(clock ? "SD: atmosphere/contents/00FF0000636C6BFF, config/sys-clk und switch"
++                        : "SD: atmosphere/contents/010000000000bd00, exefs_patches und config/MissionControl",
++                  167, 327, 20, Muted, 945);
++        ui_.wrappedLabel("Vorhandene Moduldateien werden vor dem Austausch gesichert. "
++                         "Die Dateien gelten für Atmosphère-Starts von dieser SD-Karte.",
++                         {167, 389, 945, 95}, 20, Muted);
++        refButton({167, 542, 266, 54}, "Abbrechen", Action::Cancel, 0, 0);
++        refButton({710, 542, 400, 54}, "Prüfen und installieren", Action::SupportInstallStart, 0, 1);
+     }
+ 
+     std::string supportDownloadStatus() const {
+@@ -2243,14 +2327,24 @@ private:
+             ui_.centered(link.address, {left + 8, 499, 469, 30}, 16, Cyan);
+         }
+         if (info.asset) {
+-            const auto status = supportDownloadStatus();
+-            ui_.label(status.empty() ? info.asset->fileName : status, 142, 548, 19, Muted, 995);
++            const auto installStatus = supportInstallationStatus();
++            const auto transferStatus = supportDownloadStatus();
++            const auto status = installStatus.empty() ? transferStatus : installStatus;
++            ui_.label(status.empty() ? info.asset->fileName : status, 142, 541, 21,
++                      installStatus.empty() ? Muted : Cyan, 995);
++            if (!installStatus.empty()) {
++                const auto backup = moduleInstaller_.backupDirectory();
++                if (!backup.empty()) ui_.label(backup, 142, 569, 15, Muted, 995);
++            }
+         } else ui_.label("QR-Code mit dem Handy scannen.", 142, 548, 19, Muted, 995);
++        if (moduleInstaller_.busy()) return;
+         refButton({142, 588, 240, 50}, "Schließen", Action::Cancel, 0, 0);
+         if (info.asset && download_.busy() && activeDownload_ == supportTopic_)
+             refButton({845, 588, 292, 50}, "Download abbrechen", Action::SupportCancel, 0, 1);
+-        else if (info.asset && !download_.busy())
+-            refButton({845, 588, 292, 50}, "ZIP herunterladen", Action::SupportDownload, 0, 1);
++        else if (info.asset && !download_.busy()) {
++            refButton({459, 588, 240, 50}, "Nur ZIP laden", Action::SupportDownload, 0, 1);
++            refButton({772, 588, 365, 50}, "Herunterladen & installieren", Action::SupportInstallPreview, 0, 2);
++        }
+     }
+ 
+     void modal() {
+@@ -2259,6 +2353,7 @@ private:
+         if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+         if (overlay_ == Overlay::ClockOverride) { clockDialog(); return; }
+         if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
++        if (overlay_ == Overlay::SupportInstallConfirm) { supportInstallConfirmDialog(); return; }
+         if (overlay_ == Overlay::Quick) {
+             const float progress = flow::smooth(quickProgress_);
+             const int x = 1280 - static_cast<int>(545 * progress);
+@@ -2451,6 +2546,15 @@ private:
+     }
+ 
+     void closeOverlay() {
++        if (overlay_ == Overlay::SupportInstallConfirm) {
++            showOverlay(Overlay::SupportLinks);
++            controlCount_ = 0;
++            return;
++        }
++        if (overlay_ == Overlay::SupportLinks) {
++            if (moduleInstaller_.busy()) return;
++            if (installAfterDownload_) cancelSupportDownload();
++        }
+         if (glassDialogOpen()) {
+             if (overlay_ == Overlay::Users) clearProfiles();
+             overlay_ = Overlay::None;
+@@ -2614,9 +2718,11 @@ private:
+             case Action::ClockApply: applyClockDialog(); break;
+             case Action::FanRefresh: sampledPerformancePane_ = -1; metricsReady_ = false; break;
+             case Action::SupportHelp: openSupportLinks(item.parameter); break;
+-            case Action::SupportDownload: startSupportDownload(); break;
++            case Action::SupportDownload: startSupportDownload(false); break;
++            case Action::SupportInstallPreview: openSupportInstallPreview(); break;
++            case Action::SupportInstallStart: startSupportDownload(true); break;
+             case Action::SupportCancel:
+-                if (overlay_ == Overlay::SupportLinks && activeDownload_ == supportTopic_) download_.cancel();
++                if (overlay_ == Overlay::SupportLinks && activeDownload_ == supportTopic_) cancelSupportDownload();
+                 break;
+             case Action::Cancel: closeOverlay(); break;
+             case Action::Quit:

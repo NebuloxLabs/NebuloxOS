@@ -1,0 +1,133 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -2706,7 +2706,7 @@
+             refButton({x, 443, 352, 56}, *wifiEnabled ? "WLAN ausschalten" : "WLAN einschalten",
+                       Action::WifiToggle, 4, 1);
+         refButton({x + 367, 443, 430, 56}, "WLAN-Netzwerke", Action::WifiProfiles, 4, 2);
+-        const char* hint = "Gespeicherte WLANs anzeigen und verbinden.";
++        const char* hint = "WLAN-Netzwerke suchen und gespeicherte Profile verbinden.";
+         if (state.canSetWifi && wifiEnabled && !*wifiEnabled) hint = "Schalte WLAN ein, um nach Netzwerken zu suchen.";
+         else if (!state.ipv4.empty() && state.connection != Connection::Wifi && state.connection != Connection::Ethernet)
+             hint = "IPv4 ist vorhanden. DNS separat im Network Shield prüfen.";
+@@ -2721,10 +2721,12 @@
+ 
+     #include "network_shield_panel.inc"
+     #include "wifi_autoconnect_panel.inc"
++    #include "wifi_scan_panel.inc"
+ 
+     void updateNetworkSettings() {
+         pollShield();
+         updateWifiConnection();
++        pollWifiScan();
+         if (!networkSettingsOpen()) {
+             networkSampleReady_ = false;
+             return;
+@@ -2755,23 +2757,23 @@
+ 
+     void reloadWifiProfiles() {
+         wifiProfilesResult_ = network_settings::savedWifiProfiles(wifiProfiles_);
+-        wifiProfilePage_ = std::clamp(wifiProfilePage_, 0, wifiLastProfilePage());
++        rebuildWifiRows();
+     }
+ 
+     static constexpr int WifiProfilesPerPage = 5;
+ 
+     int wifiLastProfilePage() const {
+-        return wifiProfiles_.empty() ? 0 : (static_cast<int>(wifiProfiles_.size()) - 1) / WifiProfilesPerPage;
++        return wifiRows_.empty() ? 0 : (static_cast<int>(wifiRows_.size()) - 1) / WifiProfilesPerPage;
+     }
+ 
+     void showWifiProfiles() {
+         if (!networkSettingsOpen()) return;
+         wifiProfilePage_ = 0;
+         wifiProfileStatus_.clear();
+-        reloadWifiProfiles();
+         showGlassDialog(Overlay::WifiProfiles);
+-        row_ = wifiProfiles_.empty() ? 6 : 0;
+-        column_ = wifiProfiles_.empty() ? 2 : 1;
++        startWifiScan();
++        row_ = wifiRows_.empty() ? 6 : 0;
++        column_ = 1;
+     }
+ 
+     void connectWifiProfile(int index) {
+@@ -2852,19 +2854,17 @@
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 180});
+         ui_.panel({170, 72, 940, 578});
+         ui_.label("WLAN-Netzwerke", 204, 103, 34, White, 872);
+-        ui_.label("Gespeicherte Verbindungen", 204, 156, 20, Muted, 690);
++        ui_.label(wifiScanStatus_.empty() ? "Gespeicherte und gefundene WLANs" : wifiScanStatus_,
++                  204, 156, 18, Muted, 760);
+         if (wifiLastProfilePage() > 0)
+             ui_.label(std::to_string(wifiProfilePage_ + 1) + " / " + std::to_string(wifiLastProfilePage() + 1),
+                       982, 156, 20, Muted, 90);
+-        if (wifiProfiles_.empty())
++        if (wifiRows_.empty() && !wifiScanStart_)
+             ui_.label(R_FAILED(wifiProfilesResult_) ? "WLAN-Profile sind derzeit nicht verfügbar." :
+                       "Keine gespeicherten WLAN-Verbindungen.", 204, 233, 21, Muted, 872);
+         const int start = wifiProfilePage_ * WifiProfilesPerPage;
+-        for (int i = 0; i < WifiProfilesPerPage && start + i < static_cast<int>(wifiProfiles_.size()); ++i) {
+-            const auto& profile = wifiProfiles_[start + i];
+-            const std::string label = profile.connected ? profile.name + "  ·  Verbunden" : profile.name;
+-            refButton({204, 191 + i * 59, 872, 52}, label.c_str(), Action::WifiProfileSelect, i, 1, 10, start + i);
+-        }
++        for (int i = 0; i < WifiProfilesPerPage && start + i < static_cast<int>(wifiRows_.size()); ++i)
++            drawWifiRow(wifiRows_[static_cast<size_t>(start + i)], i, start + i);
+         if (!wifiProfileStatus_.empty()) ui_.label(wifiProfileStatus_, 204, 493, 18, Muted, 872);
+         if (wifiLastProfilePage() > 0) {
+             if (wifiProfilePage_ > 0)
+@@ -2873,8 +2873,8 @@
+                 refButton({293, 526, 82, 40}, "›", Action::WifiProfilePage, 5, 1, -1, 1);
+         }
+         refButton({204, 582, 179, 45}, "Zurück", Action::Cancel, 6, 0);
+-        refButton({397, 582, 242, 45}, "Liste aktualisieren", Action::WifiProfileRefresh, 6, 1);
+-        refButton({653, 582, 423, 45}, "Neue Netze suchen · Nintendo", Action::WifiSetup, 6, 2);
++        refButton({397, 582, 242, 45}, "Erneut suchen", Action::WifiProfileRefresh, 6, 1);
++        refButton({653, 582, 423, 45}, "WLAN einrichten · Nintendo", Action::WifiSetup, 6, 2);
+     }
+ 
+     void openWifiSetup() {
+@@ -2888,6 +2888,7 @@
+             notice("Schalte WLAN ein, um Netze zu suchen.");
+             return;
+         }
++        stopWifiScan();
+         stopWifiConnection();
+         wifiProfileStatus_.clear();
+         finishDashboardRecording();
+@@ -2899,8 +2900,8 @@
+         if (!networkState_.ipv4.empty() && networkState_.connection != network_settings::Connection::Wifi &&
+             networkState_.connection != network_settings::Connection::Ethernet)
+             wifiProfileStatus_ = "IPv4 vorhanden · Systemtest offen.";
+-        reloadWifiProfiles();
+         wifiLifecycleChanged();
++        startWifiScan();
+         if (R_FAILED(result))
+             showActionFailure("Nintendo-WLAN-Dialog öffnen", result);
+     }
+@@ -5242,6 +5243,7 @@
+             overlay_ = Overlay::None;
+         } else {
+             if (overlay_ == Overlay::Users) clearProfiles();
++            if (overlay_ == Overlay::WifiProfiles) stopWifiScan();
+             if (overlay_ == Overlay::WifiProfiles && wifiManualTarget_) {
+                 stopWifiConnection();
+                 wifiAutoAttempt_ = SDL_GetTicks();
+@@ -5589,14 +5591,14 @@
+                 break;
+             case Action::ShieldBackup: runShield(network_shield::Action::Backup); break;
+             case Action::ShieldRestore: shieldCommand(item.parameter); break;
+-            case Action::WifiProfileSelect: connectWifiProfile(item.parameter); break;
++            case Action::WifiProfileSelect: selectWifiRow(item.parameter); break;
+             case Action::WifiProfilePage:
+                 wifiProfilePage_ = std::clamp(wifiProfilePage_ + item.parameter, 0, wifiLastProfilePage());
+                 row_ = 0;
+                 column_ = 1;
+                 controlCount_ = 0;
+                 break;
+-            case Action::WifiProfileRefresh: reloadWifiProfiles(); break;
++            case Action::WifiProfileRefresh: startWifiScan(); break;
+             case Action::WifiSetup: openWifiSetup(); break;
+             case Action::ParentalCommand: parentalCommand(item.parameter); break;
+             case Action::SaveSelect: selectSave(item.parameter); break;

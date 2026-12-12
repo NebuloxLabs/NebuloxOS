@@ -1,0 +1,66 @@
+diff --git a/source/cover_case.hpp b/source/cover_case.hpp
+index 14f090c..6969288 100644
+--- a/source/cover_case.hpp
++++ b/source/cover_case.hpp
+@@ -48,8 +48,6 @@ inline Print fitPrint(int width, int height) {
+     const float scale = std::min(AreaWidth / std::max(1, width), AreaHeight / std::max(1, height));
+     const float artWidth = std::max(1, width) * scale;
+     const float artHeight = std::max(1, height) * scale;
+-    // Align square icons close to the existing detail art without stretching the source.
+-    const float centerY = std::min(17.0f, (AreaHeight - artHeight) / 2);
+-    return {artWidth / 2, -centerY - artHeight / 2, -centerY + artHeight / 2};
++    return {artWidth / 2, -artHeight / 2, artHeight / 2};
+ }
+ } // namespace home_case
+\ No newline at end of file
+diff --git a/source/coverflow.cpp b/source/coverflow.cpp
+index c5d82fb..2140852 100644
+--- a/source/coverflow.cpp
++++ b/source/coverflow.cpp
+@@ -135,16 +135,14 @@ SDL_Color mix(SDL_Color from, SDL_Color to, float amount) {
+ void printOnCase(SDL_Renderer* renderer, const flow::CasePose& pose, SDL_Texture* texture,
+                  const home_case::Print& print, SDL_Color tint, int strips, bool reflection) {
+     constexpr int MaxStrips = 8;
+-    constexpr int MaxRows = 4;
+-    std::array<SDL_Vertex, MaxRows * (MaxStrips + 1)> vertices{};
+-    std::array<int, 6 * (MaxRows - 1) * MaxStrips> indices{};
+-    const int rows = reflection ? 2 : MaxRows;
++    std::array<SDL_Vertex, 2 * (MaxStrips + 1)> vertices{};
++    std::array<int, 6 * MaxStrips> indices{};
+     for (int column = 0; column <= strips; ++column) {
+         const float u = static_cast<float>(column) / strips;
+         const float x = std::lerp(-print.halfWidth, print.halfWidth, u);
+         const auto upper = pose.project(x, print.top, home_case::Front);
+         const auto lower = pose.project(x, print.bottom, home_case::Front);
+-        const int i = column * rows;
++        const int i = 2 * column;
+         if (reflection) {
+             const auto edge = pose.project(x, home_case::HalfHeight, home_case::Front);
+             const auto center = pose.project(0, home_case::HalfHeight, home_case::Front);
+@@ -154,20 +152,15 @@ void printOnCase(SDL_Renderer* renderer, const flow::CasePose& pose, SDL_Texture
+             vertices[i] = vertex({std::lerp(lower.x, upper.x, .28f), floor + length}, rgba(tint, 0), u, 0);
+             vertices[i + 1] = vertex({lower.x, floor}, rgba(tint, lateralFade), u, 1);
+         } else {
+-            // Feather the print into the sleeve with edge color. The artwork itself keeps both UV axes intact.
+-            vertices[i] = vertex(pose.project(x, -home_case::HalfHeight + 4, home_case::Front), rgba(tint, 0), u, 0);
+-            vertices[i + 1] = vertex(upper, tint, u, 0);
+-            vertices[i + 2] = vertex(lower, tint, u, 1);
+-            vertices[i + 3] = vertex(pose.project(x, home_case::HalfHeight - 4, home_case::Front), rgba(tint, 0), u, 1);
++            // The sleeve outside the print uses the case material, with no sampled artwork.
++            vertices[i] = vertex(upper, tint, u, 0);
++            vertices[i + 1] = vertex(lower, tint, u, 1);
+         }
+         if (column == strips) continue;
+-        for (int row = 0; row < rows - 1; ++row) {
+-            const int j = i + row;
+-            const int quad[]{j, j + rows, j + rows + 1, j, j + rows + 1, j + 1};
+-            std::copy_n(quad, 6, indices.data() + 6 * (column * (rows - 1) + row));
+-        }
++        const int quad[]{i, i + 2, i + 3, i, i + 3, i + 1};
++        std::copy_n(quad, 6, indices.data() + 6 * column);
+     }
+-    SDL_RenderGeometry(renderer, texture, vertices.data(), rows * (strips + 1), indices.data(), 6 * (rows - 1) * strips);
++    SDL_RenderGeometry(renderer, texture, vertices.data(), 2 * (strips + 1), indices.data(), 6 * strips);
+ }
+ 
+ void glazeCase(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::Outline& outline,

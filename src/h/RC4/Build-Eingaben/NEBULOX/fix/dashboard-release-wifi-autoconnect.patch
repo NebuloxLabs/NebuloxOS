@@ -1,0 +1,165 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -2720,10 +2720,11 @@
+     }
+ 
+     #include "network_shield_panel.inc"
++    #include "wifi_autoconnect_panel.inc"
+ 
+     void updateNetworkSettings() {
+         pollShield();
+-        if (overlay_ == Overlay::WifiProfiles) pollWifiProfile();
++        updateWifiConnection();
+         if (!networkSettingsOpen()) {
+             networkSampleReady_ = false;
+             return;
+@@ -2746,10 +2747,9 @@
+         if (!networkSettingsOpen() || !networkState_.wifiEnabled) return;
+         invalidateShield();
+         const bool enabled = !*networkState_.wifiEnabled;
+-        if (!enabled) wifiConnection_.stop();
++        if (!enabled) stopWifiConnection();
+         const auto result = network_settings::setWifiEnabled(enabled);
+-        networkSampleReady_ = false;
+-        metricsReady_ = false;
++        wifiLifecycleChanged();
+         if (R_FAILED(result)) showActionFailure("WLAN umschalten", result);
+     }
+ 
+@@ -2786,19 +2786,22 @@
+             (networkState_.connection == network_settings::Connection::Wifi ||
+              wifiConnection_.matchesActive(profile.id, networkState_.ipv4))) {
+             wifiProfileStatus_ = "Mit " + profile.name + " verbunden.";
++            rememberWifiProfile(profile.id);
+             return;
+         }
+         if (networkState_.wifiEnabled == false) {
+             wifiProfileStatus_ = "Schalte WLAN zuerst in den Netzwerkeinstellungen ein.";
+             return;
+         }
+-        wifiConnectStart_.reset();
++        stopWifiConnection();
++        wifiAutoAttempt_ = SDL_GetTicks();
+         const auto rc = wifiConnection_.start(profile.id);
+         if (R_FAILED(rc)) {
+             wifiProfileStatus_ = "Verbindung konnte nicht gestartet werden.";
+             showActionFailure("WLAN-Verbindung", rc);
+             return;
+         }
++        wifiManualTarget_ = profile.id;
+         wifiConnectStart_ = wifiConnectPoll_ = SDL_GetTicks();
+         wifiProfileStatus_ = "Verbindet mit " + profile.name + " …";
+     }
+@@ -2820,21 +2823,29 @@
+         const bool expired = now - *wifiConnectStart_ >= 15'000;
+         if (!connected && !expired && R_SUCCEEDED(rc)) return;
+         wifiConnectStart_.reset();
++        const auto manual = wifiManualTarget_;
++        wifiManualTarget_.reset();
+         networkState_ = network_settings::read();
+-        logWifiResult(expired && !connected ? "wifi-profile-timeout" : "wifi-profile-result", rc, networkState_);
++        connected = connected && !networkState_.ipv4.empty();
++        const auto phase = manual ? (expired && !connected ? "wifi-profile-timeout" : "wifi-profile-result") :
++                                   (expired && !connected ? "wifi-auto-timeout" : "wifi-auto-result");
++        logWifiResult(phase, rc, networkState_);
+         if (connected) {
+             invalidateShield();
++            if (manual) rememberWifiProfile(*manual);
+             wifiProfileStatus_ = networkState_.connection == network_settings::Connection::Wifi ?
+                 "WLAN verbunden." : "WLAN verbunden · IPv4 verfügbar. Internetzugriff wird beim Abruf geprüft.";
+         } else {
+             wifiConnection_.stop();
+-            wifiProfileStatus_ = !networkState_.ipv4.empty() ? "IPv4 vorhanden · Systemtest offen." :
+-                                 expired ? "Zeitüberschreitung beim Verbinden." : "WLAN-Verbindung fehlgeschlagen.";
+-            if (R_FAILED(rc)) showActionFailure("WLAN-Verbindung", rc);
+-        }
+-        networkSampleReady_ = false;
+-        reloadWifiProfiles();
+-        metricsReady_ = false;
++            wifiAutoAttempt_ = now;
++            if (manual) {
++                wifiProfileStatus_ = !networkState_.ipv4.empty() ? "IPv4 vorhanden · Systemtest offen." :
++                                     expired ? "Zeitüberschreitung beim Verbinden." : "WLAN-Verbindung fehlgeschlagen.";
++                if (R_FAILED(rc)) showActionFailure("WLAN-Verbindung", rc);
++            }
++        }
++        if (overlay_ == Overlay::WifiProfiles) reloadWifiProfiles();
++        networkSampleReady_ = metricsReady_ = false;
+     }
+ 
+     void wifiProfilesDialog() {
+@@ -2877,8 +2888,7 @@
+             notice("Schalte WLAN ein, um Netze zu suchen.");
+             return;
+         }
+-        wifiConnection_.stop();
+-        wifiConnectStart_.reset();
++        stopWifiConnection();
+         wifiProfileStatus_.clear();
+         finishDashboardRecording();
+         native_home::logLifecycle("wifi-setup-begin");
+@@ -2890,8 +2900,7 @@
+             networkState_.connection != network_settings::Connection::Ethernet)
+             wifiProfileStatus_ = "IPv4 vorhanden · Systemtest offen.";
+         reloadWifiProfiles();
+-        networkSampleReady_ = false;
+-        metricsReady_ = false;
++        wifiLifecycleChanged();
+         if (R_FAILED(result))
+             showActionFailure("Nintendo-WLAN-Dialog öffnen", result);
+     }
+@@ -5233,9 +5242,9 @@
+             overlay_ = Overlay::None;
+         } else {
+             if (overlay_ == Overlay::Users) clearProfiles();
+-            if (overlay_ == Overlay::WifiProfiles && wifiConnectStart_) {
+-                wifiConnection_.stop();
+-                wifiConnectStart_.reset();
++            if (overlay_ == Overlay::WifiProfiles && wifiManualTarget_) {
++                stopWifiConnection();
++                wifiAutoAttempt_ = SDL_GetTicks();
+             }
+             row_ = dialogPreviousRow_;
+             column_ = dialogPreviousColumn_;
+diff --git a/source/premium_data.hpp b/source/premium_data.hpp
+--- a/source/premium_data.hpp
++++ b/source/premium_data.hpp
+@@ -32,6 +32,7 @@
+     int musicVolume = 30;
+     std::string musicTrack{};
+     std::string releaseRepo{};
++    std::string wifiProfile{};
+ };
+ 
+ Preferences loadPreferences();
+diff --git a/source/premium_data.cpp b/source/premium_data.cpp
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -142,6 +142,12 @@
+                     if (repoLine.starts_with("REPO1 ") && support_download::validRepository(repoLine.substr(6)))
+                         settings.releaseRepo = repoLine.substr(6);
+                 }
++                if (fgets(path, sizeof(path), file.get())) {
++                    const std::string wifiLine(path, strcspn(path, "\r\n"));
++                    if (wifiLine.starts_with("WIFI1 ") && wifiLine.size() == 38 &&
++                        wifiLine.find_first_not_of("0123456789abcdef", 6) == std::string::npos)
++                        settings.wifiProfile = wifiLine.substr(6);
++                }
+             }
+         }
+     }
+@@ -153,11 +159,11 @@
+     if (!nebulox::sd::ensureDirectory(paths.config)) return false;
+     FILE* file = fopen(paths.settingsPending, "w");
+     if (!file) return false;
+-    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\nMUSIC1 %d %d\n%s\nREPO1 %s\n",
++    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\nMUSIC1 %d %d\n%s\nREPO1 %s\nWIFI1 %s\n",
+         s.theme, s.motion, s.reflections, s.analog, s.customBackground, s.transparency, s.intensity, s.rounding,
+         s.shadows, s.quickKey, s.backgroundPath.c_str(), s.glassEffects, s.coverSweep, s.shortcutPulse, s.effectLevel,
+         static_cast<int>(s.language), s.musicEnabled, s.musicVolume, s.musicTrack.c_str(),
+-        s.releaseRepo.c_str()) > 0;
++        s.releaseRepo.c_str(), s.wifiProfile.c_str()) > 0;
+     const bool closed = fclose(file) == 0;
+     if (!wrote || !closed) return false;
+     if (rename(paths.settingsPending, paths.settings) == 0) return true;

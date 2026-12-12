@@ -1,0 +1,374 @@
+diff --git a/source/coverflow.cpp b/source/coverflow.cpp
+index 5f28a4e..15e7e81 100644
+--- a/source/coverflow.cpp
++++ b/source/coverflow.cpp
+@@ -199,8 +199,10 @@ SDL_Rect Coverflow::stage() const {
+ }
+ 
+ flow::CasePose Coverflow::pose(float offset, float lift, float dock, float slide) const {
+-    if (theme_->original()) return flow::CasePose(offset, lift, dock, slide);
+-    return flow::CasePose(theme_->layout.camera, offset, lift, dock, slide);
++    auto projected = theme_->original() ? flow::CasePose(offset, lift, dock, slide) :
++                     flow::CasePose(theme_->layout.camera, offset, lift, dock, slide);
++    if (homeScale_ != 1) projected.scale(std::lerp(homeScale_, 1.0f, lift));
++    return projected;
+ }
+ 
+ void Coverflow::update(Library& library, int selected, float seconds) {
+@@ -277,10 +279,10 @@ flow::Quad Coverflow::drawCase(const flow::CasePose& pose, const Title* title, f
+     if (shadows_ > 0)
+         shade(bottom.x, floorY + 4, screenWidth * .73f, 23,
+               rgba({1, 4, 10, 132}, opacity * shadows_ * (.55f + .45f * sharpness)));
+-    if (texture && floor > 0 && reflections_ && (!reduced || sharpness > .82f)) {
++    if (texture && floor > 0 && reflections_ && homeReflections_ > 0 && (!reduced || sharpness > .82f)) {
+         auto tint = mix(shine, SDL_Color{184, 194, 210, 255}, .70f);
+         tint.a = glass::byte(46 * (.22f + .78f * sharpness));
+-        printOnCase(renderer_, pose, texture, print, rgba(tint, opacity * floor), 3, true, floorY);
++        printOnCase(renderer_, pose, texture, print, rgba(tint, opacity * floor * homeReflections_), 3, true, floorY);
+     }
+ 
+     shell(renderer_, pose, outline, opacity, &palette);
+diff --git a/source/coverflow.hpp b/source/coverflow.hpp
+index e8a9869..bfc3d5c 100644
+--- a/source/coverflow.hpp
++++ b/source/coverflow.hpp
+@@ -27,6 +27,7 @@ public:
+     SDL_Rect stage() const;
+     bool reduced() const { return budget_.reduced(); }
+     void setStyle(bool reflections, int rounding, int shadows, int pace);
++    void setHomeProfile(float scale, float reflections) { homeScale_ = scale; homeReflections_ = reflections; }
+     void update(Library& library, int selected, float seconds);
+     void background(const Title* selected, float seconds);
+     CoverHits draw(const Library& library, bool focused, int selected, polish::Light sweep, float strength) const;
+@@ -42,6 +43,7 @@ private:
+     int rounding_ = 12;
+     float shadows_ = 1;
+     float pace_ = 1;
++    float homeScale_ = 1, homeReflections_ = 1;
+ 
+     const themes::Spec* theme_ = &themes::Catalog.front();
+     flow::CasePose pose(float offset, float lift = 0, float dock = 0, float slide = 0) const;
+diff --git a/source/flow_motion.hpp b/source/flow_motion.hpp
+index 6884242..916808f 100644
+--- a/source/flow_motion.hpp
++++ b/source/flow_motion.hpp
+@@ -58,6 +58,7 @@ public:
+         cosine_ = std::cos(angle);
+     }
+ 
++    void scale(float factor) { zoom_ *= factor; }
+     float floor() const { return floorY_; }
+ 
+     Point project(float x, float y, float z) const {
+diff --git a/source/main.cpp b/source/main.cpp
+index 479ebd7..86442b0 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1,4 +1,13 @@
+ #include "sd_paths.hpp"
++#include "expansion_stats.hpp"
++#include "expansion_collections.hpp"
++#include "expansion_files.hpp"
++#include "expansion_wallpaper.hpp"
++#include "expansion_profiles.hpp"
++#include "expansion_backup.hpp"
++#include "expansion_health.hpp"
++#include "expansion_rescue.hpp"
++#include "expansion_task.hpp"
+ #include "graphics.hpp"
+ #include "game_favorites.hpp"
+ #include "game_card_library.hpp"
+@@ -54,7 +63,7 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+-enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites };
++enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+ enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+@@ -65,7 +74,12 @@ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overvi
+                     WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+                     StorageOpen, StorageFilter, StorageSort, StorageScope, StorageSearch, StorageRefresh,
+                     StorageSelect, StoragePage, StorageRemove, StorageConfirm,
+-                    Favorites, FavoriteGame, FavoritePage, ToggleFavorite };
++                    Favorites, FavoriteGame, FavoritePage, ToggleFavorite,
++                    ExpansionStats, ExpansionProfile, ExpansionStatsSort, ExpansionStatsRefresh, ExpansionStatsPage,
++                    ExpansionCollections, ExpansionCollectionSelect, ExpansionCollectionGame,
++                    ExpansionCollectionPage, ExpansionCollectionGamesPage, ExpansionCollectionCommand,
++                    ExpansionWallpaper, ExpansionWallpaperTheme, ExpansionWallpaperFile, ExpansionWallpaperCommand,
++                    ExpansionDisplay, ExpansionDisplayProfile, ExpansionBackupCommand, ExpansionHealthCommand, ExpansionRescueCommand, ExpansionTool };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -198,6 +212,7 @@ public:
+             if (firstHomeFrame) {
+                 native_home::logLifecycle("first-home-frame-ready");
+                 native_home::logMemory("first-home-frame");
++                rescueSaveSettings_ = !native_home::returningFromGame();
+                 firstHomeFrame = false;
+             }
+             if (pendingGameHandoff_) {
+@@ -208,6 +223,7 @@ public:
+                     launch();
+                 }
+             } else control(pressed);
++            expansionTask_.poll();
+             pollManagement();
+             pollSupportInstallation();
+         }
+@@ -216,6 +232,7 @@ public:
+     }
+ 
+ private:
++#include "expansion_panel.inc"
+     bool prepareHome() {
+         if (!background_) {
+             native_home::logLifecycle("background-begin");
+@@ -2605,9 +2622,11 @@ private:
+ 
+     void sidebar(std::span<const char* const> names, int selected, SDL_Rect bounds, std::span<const int> icons) {
+         ui_.panel(bounds);
++        const int step = names.size() > 8 ? (bounds.h - 20) / static_cast<int>(names.size()) : 67;
+         for (size_t i = 0; i < names.size(); ++i) {
+-            const SDL_Rect item{bounds.x + 13, bounds.y + 12 + static_cast<int>(i) * 67, bounds.w - 26, 57};
+-            refButton(item, names[i], Action::Pane, static_cast<int>(i) + 1, 0,
++            const SDL_Rect item{bounds.x + 13, bounds.y + 12 + static_cast<int>(i) * step, bounds.w - 26, step - 10};
++            const auto action = page_ == Page::System && i >= 8 ? Action::ExpansionTool : Action::Pane;
++            refButton(item, names[i], action, static_cast<int>(i) + 1, 0,
+                       icons[i], static_cast<int>(i), selected == static_cast<int>(i));
+         }
+     }
+@@ -3618,9 +3637,9 @@ private:
+ 
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+-            "Controller Center", "Akku-Informationen", "Homebrew", "Systeminformationen"};
++            "Controller Center", "Akku-Informationen", "Homebrew", "Systeminformationen", "Gaming Statistics", "Backup Center", "System Health", "Rescue Mode"};
+         viewTitle("Systemtools");
+-        constexpr int icons[]{7, 13, 4, 6, 1, 15, 2, 5};
++        constexpr int icons[]{7, 13, 4, 6, 1, 15, 2, 5, 7, 6, 7, 5};
+         sidebar(panes, systemPane_, {38, 84, 385, 566}, icons);
+         const int x = SystemToolsContentX;
+         auto hz = [](std::uint32_t value) {
+@@ -3790,6 +3809,8 @@ private:
+             row(4, "Transparenz", std::to_string(preferences_.transparency) + " %", 5);
+             row(5, "Hintergrundbild auswählen", "Datei auswählen", 2);
+             row(6, "Cover-Glanzreflexionen", state(preferences_.reflections), 7);
++            refButton({x + 426, 505, 378, 37}, "Theme- und Hintergrundgalerie", Action::ExpansionWallpaper, 7, 4);
++            refButton({x + 426, 544, 378, 37}, "Handheld- und TV-Profile", Action::ExpansionDisplay, 8, 4);
+             row(0, "Premium-Glass-Effekte", state(preferences_.glassEffects), 12, true);
+             row(1, "Animierter Lichtstreifen", state(preferences_.coverSweep), 13, true);
+             row(2, "Glass-Leisten-Lichtimpuls", state(preferences_.shortcutPulse), 14, true);
+@@ -4099,7 +4120,7 @@ private:
+ 
+     void applyPreferences() {
+         ui_.setLanguage(preferences_.language);
+-        ui_.setGlass(preferences_.transparency, preferences_.glassEffects);
++        applyProfileRender();
+         coverflow_.setStyle(preferences_.reflections, preferences_.rounding, preferences_.shadows, preferences_.intensity);
+     }
+ 
+@@ -4782,9 +4803,10 @@ private:
+         if (active != end)
+             key = polish::MenuFocus{static_cast<int>(page_), static_cast<int>(overlay_), active->row,
+                                    active->column, static_cast<int>(active->action), active->parameter};
+-        const auto light = menuSweep_.update(key, seconds, enabled);
++        const float animation = page_ == Page::Detail ? 1.f : profileAnimation();
++        const auto light = menuSweep_.update(key, seconds, enabled && animation > 0);
+         if (key && light.opacity > 0)
+-            ui_.panelSweep(active->box, light, polish::intensity(preferences_.effectLevel));
++            ui_.panelSweep(active->box, light, animation * polish::intensity(preferences_.effectLevel));
+     }
+ 
+     void drawDashboard(float seconds) {
+@@ -4799,7 +4821,7 @@ private:
+             launchSelectedHomebrew();
+         }
+         switch (themes_.poll(ui_)) {
+-            case themes::Engine::Result::Applied: syncTheme(); break;
++            case themes::Engine::Result::Applied: syncTheme(); rescueSaveTheme_ = true; break;
+             case themes::Engine::Result::Fallback:
+                 syncTheme();
+                 notice("Theme konnte nicht geladen werden. Blue Original ist aktiv.");
+@@ -4810,6 +4832,9 @@ private:
+                 break;
+             default: break;
+         }
++        refreshThemeWallpaper();
++        updateProfile();
++        checkpointRescue();
+         pollVideo();
+         updateMetrics();
+         updatePerformance();
+@@ -4833,14 +4858,20 @@ private:
+         controlCount_ = 0;
+         coverHits_ = {};
+         ui_.begin();
+-        const int drift = preferences_.motion ? static_cast<int>(5.0f * std::sin(SDL_GetTicks() * 0.00045f)) : 0;
+-        const bool usingCustom = preferences_.customBackground && customBackground_;
++        const float animation = profileAnimation();
++        const int drift = preferences_.motion ? static_cast<int>(5.0f * animation * std::sin(SDL_GetTicks() * 0.00045f)) : 0;
++        const bool usingGallery = wallpaperThemeLoaded_ == static_cast<int>(themes_.active().id) && activeWallpaper_;
++        const bool stockWallpaper = wallpaperThemeLoaded_ == static_cast<int>(themes_.active().id) && wallpaperDefault_;
++        const bool usingCustom = !stockWallpaper && preferences_.customBackground && customBackground_;
+         const SDL_Rect backgroundBox{-5 + drift, 0, Width + 10, Height};
+-        if (!usingCustom && !themes_.active().original()) {
++        if (usingGallery) {
++            ui_.useThemeBackdrop(seconds, wallpaperBackdrop_.get(), backgroundBox);
++            ui_.texture(activeWallpaper_.get(), backgroundBox);
++        } else if (!usingCustom && !themes_.active().original()) {
+             ui_.useThemeBackdrop(seconds, themes_.backdrop(), backgroundBox);
+             ui_.texture(themes_.image(), backgroundBox);
+-            if (themes_.active().id == themes::Id::Aurora && preferences_.motion && !coverflow_.reduced()) {
+-                themeTime_ = std::fmod(themeTime_ + std::clamp(seconds, 0.0f, 0.1f), 628.0f);
++            if (themes_.active().id == themes::Id::Aurora && preferences_.motion && animation > 0 && !coverflow_.reduced()) {
++                themeTime_ = std::fmod(themeTime_ + animation * std::clamp(seconds, 0.0f, 0.1f), 628.0f);
+                 themes::drawAuroraLight(renderer_, themeTime_);
+             }
+         } else if (usingCustom) {
+@@ -4868,7 +4899,7 @@ private:
+         const bool homeActive = page_ == Page::Home && overlay_ == Overlay::None;
+         const bool homeHasSelection = homeActive && selected_ >= 0 && selected_ < library_->count();
+         selectionLights_.update(homeHasSelection ? library_->idAt(selected_) : 0, homeHasSelection && coverFocused(),
+-                                seconds, preferences_.coverSweep, preferences_.shortcutPulse, themes_.active().layout.sweepSeconds);
++                                seconds, preferences_.coverSweep && animation > 0, preferences_.shortcutPulse && animation > 0, themes_.active().layout.sweepSeconds);
+         if (page_ != Page::Apps || overlay_ != Overlay::None) appNameFocus_.reset();
+         if (page_ == Page::Detail) viewTitle("Spieldetails");
+         if (page_ == Page::Cheats && !reportPending_ && restoredCheatFocus_) {
+@@ -4878,8 +4909,9 @@ private:
+         }
+         switch (page_) {
+             case Page::Home: home(); break;
+-            case Page::Favorites: favoritesView(); break;
+-            case Page::Detail: detail(); break;
++            case Page::Favorites: favoritesView(); expansionFavoritesControls(); break;
++            case Page::Detail: detail(); expansionDetailControls(); break;
++            case Page::Expansion: expansionView(); break;
+             case Page::System: systemView(); break;
+             case Page::Storage: storageView(); break;
+             case Page::Design: settingsView(); break;
+@@ -4987,6 +5019,7 @@ private:
+     }
+ 
+     void goHome() {
++        if (backupMutation_) return;
+         previousViews_.clear();
+         setPage(Page::Home);
+     }
+@@ -5066,6 +5099,7 @@ private:
+     }
+ 
+     void navigateBack() {
++        if (leaveExpansionSubpage()) return;
+         if (page_ == Page::Detail &&
+             (previousViews_.empty() || previousViews_.back().page != Page::Detail))
+             detailMotion_.close();
+@@ -5073,6 +5107,8 @@ private:
+     }
+ 
+     void setPage(Page page) {
++        if (page_ == Page::Expansion && page != Page::Expansion)
++            statsCanceled_.store(true, std::memory_order_relaxed);
+         if (page_ == Page::Storage && storageRemovalBusy_) return;
+         if (page == Page::Home && storageLibraryDirty_) {
+             auto refreshed = std::make_unique<Library>(renderer_);
+@@ -5185,7 +5221,69 @@ private:
+     }
+ 
+     void execute(const Control& item) {
++        if (backupMutation_) return;
+         switch (item.action) {
++            case Action::ExpansionTool:
++                switch (item.parameter) {
++                    case 8: openStatistics(0); break;
++                    case 9: openBackupCenter(); break;
++                    case 10: openHealthCenter(); break;
++                    case 11: openRescueCenter(); break;
++                }
++                break;
++            case Action::ExpansionRescueCommand: rescueCommand(static_cast<RescueAction>(item.parameter)); break;
++            case Action::ExpansionHealthCommand: healthCommand(static_cast<HealthAction>(item.parameter)); break;
++            case Action::ExpansionBackupCommand:
++                backupCommand(static_cast<BackupAction>(item.parameter / 2048), item.parameter % 2048);
++                break;
++            case Action::ExpansionDisplay: openDisplayProfiles(); break;
++            case Action::ExpansionDisplayProfile: profileCommand(static_cast<ProfileAction>(item.parameter)); break;
++            case Action::ExpansionWallpaper: openWallpaperGallery(); break;
++            case Action::ExpansionWallpaperTheme:
++                galleryTheme_ = item.parameter;
++                wallpaperPreview_.reset();
++                wallpaperPreviewTexture_.reset();
++                break;
++            case Action::ExpansionWallpaperFile: selectWallpaper(item.parameter); break;
++            case Action::ExpansionWallpaperCommand:
++                switch (static_cast<GalleryAction>(item.parameter)) {
++                    case GalleryAction::Previous: if (wallpaperPage_) --wallpaperPage_; break;
++                    case GalleryAction::Next: ++wallpaperPage_; break;
++                    case GalleryAction::Apply: storeWallpaper(false); break;
++                    case GalleryAction::Default: storeWallpaper(true); break;
++                    case GalleryAction::Refresh: listWallpapers(); break;
++                }
++                break;
++            case Action::ExpansionCollections: openCollections(item.parameter != 0); break;
++            case Action::ExpansionCollectionSelect: collectionSelect(item.parameter); break;
++            case Action::ExpansionCollectionGame: collectionGame_ = item.parameter; break;
++            case Action::ExpansionCollectionPage:
++                if (item.parameter > 0) ++collectionPage_;
++                else if (collectionPage_) --collectionPage_;
++                break;
++            case Action::ExpansionCollectionGamesPage:
++                if (item.parameter > 0) ++collectionGamesPage_;
++                else if (collectionGamesPage_) --collectionGamesPage_;
++                collectionGame_ = collectionGamesPage_ * 5;
++                prepareCollectionCovers();
++                break;
++            case Action::ExpansionCollectionCommand: collectionCommand(static_cast<CollectionAction>(item.parameter)); break;
++            case Action::ExpansionStats:
++                if (const auto title = statisticsTarget(item.parameter); title || item.parameter == 0)
++                    openStatistics(title);
++                break;
++            case Action::ExpansionProfile: expansionProfile(); break;
++            case Action::ExpansionStatsSort:
++                statsRecent_ = !statsRecent_;
++                statsListPage_ = 0;
++                expansion::rank(expansionStats_.plays, statsRecent_);
++                prepareStatisticsCovers();
++                break;
++            case Action::ExpansionStatsRefresh: refreshStatistics(); break;
++            case Action::ExpansionStatsPage:
++                statsListPage_ = 1 - statsListPage_;
++                prepareStatisticsCovers();
++                break;
+             case Action::Home: goHome(); break;
+             case Action::System:
+                 if (page_ != Page::System || systemPane_ != item.parameter) {
+@@ -5535,8 +5633,10 @@ private:
+         if (overlay_ == Overlay::Quick) return row >= 0 && row <= 7;
+         if (overlay_ == Overlay::Exit) return row == 0;
+         if (page_ == Page::Home && row >= 1 && row <= 3) return row != 1 || library_->count() > 0;
+-        if (page_ == Page::Detail && section_ == Section::Overview)
++        if (page_ == Page::Detail && section_ == Section::Overview) {
++            if (row == 10) return detailMotion_.ready() && library_->idAt(selected_);
+             return row >= 1 && (row <= FavoritesDetailRow || (row == TitleGalleryRow && !titlePictures_.empty()));
++        }
+         return page_ == Page::Detail ? row == 1 : row == 0 || row == 1;
+     }
+ 
+@@ -5549,6 +5649,7 @@ private:
+             if (row == 3) return 5;
+             return 0;
+         }
++        if (page_ == Page::Detail && section_ == Section::Overview && row == 10) return 1;
+         if (page_ == Page::Detail)
+             return section_ == Section::Overview ? (row == TitleGalleryRow ? std::max(0, static_cast<int>(std::min<size_t>(4, titlePictures_.size())) - 1) : 0) : (reportPageCount() > 1 ? 2 : 0);
+         return page_ == Page::Design ? 1 : 0;
+@@ -5579,6 +5680,8 @@ private:
+         }
+         if (dy) {
+             int next = row_ + dy;
++            if (page_ == Page::Detail && section_ == Section::Overview &&
++                next == TitleGalleryRow && titlePictures_.empty()) next += dy;
+             // The empty home view skips its game tiles and retains the footer action.
+             if (home && next == 1 && library_->count() == 0) next += dy;
+             if (rowExists(next)) {

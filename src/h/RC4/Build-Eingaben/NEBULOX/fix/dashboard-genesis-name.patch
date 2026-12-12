@@ -1,0 +1,11 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -3956,7 +3956,7 @@
+         else if (settingsPane_ == ParentalSettingsPane) parentalView(x);
+         else if (settingsPane_ == SystemInformationSettingsPane) {
+             const auto version = hosversionGet();
+-            infoLine("Version", NEBULOX_RELEASE_VERSION, x, 148, 798);
++            infoLine("Version", NEBULOX_RELEASE_DISPLAY, x, 148, 798);
+             infoLine("Entwicklung", "NebuloxLabs", x, 196, 798);
+             infoLine("Projekt", "NEBULØX OS · Homebrew-Dashboard", x, 244, 798);
+             infoLine("Firmware", std::to_string(HOSVER_MAJOR(version)) + "." +

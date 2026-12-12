@@ -1,0 +1,266 @@
+diff --git a/source/cover_case.hpp b/source/cover_case.hpp
+new file mode 100644
+index 0000000..14f090c
+--- /dev/null
++++ b/source/cover_case.hpp
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include "flow_motion.hpp"
++
++namespace home_case {
++inline constexpr float HalfWidth = 111;
++inline constexpr float HalfHeight = 146;
++inline constexpr float Radius = 6;
++inline constexpr float Front = -12;
++
++// Critically damped motion, integrated analytically so a new input retains velocity.
++class Slide {
++public:
++    void advance(int selected, int count, float seconds) {
++        const auto last = static_cast<float>(std::max(0, count - 1));
++        const auto target = std::clamp(static_cast<float>(selected), 0.0f, last);
++        const float dt = std::clamp(seconds, 0.0f, 0.1f);
++        const float distance = position_ - target;
++        constexpr float Response = 23.0f;
++        const float tangent = velocity_ + Response * distance;
++        const float decay = std::exp(-Response * dt);
++        const float next = target + (distance + tangent * dt) * decay;
++        velocity_ = (velocity_ - Response * tangent * dt) * decay;
++        position_ = std::clamp(next, 0.0f, last);
++        if (position_ != next) velocity_ = 0;
++        if (std::abs(position_ - target) < 0.002f && std::abs(velocity_) < 0.035f) {
++            position_ = target;
++            velocity_ = 0;
++        }
++    }
++    float position() const { return position_; }
++    float velocity() const { return velocity_; }
++
++private:
++    float position_ = 0;
++    float velocity_ = 0;
++};
++
++struct Print {
++    float halfWidth;
++    float top;
++    float bottom;
++};
++
++inline Print fitPrint(int width, int height) {
++    constexpr float AreaWidth = 2 * (HalfWidth - 3);
++    constexpr float AreaHeight = 2 * (HalfHeight - 10);
++    const float scale = std::min(AreaWidth / std::max(1, width), AreaHeight / std::max(1, height));
++    const float artWidth = std::max(1, width) * scale;
++    const float artHeight = std::max(1, height) * scale;
++    // Align square icons close to the existing detail art without stretching the source.
++    const float centerY = std::min(17.0f, (AreaHeight - artHeight) / 2);
++    return {artWidth / 2, -centerY - artHeight / 2, -centerY + artHeight / 2};
++}
++} // namespace home_case
+\ No newline at end of file
+diff --git a/source/coverflow.cpp b/source/coverflow.cpp
+index bbe40dc..b8ebe90 100644
+--- a/source/coverflow.cpp
++++ b/source/coverflow.cpp
+@@ -162,6 +162,68 @@ void sweepCover(SDL_Renderer* renderer, const flow::CasePose& pose, const cover:
+     }
+     if (vertexCount) SDL_RenderGeometry(renderer, nullptr, vertices.data(), vertexCount, indices.data(), indexCount);
+ }
++SDL_Color mix(SDL_Color from, SDL_Color to, float amount) {
++    const auto blend = [amount](Uint8 a, Uint8 b) { return glass::byte(std::lerp(a, b, amount)); };
++    return {blend(from.r, to.r), blend(from.g, to.g), blend(from.b, to.b), blend(from.a, to.a)};
++}
++
++void printOnCase(SDL_Renderer* renderer, const flow::CasePose& pose, SDL_Texture* texture,
++                 const home_case::Print& print, SDL_Color tint, int strips, bool reflection) {
++    constexpr int MaxStrips = 8;
++    constexpr int MaxRows = 4;
++    std::array<SDL_Vertex, MaxRows * (MaxStrips + 1)> vertices{};
++    std::array<int, 6 * (MaxRows - 1) * MaxStrips> indices{};
++    const int rows = reflection ? 2 : MaxRows;
++    for (int column = 0; column <= strips; ++column) {
++        const float u = static_cast<float>(column) / strips;
++        const float x = std::lerp(-print.halfWidth, print.halfWidth, u);
++        const auto upper = pose.project(x, print.top, home_case::Front);
++        const auto lower = pose.project(x, print.bottom, home_case::Front);
++        const int i = column * rows;
++        if (reflection) {
++            const auto edge = pose.project(x, home_case::HalfHeight, home_case::Front);
++            const auto center = pose.project(0, home_case::HalfHeight, home_case::Front);
++            const float floor = pose.floor() + (edge.y - center.y) * .25f;
++            const float length = (lower.y - upper.y) * .22f;
++            const float lateralFade = std::clamp(std::min(u, 1 - u) * 5, .30f, 1.0f);
++            vertices[i] = vertex({std::lerp(lower.x, upper.x, .28f), floor + length}, rgba(tint, 0), u, 0);
++            vertices[i + 1] = vertex({lower.x, floor}, rgba(tint, lateralFade), u, 1);
++        } else {
++            // Feather the print into the sleeve with edge color. The artwork itself keeps both UV axes intact.
++            vertices[i] = vertex(pose.project(x, -home_case::HalfHeight + 4, home_case::Front), rgba(tint, 0), u, 0);
++            vertices[i + 1] = vertex(upper, tint, u, 0);
++            vertices[i + 2] = vertex(lower, tint, u, 1);
++            vertices[i + 3] = vertex(pose.project(x, home_case::HalfHeight - 4, home_case::Front), rgba(tint, 0), u, 1);
++        }
++        if (column == strips) continue;
++        for (int row = 0; row < rows - 1; ++row) {
++            const int j = i + row;
++            const int quad[]{j, j + rows, j + rows + 1, j, j + rows + 1, j + 1};
++            std::copy_n(quad, 6, indices.data() + 6 * (column * (rows - 1) + row));
++        }
++    }
++    SDL_RenderGeometry(renderer, texture, vertices.data(), rows * (strips + 1), indices.data(), 6 * (rows - 1) * strips);
++}
++
++void glazeCase(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::Outline& outline,
++               SDL_Color tint, bool reduced) {
++    const float from = -180;
++    const float to = reduced ? -83 : -43;
++    const auto shape = cover::band(outline, from, to);
++    std::array<SDL_Vertex, cover::Polygon{}.points.size()> vertices{};
++    std::array<int, 3 * (cover::Polygon{}.points.size() - 2)> indices{};
++    for (int i = 0; i < shape.count; ++i) {
++        const auto point = shape.points[i];
++        const auto fade = (to - cover::diagonal(point)) / (to - from);
++        vertices[i] = vertex(pose.project(point.x, point.y, home_case::Front), rgba(tint, fade));
++        if (i >= 2) {
++            indices[(i - 2) * 3 + 1] = i - 1;
++            indices[(i - 2) * 3 + 2] = i;
++        }
++    }
++    if (shape.count >= 3)
++        SDL_RenderGeometry(renderer, nullptr, vertices.data(), shape.count, indices.data(), 3 * (shape.count - 2));
++}
+ } // namespace
+ 
+ Coverflow::Coverflow(SDL_Renderer* renderer) : renderer_(renderer) { updateShape(); }
+@@ -193,7 +255,9 @@ flow::CasePose Coverflow::pose(float offset, float lift, float dock, float slide
+ 
+ void Coverflow::update(Library& library, int selected, float seconds) {
+     budget_.observe(seconds);
+-    position_ = flow::advance(position_, selected, seconds * pace_ * theme_->layout.pace);
++    const float elapsed = seconds * pace_ * theme_->layout.pace;
++    position_ = flow::advance(position_, selected, elapsed);
++    homeSlide_.advance(selected, library.count(), elapsed);
+     const int center = static_cast<int>(std::lround(position_));
+     library.updateVisible(center, selected);
+ }
+@@ -285,22 +349,73 @@ void Coverflow::drawCase(const flow::CasePose& pose, SDL_Texture* cover, float f
+          rgba(rim, opacity * (0.35f + front * 0.65f)));
+ }
+ 
++void Coverflow::drawHomeCase(const flow::CasePose& pose, const Title* title, float sharpness,
++                             float opacity, polish::Light sweep, float strength) const {
++    const auto& palette = theme_->palette;
++    const auto base = uiColor(palette.smoke);
++    const auto metal = uiColor(palette.metal);
++    const auto ambient = title ? title->ambient : metal;
++    const auto ink = mix(metal, ambient, .44f);
++    const auto shine = uiColor(palette.shine);
++    const auto width = home_case::HalfWidth;
++    const auto height = home_case::HalfHeight;
++    const auto radius = home_case::Radius;
++    const auto quad = pose.face(-width, -height, width, height, home_case::Front);
++    const auto bottom = pose.project(0, height, home_case::Front);
++    auto* texture = title ? title->cover : nullptr;
++    int artWidth = 0, artHeight = 0;
++    if (texture && SDL_QueryTexture(texture, nullptr, nullptr, &artWidth, &artHeight) < 0) texture = nullptr;
++    const auto print = home_case::fitPrint(artWidth, artHeight);
++    const bool reduced = budget_.reduced();
++    const float faceLight = std::lerp(.57f, 1.0f, sharpness);
++    const float screenWidth = quad[2].x - quad[3].x;
++
++    if (shadows_ > 0)
++        shade(bottom.x, pose.floor() + 4, screenWidth * .73f, 23,
++              rgba({1, 4, 10, 132}, opacity * shadows_ * (.55f + .45f * sharpness)));
++    if (texture && reflections_ && (!reduced || sharpness > .82f)) {
++        auto tint = mix(shine, SDL_Color{184, 194, 210, 255}, .70f);
++        tint.a = glass::byte(46 * (.22f + .78f * sharpness));
++        printOnCase(renderer_, pose, texture, print, rgba(tint, opacity), 3, true);
++    }
++
++    shell(renderer_, pose, homeOutline_, opacity, &palette);
++    const auto edge = mix(ink, shine, .24f + .20f * sharpness);
++    plate(renderer_, pose, width, height, radius,
++          rgba(edge, opacity), rgba(mix(base, ink, .30f), opacity));
++    plate(renderer_, pose, width - 1.7f, height - 1.7f, radius - 1.7f,
++          rgba(mix(base, ink, .91f * faceLight), opacity), rgba(mix(base, ink, .43f * faceLight), opacity));
++
++    if (texture) {
++        const auto light = glass::byte(255 * faceLight);
++        const int strips = sharpness > .98f ? 1 : (reduced ? 4 : 8);
++        printOnCase(renderer_, pose, texture, print, rgba({light, light, light, 255}, opacity), strips, false);
++    }
++    if (reflections_ && (!reduced || sharpness > .7f)) {
++        auto glaze = mix(shine, SDL_Color{238, 245, 255, 255}, .76f);
++        glaze.a = glass::byte(29 + 24 * sharpness);
++        glazeCase(renderer_, pose, homeOutline_, rgba(glaze, opacity), reduced);
++    }
++    if (sweep.opacity > 0)
++        sweepCover(renderer_, pose, homeOutline_, sweep, opacity * strength * theme_->layout.shimmerStrength * .75f,
++                   &palette);
++}
+ CoverHits Coverflow::draw(const Library& library, bool focused, int selected, polish::Light sweep, float strength) const {
+     const float range = budget_.reduced() ? flow::ReducedRange : flow::FullRange;
+     CoverHits hits;
+     const auto frame = stage();
+     SDL_RenderSetClipRect(renderer_, &frame);
+-    const auto center = static_cast<int>(std::lround(position_));
+-    // Farther cases draw first so the centered case occludes overlapping neighbors.
+-    flow::forVisible(position_, library.count(), range, [&](int index, float offset) {
+-        const auto* title = library.cached(index);
++    const float position = homeSlide_.position();
++    flow::forVisible(position, library.count(), range, [&](int index, float offset) {
+         const auto casePose = pose(offset);
+-        const float opacity = std::clamp((range - std::abs(offset)) / 0.46f, 0.0f, 1.0f);
+-        const float front = 0.28f + 0.72f * std::exp(-1.7f * std::abs(offset));
+-        drawCase(casePose, title ? title->cover : nullptr, front, opacity, focused && index == center,
+-                 1.0f, index == selected ? sweep : polish::Light{}, strength);
+-        if (opacity > 0.32f)
+-            hits.items[hits.count++] = {index, casePose.face(-HalfWidth, -HalfHeight, HalfWidth, HalfHeight, Front)};
++        const float opacity = flow::smooth((range - std::abs(offset)) / .57f);
++        const float sharpness = std::exp(-1.9f * std::abs(offset));
++        drawHomeCase(casePose, library.cached(index), sharpness, opacity,
++                     focused && index == selected ? sweep : polish::Light{}, strength);
++        if (opacity > .32f) {
++            hits.items[hits.count++] = {index, casePose.face(-home_case::HalfWidth, -home_case::HalfHeight,
++                home_case::HalfWidth, home_case::HalfHeight, home_case::Front)};
++        }
+     });
+     SDL_RenderSetClipRect(renderer_, nullptr);
+     return hits;
+diff --git a/source/coverflow.hpp b/source/coverflow.hpp
+index 0f9dcc7..7a72509 100644
+--- a/source/coverflow.hpp
++++ b/source/coverflow.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "cover_shape.hpp"
++#include "cover_case.hpp"
+ #include "polish_motion.hpp"
+ #include "detail_motion.hpp"
+ #include "library.hpp"
+@@ -35,6 +36,7 @@ private:
+     SDL_Renderer* renderer_;
+     flow::FrameBudget budget_;
+     float position_ = 0;
++    home_case::Slide homeSlide_;
+     bool reflections_ = true;
+     int rounding_ = 12;
+     float shadows_ = 1;
+@@ -42,6 +44,7 @@ private:
+     std::array<cover::Slices, 2> artSlices_{};
+     cover::Outline artOutline_{};
+     cover::Outline shell_{};
++    const cover::Outline homeOutline_ = cover::outline(home_case::HalfWidth, home_case::HalfHeight, 0, home_case::Radius);
+ 
+     const themes::Spec* theme_ = &themes::Catalog.front();
+     flow::CasePose pose(float offset, float lift = 0, float dock = 0, float slide = 0) const;
+@@ -50,5 +53,7 @@ private:
+ 
+     void drawCase(const flow::CasePose& pose, SDL_Texture* cover, float focus,
+                   float opacity, bool focused, float floor = 1.0f, polish::Light sweep = {}, float strength = 0) const;
++    void drawHomeCase(const flow::CasePose& pose, const Title* title, float sharpness,
++                      float opacity, polish::Light sweep, float strength) const;
+     void shade(float x, float y, float width, float height, SDL_Color color) const;
+ };

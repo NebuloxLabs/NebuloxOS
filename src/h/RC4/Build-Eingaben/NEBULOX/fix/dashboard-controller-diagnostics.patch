@@ -1,0 +1,86 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index e4dfbb6..6cf6328 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -3021,7 +3021,7 @@ private:
+             const int row = 2 + index - begin;
+             const bool active = editable && focus(row, 1);
+             ui_.panel(item, active);
+-            ui_.wrappedLabel(option.label, {item.x + 12, item.y + 12, 449, 34}, 18, active ? Cyan : White);
++            ui_.label(option.label, item.x + 12, item.y + 15, 18, active ? Cyan : White, 449);
+             ui_.label(value, item.x + 476, item.y + 15, 16, Muted, 257);
+             if (editable) add(item, Action::MissionEdit, row, 1, index);
+         }
+@@ -4746,7 +4746,7 @@ private:
+             case State::SourceArchive: return "Quellcode-Archiv erkannt. Verwende das offizielle MissionControl-Release-ZIP.";
+             case State::Incompatible: return "Firmware oder Atmosphère ist für dieses MissionControl-Paket nicht freigegeben.";
+             case State::CompatibilityUnknown: return "Atmosphère konnte nicht bestätigt werden. Installation gestoppt.";
+-            case State::StorageError: return "Installation vor dem Abschluss gestoppt. Prüfe die microSD.";
++            case State::StorageError: return "Installation vor dem Schreiben der Zieldateien gestoppt.";
+             case State::RolledBack: return "Installation fehlgeschlagen. Änderungen wurden zurückgenommen.";
+-            case State::RecoveryRequired: return "Rückfall unvollständig. Sicherung vor Neustart prüfen.";
++            case State::RecoveryRequired: return "Installationszustand prüfen. Wiederherstellung kann erforderlich sein.";
+             case State::Idle: return {};
+@@ -4810,13 +4810,52 @@ private:
+         }
+     }
+ 
++
++    void drawInstallFailure(const support_install::CommitResult& details) {
++        const auto verbatim = Graphics::Content::Verbatim;
++        const auto detailLine = [&](const support_install::InstallFailure& failure, int y) {
++            constexpr std::pair<std::string_view, const char*> phases[]{
++                {"archive-read", "ZIP lesen"}, {"worker", "Installationsstart"},
++                {"preflight", "Ziele und Speicherplatz prüfen"}, {"staging", "Dateien vorbereiten"},
++                {"backup", "Sicherung erstellen"}, {"journal", "Transaktion protokollieren"},
++                {"deactivate", "Alten Autostart sichern"}, {"publish", "Dateien übernehmen"},
++                {"activate", "Autostart einrichten"}, {"finalize", "Installation abschließen"},
++                {"rollback", "Vorherigen Stand wiederherstellen"},
++            };
++            const auto phase = std::ranges::find_if(phases, [&](const auto& phase) { return phase.first == failure.phase; });
++            ui_.label(phase == std::end(phases) ? failure.phase : phase->second, 161, y, 22, White, 958);
++            char result[16]{};
++            if (failure.result) std::snprintf(result, sizeof(result), "0x%08X", failure.result);
++            std::string diagnostic = failure.operation;
++            diagnostic += " · ";
++            if (failure.code) diagnostic += failure.code;
++            if (failure.result) {
++                if (failure.code) diagnostic += ' ';
++                diagnostic += result;
++            }
++            ui_.label(diagnostic, 161, y + 31, 18, Cyan, 958, verbatim);
++            ui_.wrappedLabel(failure.path, {161, y + 57, 958, 40}, 18, Muted, verbatim);
++        };
++
++        ui_.panel({142, 206, 995, 325});
++        detailLine(details.failure, 223);
++        if (details.recoveryFailure.operation) detailLine(details.recoveryFailure, 322);
++        if (!details.backupDir.empty()) {
++            ui_.label(details.backupVerified ? "Wiederherstellungsprotokoll geprüft" : "Sicherungsordner noch ungeprüft",
++                      161, 446, 18, White, 958);
++            ui_.label(details.backupDir, 161, 475, 18, Muted, 958, verbatim);
++        }
++    }
++
+     void supportLinksDialog() {
+         const auto& info = support_links::Topics[static_cast<std::size_t>(supportTopic_)];
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 183});
+         ui_.panel({100, 52, 1080, 606});
+         ui_.label(info.title, 142, 82, 34, White, 995);
+         ui_.wrappedLabel(info.description, {142, 137, 995, 65}, 21, Muted);
+-        for (std::size_t i = 0; i < info.sources.size(); ++i) {
++        const auto* details = installationTopic_ == supportTopic_ ? moduleInstaller_.details() : nullptr;
++        if (details && details->failure.operation) drawInstallFailure(*details);
++        for (std::size_t i = 0; (!details || !details->failure.operation) && i < info.sources.size(); ++i) {
+             const auto& link = info.sources[i];
+             const int left = 142 + static_cast<int>(i) * 510;
+             ui_.panel({left, 206, 485, 329});
+@@ -4828,7 +4867,7 @@ private:
+             const auto installStatus = supportInstallationStatus();
+             const auto transferStatus = supportDownloadStatus();
+             const auto status = installStatus.empty() ? transferStatus : installStatus;
+-            const auto backup = installStatus.empty() ? std::string{} : moduleInstaller_.backupDirectory();
++            const auto backup = details && !details->failure.operation ? details->backupDir : std::string{};
+             ui_.wrappedLabel(status.empty() ? info.asset->fileName : status,
+                              {142, 539, 995, backup.empty() ? 43 : 25}, 18,
+                              installStatus.empty() ? Muted : Cyan);

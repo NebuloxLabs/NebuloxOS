@@ -1,0 +1,25 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index a1e7ab5..4fae6df 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -219,6 +219,7 @@ public:
+                 showGlassDialog(Overlay::GameUpdateRequired);
+             }
+             pollGameCard(tick);
++            prepareStatisticsCovers();
+             if (firstHomeFrame) native_home::logLifecycle("first-home-frame-begin");
+             drawDashboard(seconds);
+             if (firstHomeFrame) {
+@@ -5358,12 +5359,10 @@ private:
+                 statsRecent_ = !statsRecent_;
+                 statsListPage_ = 0;
+                 expansion::rank(expansionStats_.plays, statsRecent_);
+-                prepareStatisticsCovers();
+                 break;
+             case Action::ExpansionStatsRefresh: refreshStatistics(); break;
+             case Action::ExpansionStatsPage:
+                 statsListPage_ = 1 - statsListPage_;
+-                prepareStatisticsCovers();
+                 break;
+             case Action::Home: goHome(); break;
+             case Action::System:

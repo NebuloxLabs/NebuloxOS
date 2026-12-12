@@ -1,0 +1,299 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 75e952e..015bfb7 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -7,6 +7,7 @@
+ #include "home_session.hpp"
+ #include "homebrew_usb.hpp"
+ #include "network_settings.hpp"
++#include "overclock_pin.hpp"
+ #include "mission_config.hpp"
+ #include "mission_status.hpp"
+ #include "performance_clock.hpp"
+@@ -39,14 +40,14 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, SupportLinks, SupportInstallConfirm };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, WifiProfiles, SupportLinks, SupportInstallConfirm };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiSetup, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -352,6 +353,16 @@ private:
+     mission_control::Values missionDraft_;
+     int settingsPane_ = 0;
+     network_settings::State networkState_;
++    std::vector<network_settings::Profile> wifiProfiles_;
++    network_settings::ProfileConnection wifiConnection_;
++    Result wifiProfilesResult_ = 0;
++    int wifiProfilePage_ = 0;
++    std::optional<Uint32> wifiConnectStart_;
++    Uint32 wifiConnectPoll_ = 0;
++    std::string wifiProfileStatus_;
++    overclock_pin::Guard clockPin_;
++    overclock_pin::Status clockPinStatus_ = overclock_pin::Status::Unconfigured;
++    bool clockPinStatusReady_ = false;
+     bool networkSampleReady_ = false;
+     Uint32 networkSampleTime_ = 0;
+     int cheatTab_ = 0;
+@@ -1388,8 +1399,8 @@ private:
+         if (state.canSetWifi && wifiEnabled)
+             refButton({x, 443, 352, 56}, *wifiEnabled ? "WLAN ausschalten" : "WLAN einschalten",
+                       Action::WifiToggle, 4, 1);
+-        refButton({x + 367, 443, 430, 56}, "WLAN suchen & verbinden", Action::WifiSetup, 4, 2);
+-        const char* hint = "Netzwerke und Passwort wählst du im Nintendo-WLAN-Dialog.";
++        refButton({x + 367, 443, 430, 56}, "WLAN-Netzwerke", Action::WifiProfiles, 4, 2);
++        const char* hint = "Gespeicherte WLANs anzeigen und verbinden.";
+         if (state.canSetWifi && wifiEnabled && !*wifiEnabled) hint = "Schalte WLAN ein, um nach Netzwerken zu suchen.";
+         else if (!state.canSetWifi) hint = "Der WLAN-Schalter ist in diesem Systemkontext nicht verfügbar.";
+         ui_.wrappedLabel(hint, {x, 532, 798, 58}, 18, Muted);
+@@ -1400,6 +1411,10 @@ private:
+     }
+ 
+     void updateNetworkSettings() {
++        if (overlay_ == Overlay::WifiProfiles) pollWifiProfile();
++        const bool pinSettings = page_ == Page::Design && settingsPane_ == 4;
++        if (pinSettings && !clockPinStatusReady_) clockPinStatus_ = clockPin_.status();
++        clockPinStatusReady_ = pinSettings;
+         if (!networkSettingsOpen()) {
+             networkSampleReady_ = false;
+             return;
+@@ -1414,23 +1429,122 @@ private:
+     void toggleWifi() {
+         if (!networkSettingsOpen() || !networkState_.wifiEnabled) return;
+         const bool enabled = !*networkState_.wifiEnabled;
++        if (!enabled) wifiConnection_.stop();
+         const auto result = network_settings::setWifiEnabled(enabled);
+         networkSampleReady_ = false;
+         metricsReady_ = false;
+         if (R_FAILED(result)) showActionFailure("WLAN umschalten", result);
+     }
+ 
+-    void openWifiSetup() {
++    void reloadWifiProfiles() {
++        wifiProfilesResult_ = network_settings::savedWifiProfiles(wifiProfiles_);
++        wifiProfilePage_ = std::clamp(wifiProfilePage_, 0, wifiLastProfilePage());
++    }
++
++    static constexpr int WifiProfilesPerPage = 5;
++
++    int wifiLastProfilePage() const {
++        return wifiProfiles_.empty() ? 0 : (static_cast<int>(wifiProfiles_.size()) - 1) / WifiProfilesPerPage;
++    }
++
++    void showWifiProfiles() {
+         if (!networkSettingsOpen()) return;
++        wifiProfilePage_ = 0;
++        wifiProfileStatus_.clear();
++        reloadWifiProfiles();
++        showGlassDialog(Overlay::WifiProfiles);
++        row_ = wifiProfiles_.empty() ? 6 : 0;
++        column_ = wifiProfiles_.empty() ? 2 : 1;
++    }
++
++    void connectWifiProfile(int index) {
++        if (overlay_ != Overlay::WifiProfiles || index < 0 || static_cast<size_t>(index) >= wifiProfiles_.size())
++            return;
++        const auto& profile = wifiProfiles_[index];
++        if (profile.connected && !wifiConnectStart_) {
++            wifiProfileStatus_ = "Mit " + profile.name + " verbunden.";
++            return;
++        }
++        if (networkState_.wifiEnabled == false) {
++            wifiProfileStatus_ = "Schalte WLAN zuerst in den Netzwerkeinstellungen ein.";
++            return;
++        }
++        wifiConnectStart_.reset();
++        const auto rc = wifiConnection_.start(profile.id);
++        if (R_FAILED(rc)) {
++            wifiProfileStatus_ = "Verbindung konnte nicht gestartet werden.";
++            showActionFailure("WLAN-Verbindung", rc);
++            return;
++        }
++        wifiConnectStart_ = wifiConnectPoll_ = SDL_GetTicks();
++        wifiProfileStatus_ = "Verbindet mit " + profile.name + " …";
++    }
++
++    void pollWifiProfile() {
++        if (!wifiConnectStart_) return;
++        const Uint32 now = SDL_GetTicks();
++        if (now - wifiConnectPoll_ < 350) return;
++        wifiConnectPoll_ = now;
++        bool connected = false;
++        const auto rc = wifiConnection_.poll(connected);
++        const bool expired = now - *wifiConnectStart_ >= 15'000;
++        if (!connected && !expired && R_SUCCEEDED(rc)) return;
++        wifiConnectStart_.reset();
++        if (connected) {
++            wifiProfileStatus_ = "WLAN verbunden.";
++        } else {
++            wifiConnection_.stop();
++            wifiProfileStatus_ = expired ? "Zeitüberschreitung beim Verbinden." : "WLAN-Verbindung fehlgeschlagen.";
++            if (R_FAILED(rc)) showActionFailure("WLAN-Verbindung", rc);
++        }
++        reloadWifiProfiles();
++        metricsReady_ = false;
++    }
++
++    void wifiProfilesDialog() {
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 180});
++        ui_.panel({170, 72, 940, 578});
++        ui_.label("WLAN-Netzwerke", 204, 103, 34, White, 872);
++        ui_.label("Gespeicherte Verbindungen", 204, 156, 20, Muted, 690);
++        if (wifiLastProfilePage() > 0)
++            ui_.label(std::to_string(wifiProfilePage_ + 1) + " / " + std::to_string(wifiLastProfilePage() + 1),
++                      982, 156, 20, Muted, 90);
++        if (wifiProfiles_.empty())
++            ui_.label(R_FAILED(wifiProfilesResult_) ? "WLAN-Profile sind derzeit nicht verfügbar." :
++                      "Keine gespeicherten WLAN-Verbindungen.", 204, 233, 21, Muted, 872);
++        const int start = wifiProfilePage_ * WifiProfilesPerPage;
++        for (int i = 0; i < WifiProfilesPerPage && start + i < static_cast<int>(wifiProfiles_.size()); ++i) {
++            const auto& profile = wifiProfiles_[start + i];
++            const std::string label = profile.connected ? profile.name + "  ·  Verbunden" : profile.name;
++            refButton({204, 191 + i * 59, 872, 52}, label.c_str(), Action::WifiProfileSelect, i, 1, 10, start + i);
++        }
++        if (!wifiProfileStatus_.empty()) ui_.label(wifiProfileStatus_, 204, 493, 18, Muted, 872);
++        if (wifiLastProfilePage() > 0) {
++            if (wifiProfilePage_ > 0)
++                refButton({204, 526, 82, 40}, "‹", Action::WifiProfilePage, 5, 0, -1, -1);
++            if (wifiProfilePage_ < wifiLastProfilePage())
++                refButton({293, 526, 82, 40}, "›", Action::WifiProfilePage, 5, 1, -1, 1);
++        }
++        refButton({204, 582, 179, 45}, "Zurück", Action::Cancel, 6, 0);
++        refButton({397, 582, 242, 45}, "Liste aktualisieren", Action::WifiProfileRefresh, 6, 1);
++        refButton({653, 582, 423, 45}, "Neue Netze suchen · Nintendo", Action::WifiSetup, 6, 2);
++    }
++
++    void openWifiSetup() {
++        if (overlay_ != Overlay::WifiProfiles) return;
+         networkState_ = network_settings::read();
+         if (networkState_.canSetWifi && networkState_.wifiEnabled && !*networkState_.wifiEnabled) {
+             notice("Schalte WLAN ein, um Netze zu suchen.");
+             return;
+         }
++        wifiConnection_.stop();
++        wifiConnectStart_.reset();
++        wifiProfileStatus_.clear();
+         finishDashboardRecording();
+         native_home::logLifecycle("wifi-setup-begin");
+         const auto result = network_settings::openWifiSetup();
+         native_home::logLifecycle("wifi-setup-result", "rc=0x%08X", result);
++        reloadWifiProfiles();
+         networkSampleReady_ = false;
+         metricsReady_ = false;
+         if (R_FAILED(result))
+@@ -1940,7 +2054,14 @@ private:
+             infoLine("Version", "0.1.12", x, 246, 798);
+             button({x, 304, 365, 50}, "Systeminformationen", Action::System, 1, 1, 6);
+             button({x + 381, 304, 365, 50}, "Bootscreen ansehen", Action::Replay, 1, 2);
+-            infoLine("Logs / Cache / Sicherheit", premium::Unavailable, x, 384, 798);
++            const bool protectedClock = clockPinStatus_ == overclock_pin::Status::Protected;
++            infoLine("Overclock-PIN", clockPinStatus_ == overclock_pin::Status::Unavailable ? premium::Unavailable :
++                     protectedClock ? "Aktiv" : "Nicht eingerichtet", x, 384, 798);
++            if (clockPinStatus_ != overclock_pin::Status::Unavailable)
++                refButton({x, 454, 365, 50}, protectedClock ? "Overclock-PIN ändern" : "Overclock-PIN einrichten",
++                          Action::ClockPinConfigure, 5, 1);
++            ui_.wrappedLabel("Die PIN schützt Taktänderungen und den Takt-Reset in NEBULØX.",
++                             {x, 524, 798, 55}, 18, Muted);
+         } else if (settingsPane_ == 5) {
+             infoLine("Deutsch", "Aktiv", x, 246, 798);
+             infoLine("Englisch / Sprachdateien", premium::Unavailable, x, 303, 798);
+@@ -2296,7 +2417,7 @@ private:
+     bool glassDialogOpen() const {
+         return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+                overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset ||
+-               overlay_ == Overlay::SupportLinks ||
++               overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::SupportLinks ||
+                overlay_ == Overlay::SupportInstallConfirm;
+     }
+ 
+@@ -2412,9 +2533,35 @@ private:
+         refButton({900, 530, 240, 58}, "Zurück", Action::Cancel, 0, 2);
+     }
+ 
++    bool handleClockPin(overclock_pin::Outcome outcome) {
++        using overclock_pin::Outcome;
++        switch (outcome) {
++            case Outcome::Accepted: return true;
++            case Outcome::Cancelled: break;
++            case Outcome::Wrong: notice("Die Overclock-PIN ist falsch."); break;
++            case Outcome::Mismatch: notice("Die beiden PIN-Eingaben stimmen nicht überein."); break;
++            case Outcome::Wait: notice("Zu viele falsche PIN-Eingaben. Warte 30 Sekunden."); break;
++            case Outcome::Error: notice("Overclock-PIN konnte nicht geprüft oder gespeichert werden."); break;
++        }
++        return false;
++    }
++
++    bool authorizeClockChange() {
++        if (clockPin_.status() == overclock_pin::Status::Protected) finishDashboardRecording();
++        return handleClockPin(clockPin_.authorize());
++    }
++
++    void configureClockPin() {
++        if (page_ != Page::Design || settingsPane_ != 4 || overlay_ != Overlay::None) return;
++        finishDashboardRecording();
++        if (handleClockPin(clockPin_.configure())) notice("Overclock-PIN gespeichert.");
++        clockPinStatus_ = clockPin_.status();
++    }
++
+     void openClockDialog(int module) {
+         if (page_ != Page::System || systemPane_ != 1 || overlay_ != Overlay::None ||
+             clockResetExpected_ || module < 0 || module >= static_cast<int>(clockNames.size())) return;
++        if (!authorizeClockChange()) return;
+         clockEditing_ = static_cast<performance::Clock>(module);
+         refreshClockState();
+         if (clockState_.status != performance::ClockStatus::Ready) {
+@@ -2454,7 +2601,7 @@ private:
+             notice("Der sys-clk-Dienst ist zurzeit nicht verfügbar.");
+         } else if (!hasClockOverrides(clockState_)) {
+             notice("CPU, GPU und RAM stehen bereits auf Automatik.");
+-        } else {
++        } else if (authorizeClockChange()) {
+             showGlassDialog(Overlay::ClockReset);
+         }
+     }
+@@ -2681,6 +2828,7 @@ private:
+         if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+         if (overlay_ == Overlay::ClockOverride) { clockDialog(); return; }
+         if (overlay_ == Overlay::ClockReset) { clockResetDialog(); return; }
++        if (overlay_ == Overlay::WifiProfiles) { wifiProfilesDialog(); return; }
+         if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
+         if (overlay_ == Overlay::SupportInstallConfirm) { supportInstallConfirmDialog(); return; }
+         if (overlay_ == Overlay::Quick) {
+@@ -3057,6 +3205,10 @@ private:
+             overlay_ = Overlay::None;
+         } else {
+             if (overlay_ == Overlay::Users) clearProfiles();
++            if (overlay_ == Overlay::WifiProfiles && wifiConnectStart_) {
++                wifiConnection_.stop();
++                wifiConnectStart_.reset();
++            }
+             row_ = dialogPreviousRow_;
+             column_ = dialogPreviousColumn_;
+             overlay_ = dialogReturnsToQuick_ ? Overlay::Quick : Overlay::None;
+@@ -3255,7 +3407,17 @@ private:
+             case Action::FanBoost: toggleFanBoost(); break;
+             case Action::FanAutomatic: stopFanBoost(); break;
+             case Action::WifiToggle: toggleWifi(); break;
++            case Action::WifiProfiles: showWifiProfiles(); break;
++            case Action::WifiProfileSelect: connectWifiProfile(item.parameter); break;
++            case Action::WifiProfilePage:
++                wifiProfilePage_ = std::clamp(wifiProfilePage_ + item.parameter, 0, wifiLastProfilePage());
++                row_ = 0;
++                column_ = 1;
++                controlCount_ = 0;
++                break;
++            case Action::WifiProfileRefresh: reloadWifiProfiles(); break;
+             case Action::WifiSetup: openWifiSetup(); break;
++            case Action::ClockPinConfigure: configureClockPin(); break;
+             case Action::SupportHelp: openSupportLinks(item.parameter); break;
+             case Action::SupportDownload: startSupportDownload(false); break;
+             case Action::SupportInstallPreview: openSupportInstallPreview(); break;

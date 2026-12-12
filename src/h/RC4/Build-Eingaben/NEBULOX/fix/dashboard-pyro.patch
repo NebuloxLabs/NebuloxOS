@@ -1,0 +1,20 @@
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -360,7 +360,8 @@
+     if (header && panels[3]) skin = panels[3];
+     const int glass = character_ ? std::max(82, static_cast<int>(glass_)) : glass_;
+     drawSkin(renderer_, skin, box, header ? opacity_ : opacity_ * glass / 100, radius);
+-    const float highlight = selected ? std::max(0.35f, motion) : motion;
++    const float selectedGlow = character_ && character_->id == themes::Id::Pyro ? 0.65f : 0.35f;
++    const float highlight = selected ? std::max(selectedGlow, motion) : motion;
+     if (highlight > 0) {
+         drawSkin(renderer_, panels[1], box, glass::byte(opacity_ * highlight * (glassEffects_ ? 1.0f : (character_ ? 0.72f : 0.55f))), radius);
+     }
+@@ -397,6 +398,7 @@
+ void Graphics::characterProgress(SDL_Rect box, float fraction) {
+     if (!character_ || box.w <= 0 || box.h <= 0) return;
+     auto track = uiColor(character_->palette.metal);
++    if (character_->id == themes::Id::Pyro) track = uiColor(character_->palette.smoke);
+     const auto accent = uiColor(character_->palette.accent);
+     const auto shine = uiColor(character_->palette.shine);
+     const int width = std::clamp(static_cast<int>(box.w * fraction), 0, box.w);

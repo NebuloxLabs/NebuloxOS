@@ -1,0 +1,285 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 24e31b1..ca24fb2 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -37,13 +37,13 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, SupportLinks, SupportInstallConfirm };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, SupportLinks, SupportInstallConfirm };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+-                    ClockConfigure, ClockAdjust, ClockApply, FanRefresh,
++                    ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh,
+                     SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
+ 
+ struct Control {
+@@ -289,6 +289,12 @@ private:
+     int sampledPerformancePane_ = -1;
+     Uint32 performanceTick_ = 0;
+     performance::ClockState clockState_;
++    std::optional<performance::ClockState> clockResetExpected_;
++    Uint32 clockResetTick_ = 0;
++    u64 clockReferenceTitle_ = 0;
++    u32 clockReferenceProfile_ = ~0u;
++    std::array<u32, 3> clockReferenceHz_{};
++    std::array<bool, 3> clockOverrideSeen_{};
+     performance::ClockChoices clockChoices_;
+     performance::FanState fanState_;
+     support_links::Topic supportTopic_ = support_links::Topic::Clock;
+@@ -1499,18 +1505,40 @@ private:
+ 
+     static constexpr std::array clockNames{"CPU", "GPU", "RAM"};
+ 
++    std::string clockStandard(std::size_t module) const {
++        const auto hz = clockReferenceHz_[module];
++        return clockState_.status == performance::ClockStatus::Ready && hz ? clockFrequency(hz) : "Automatik";
++    }
++
++    static std::string clockOverride(u32 hz) {
++        return hz ? clockFrequency(hz) : "Automatik";
++    }
++
++    static bool hasClockOverrides(const performance::ClockState& state) {
++        return std::any_of(state.overrideHz.begin(), state.overrideHz.end(), [](u32 hz) { return hz != 0; });
++    }
++
+     void performanceView(int x) {
+         const std::array<u32, 3> observed{metrics_.cpu, metrics_.gpu, metrics_.ram};
+         const bool ready = clockState_.status == performance::ClockStatus::Ready;
++        ui_.label("Standard", x + 123, 146, 18, Muted, 177);
++        ui_.label("Ist-Takt", x + 311, 146, 18, Muted, 196);
++        ui_.label("Temporäre Vorgabe", x + 517, 146, 18, Muted, 230);
+         for (std::size_t i = 0; i < clockNames.size(); ++i) {
+-            const int y = 160 + 74 * static_cast<int>(i);
+-            infoLine(clockNames[i], clockFrequency(observed[i]), x, y, 747);
+-            if (ready) {
+-                const auto overrideHz = clockState_.overrideHz[i];
+-                const auto label = overrideHz ? clockFrequency(overrideHz) : std::string("Vorgabe wählen");
+-                refButton({x + 520, y - 9, 227, 44}, label.c_str(), Action::ClockConfigure,
++            const int y = 192 + 64 * static_cast<int>(i);
++            ui_.label(clockNames[i], x, y, 22, White, 100);
++            ui_.label(clockStandard(i), x + 123, y, 22, White, 177);
++            const auto hz = ready && clockState_.currentHz[i] ? clockState_.currentHz[i] : observed[i];
++            ui_.label(clockFrequency(hz), x + 311, y, 22, White, 196);
++            if (ready && !clockResetExpected_) {
++                const auto label = clockOverride(clockState_.overrideHz[i]);
++                refButton({x + 517, y - 7, 230, 44}, label.c_str(), Action::ClockConfigure,
+                           9 + static_cast<int>(i), 1, -1, static_cast<int>(i));
++            } else {
++                ui_.label(ready ? clockOverride(clockState_.overrideHz[i]) : premium::Unavailable,
++                          x + 517, y, 22, Muted, 230);
+             }
++            ui_.line(x, y + 44, x + 747, y + 44, paletteDivider());
+         }
+         using performance::ClockStatus;
+         const char* status = "Abfrage fehlgeschlagen";
+@@ -1522,12 +1550,14 @@ private:
+             case ClockStatus::Failed: break;
+         }
+         infoLine("sys-clk", status, x, 395, 747);
+-        ui_.wrappedLabel(ready
+-            ? "Taktraten rechts sind temporäre Vorgaben. sys-clk entscheidet anhand des aktiven Leistungsprofils über die Umsetzung."
+-            : "Die Taktanzeige bleibt verfügbar. Zum Ändern ist ein laufender kompatibler sys-clk-Dienst erforderlich.",
+-            {x, 476, 740, 84}, 20, Muted);
++        const char* explanation = "Zum Ändern ist ein laufender kompatibler sys-clk-Dienst erforderlich.";
++        if (clockResetExpected_) explanation = "sys-clk bestätigt den Reset …";
++        else if (ready) explanation = "Standard zeigt den zuletzt vor einer Vorgabe gemessenen Takt im aktiven Leistungsprofil. Automatik folgt dem System oder einem sys-clk-Profil.";
++        ui_.wrappedLabel(explanation, {x, 461, 740, 86}, 18, Muted);
+         refButton({x, 570, 260, 52}, "GitHub & Hilfe", Action::SupportHelp, 12, 1, -1,
+                   static_cast<int>(support_links::Topic::Clock));
++        if (ready && !clockResetExpected_)
++            refButton({x + 370, 570, 377, 52}, "Auf Standard zurücksetzen", Action::ClockResetOpen, 12, 2);
+     }
+ 
+     void fanView(int x) {
+@@ -1859,6 +1889,37 @@ private:
+         refButton({464, 605, 352, 49}, "Zurück zu HOME", Action::Home, 5, 0);
+     }
+ 
++    void refreshClockState() {
++        clockState_ = performance::readClockState();
++        if (clockState_.status != performance::ClockStatus::Ready) return;
++        if (clockReferenceTitle_ != clockState_.applicationId || clockReferenceProfile_ != clockState_.profile) {
++            clockReferenceTitle_ = clockState_.applicationId;
++            clockReferenceProfile_ = clockState_.profile;
++            clockReferenceHz_.fill(0);
++            clockOverrideSeen_.fill(false);
++        }
++        for (std::size_t i = 0; i < clockNames.size(); ++i) {
++            if (clockState_.overrideHz[i]) clockOverrideSeen_[i] = true;
++            if (!clockOverrideSeen_[i] && clockState_.currentHz[i])
++                clockReferenceHz_[i] = clockState_.currentHz[i];
++        }
++    }
++
++    void checkClockReset(Uint32 now) {
++        if (!clockResetExpected_) return;
++        const bool sameContext = clockState_.status == performance::ClockStatus::Ready &&
++            clockState_.applicationId == clockResetExpected_->applicationId &&
++            clockState_.profile == clockResetExpected_->profile;
++        if (sameContext && !hasClockOverrides(clockState_)) {
++            clockResetExpected_.reset();
++            notice("Temporäre Vorgaben entfernt. Die Automatik ist ausgewählt.");
++        } else if ((clockState_.status == performance::ClockStatus::Ready && !sameContext) ||
++                   now - clockResetTick_ >= 6000) {
++            clockResetExpected_.reset();
++            notice("Reset wurde gesendet. sys-clk hat ihn bisher nicht bestätigt.");
++        }
++    }
++
+     void updatePerformance() {
+         if (page_ != Page::System || (systemPane_ != 1 && systemPane_ != 2)) {
+             sampledPerformancePane_ = -1;
+@@ -1866,11 +1927,14 @@ private:
+         }
+         if (overlay_ != Overlay::None) return;
+         const auto now = SDL_GetTicks();
+-        if (sampledPerformancePane_ == systemPane_ && now - performanceTick_ < 3000) return;
++        const Uint32 interval = systemPane_ == 1 && clockResetExpected_ ? 400 : 3000;
++        if (sampledPerformancePane_ == systemPane_ && now - performanceTick_ < interval) return;
+         performanceTick_ = now;
+         sampledPerformancePane_ = systemPane_;
+-        if (systemPane_ == 1) clockState_ = performance::readClockState();
+-        else fanState_ = performance::readFanState();
++        if (systemPane_ == 1) {
++            refreshClockState();
++            checkClockReset(now);
++        } else fanState_ = performance::readFanState();
+     }
+ 
+     void updateMetrics() {
+@@ -2011,7 +2075,8 @@ private:
+ 
+     bool glassDialogOpen() const {
+         return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+-               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::SupportLinks ||
++               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset ||
++               overlay_ == Overlay::SupportLinks ||
+                overlay_ == Overlay::SupportInstallConfirm;
+     }
+ 
+@@ -2129,9 +2194,9 @@ private:
+ 
+     void openClockDialog(int module) {
+         if (page_ != Page::System || systemPane_ != 1 || overlay_ != Overlay::None ||
+-            module < 0 || module >= static_cast<int>(clockNames.size())) return;
++            clockResetExpected_ || module < 0 || module >= static_cast<int>(clockNames.size())) return;
+         clockEditing_ = static_cast<performance::Clock>(module);
+-        clockState_ = performance::readClockState();
++        refreshClockState();
+         if (clockState_.status != performance::ClockStatus::Ready) {
+             notice("Der sys-clk-Dienst ist zurzeit nicht verfügbar.");
+             return;
+@@ -2164,25 +2229,77 @@ private:
+         const auto rc = performance::applyClockOverride(clockEditing_, selected, clockState_);
+         sampledPerformancePane_ = -1;
+         if (R_FAILED(rc)) showActionFailure("Taktänderung", rc);
+-        else notice(selected ? "Taktvorgabe an sys-clk übergeben." : "Entfernen der Vorgabe an sys-clk übergeben.");
++        else {
++            if (selected) clockOverrideSeen_[static_cast<std::size_t>(clockEditing_)] = true;
++            notice(selected ? "Taktvorgabe an sys-clk übergeben." : "Entfernen der Vorgabe an sys-clk übergeben.");
++        }
++    }
++
++    void openClockReset() {
++        if (page_ != Page::System || systemPane_ != 1 || overlay_ != Overlay::None || clockResetExpected_) return;
++        refreshClockState();
++        if (clockState_.status != performance::ClockStatus::Ready) {
++            notice("Der sys-clk-Dienst ist zurzeit nicht verfügbar.");
++        } else if (!hasClockOverrides(clockState_)) {
++            notice("CPU, GPU und RAM stehen bereits auf Automatik.");
++        } else {
++            showGlassDialog(Overlay::ClockReset);
++        }
++    }
++
++    void applyClockReset() {
++        if (overlay_ != Overlay::ClockReset) return;
++        const auto requested = clockState_;
++        const auto outcome = performance::resetClockOverrides(requested);
++        closeOverlay();
++        sampledPerformancePane_ = -1;
++        if (R_FAILED(outcome.result)) {
++            showActionFailure(outcome.accepted ? "Reset nur teilweise übergeben" : "Takt-Reset", outcome.result);
++            return;
++        }
++        clockResetExpected_ = requested;
++        clockResetTick_ = SDL_GetTicks();
+     }
+ 
+     void clockDialog() {
+-        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 183});
+-        ui_.panel({237, 128, 806, 478});
+-        ui_.label("Übertakten auf eigene Gefahr", 278, 167, 33, {255, 196, 127, 255}, 714);
+-        ui_.wrappedLabel("Höhere Taktraten können zu stärkerer Erwärmung, Abstürzen, Datenverlust oder Schäden am System führen. "
+-                         "Die Vorgabe gilt systemweit bis zum Entfernen oder Neustart.",
+-                         {278, 222, 713, 111}, 21, White);
+         const auto module = static_cast<std::size_t>(clockEditing_);
+         const auto hz = selectedOverride();
+-        const auto value = hz ? clockFrequency(hz) : std::string("Vorgabe entfernen");
+-        ui_.centered(std::string(clockNames[module]) + " · " + value, {384, 350, 513, 63}, 28, White);
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 210});
++        ui_.panel({237, 114, 806, 492});
++        ui_.label(std::string(clockNames[module]) + "-Takt einstellen", 278, 148, 34, White, 714);
++        ui_.label("Übertakten auf eigene Gefahr", 278, 198, 22, {255, 196, 127, 255}, 714);
++        ui_.wrappedLabel("Höhere Taktraten können zu stärkerer Erwärmung, Abstürzen, Datenverlust oder Schäden führen. "
++                         "Die Vorgabe gilt systemweit bis zum Entfernen oder Neustart.",
++                         {278, 239, 725, 72}, 18, White);
++        ui_.line(278, 313, 1003, 313, paletteDivider());
++        const auto current = clockFrequency(clockState_.currentHz[module]);
++        ui_.centered("Ist-Takt: " + current + "    ·    Aktive Vorgabe: " + clockOverride(clockState_.overrideHz[module]),
++                     {278, 325, 725, 44}, 18, Muted);
++        ui_.centered("Standard  −  neue Vorgabe", {384, 373, 513, 29}, 18, Muted);
++        ui_.centered(clockStandard(module) + "  −  " + clockOverride(hz), {384, 411, 513, 54}, 26, White);
+         // Keep both buttons in the focus order when the selection reaches a limit.
+-        refButton({278, 350, 96, 63}, "−", Action::ClockAdjust, 1, 0, -1, -1);
+-        refButton({907, 350, 96, 63}, "+", Action::ClockAdjust, 1, 1, -1, 1);
+-        refButton({278, 498, 348, 58}, "Abbrechen", Action::Cancel, 0, 0);
+-        refButton({653, 498, 350, 58}, "Übernehmen", Action::ClockApply, 0, 1);
++        refButton({278, 403, 96, 63}, "−", Action::ClockAdjust, 1, 0, -1, -1);
++        refButton({907, 403, 96, 63}, "+", Action::ClockAdjust, 1, 1, -1, 1);
++        refButton({278, 506, 348, 58}, "Abbrechen", Action::Cancel, 0, 0);
++        refButton({653, 506, 350, 58}, "Übernehmen", Action::ClockApply, 0, 1);
++    }
++
++    void clockResetDialog() {
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 210});
++        ui_.panel({237, 128, 806, 478});
++        ui_.label("Auf Standard zurücksetzen", 278, 167, 34, White, 725);
++        ui_.wrappedLabel("Die temporären Vorgaben für CPU, GPU und RAM werden entfernt. "
++                         "Gespeicherte sys-clk-Profile bleiben erhalten.",
++                         {278, 224, 725, 74}, 22, White);
++        for (std::size_t i = 0; i < clockNames.size(); ++i) {
++            const int y = 311 + 48 * static_cast<int>(i);
++            const auto hz = clockState_.overrideHz[i];
++            ui_.label(clockNames[i], 278, y, 22, Muted, 110);
++            ui_.label(hz ? clockFrequency(hz) + "  −  Automatik" : "Automatik",
++                      427, y, 22, White, 574);
++        }
++        refButton({278, 506, 348, 58}, "Abbrechen", Action::Cancel, 0, 0);
++        refButton({653, 506, 350, 58}, "Zurücksetzen", Action::ClockResetApply, 0, 1);
+     }
+ 
+     void openSupportLinks(int topic) {
+@@ -2352,6 +2469,7 @@ private:
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+         if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+         if (overlay_ == Overlay::ClockOverride) { clockDialog(); return; }
++        if (overlay_ == Overlay::ClockReset) { clockResetDialog(); return; }
+         if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
+         if (overlay_ == Overlay::SupportInstallConfirm) { supportInstallConfirmDialog(); return; }
+         if (overlay_ == Overlay::Quick) {
+@@ -2716,6 +2834,8 @@ private:
+                     clockChoice_ = std::clamp(clockChoice_ + item.parameter, 0, static_cast<int>(clockChoices_.count));
+                 break;
+             case Action::ClockApply: applyClockDialog(); break;
++            case Action::ClockResetOpen: openClockReset(); break;
++            case Action::ClockResetApply: applyClockReset(); break;
+             case Action::FanRefresh: sampledPerformancePane_ = -1; metricsReady_ = false; break;
+             case Action::SupportHelp: openSupportLinks(item.parameter); break;
+             case Action::SupportDownload: startSupportDownload(false); break;

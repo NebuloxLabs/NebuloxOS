@@ -1,0 +1,107 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 9586313..732c71f 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -5,6 +5,7 @@
+ #include "premium_data.hpp"
+ #include "video_capture.hpp"
+ #include "home_session.hpp"
++#include "homebrew_usb.hpp"
+ #include "mission_config.hpp"
+ #include "mission_status.hpp"
+ #include "performance_clock.hpp"
+@@ -124,6 +125,8 @@ public:
+                 }
+             }
+             if (!boot_ && !native_home::dashboardHasFocus()) {
++                homebrewUsb_.update(false, SDL_GetTicks());
++                pendingHomebrewLaunch_ = false;
+                 if (recorder_.recording()) {
+                     recorder_.stop();
+                     native_home::logLifecycle("video-stop", "reason=focus-lost");
+@@ -268,6 +271,8 @@ private:
+     bool appsAvailable_ = false;
+     size_t appPage_ = 0;
+     size_t appSelected_ = 0;
++    homebrew_usb::Session homebrewUsb_;
++    bool pendingHomebrewLaunch_ = false;
+     std::optional<size_t> appNameFocus_;
+     Uint32 appNameSince_ = 0;
+     std::vector<std::pair<size_t, Texture>> appIcons_;
+@@ -971,6 +976,18 @@ private:
+         if (appPage_ > 0) button({52, 536, 167, 42}, "Vorherige", Action::Scroll, 3, 0, -1);
+         if (end < apps_.size()) button({232, 536, 167, 42}, "Nächste", Action::Scroll, 3, 1, 1);
+         button({412, 536, 169, 42}, "Aktualisieren", Action::Reload, 3, 2);
++        using homebrew_usb::State;
++        const char* usbText = "USB-Dateizugriff wird gestartet …";
++        switch (homebrewUsb_.state()) {
++            case State::Idle: return;
++            case State::Starting: break;
++            case State::Available: usbText = "USB-Dateizugriff · Lesemodus"; break;
++            case State::Stopping: usbText = "USB-Dateizugriff wird beendet …"; break;
++            case State::Missing: usbText = "USB-Dateizugriff · Modul fehlt"; break;
++            case State::Busy: usbText = "USB-Dateizugriff · sysHaze ist aktiv"; break;
++            case State::Failed: usbText = "USB-Dateizugriff konnte nicht gestartet werden"; break;
++        }
++        ui_.label(usbText, 626, 548, 18, Muted, 574);
+     }
+ 
+     void appInfo() {
+@@ -2524,7 +2541,24 @@ private:
+         button({648, 371, 222, 56}, "Beenden", Action::Quit, 0, 1);
+     }
+ 
++    void launchSelectedHomebrew() {
++        const auto& path = apps_[appSelected_].path;
++        const Result rc = native_home::launchHomebrew(path);
++        if (R_SUCCEEDED(rc)) running_ = false;
++        else showActionFailure("Homebrew-Start", rc);
++    }
++
+     void drawDashboard(float seconds) {
++        const auto previousUsbState = homebrewUsb_.state();
++        homebrewUsb_.update(page_ == Page::Apps && overlay_ == Overlay::None, SDL_GetTicks());
++        if (homebrewUsb_.state() == homebrew_usb::State::Failed &&
++            previousUsbState != homebrew_usb::State::Failed) {
++            native_home::logLifecycle("homebrew-usb-failed", "rc=0x%08X", homebrewUsb_.lastError());
++        }
++        if (pendingHomebrewLaunch_ && !homebrewUsb_.active()) {
++            pendingHomebrewLaunch_ = false;
++            launchSelectedHomebrew();
++        }
+         switch (themes_.poll(ui_)) {
+             case themes::Engine::Result::Applied: syncTheme(); break;
+             case themes::Engine::Result::Fallback:
+@@ -2644,6 +2678,8 @@ private:
+     }
+ 
+     void show(Page page) {
++        if (page != Page::Apps) homebrewUsb_.leave();
++        if (page != Page::AppInfo) pendingHomebrewLaunch_ = false;
+         if (page != Page::Design) previewTheme_.reset();
+         if (glassDialogOpen()) closeOverlay();
+         if (page == Page::Detail) {
+@@ -2724,17 +2760,14 @@ private:
+             case Action::Power: show(Page::Power); break;
+             case Action::Apps: openApps(); break;
+             case Action::AppInfo: appSelected_ = item.parameter; show(Page::AppInfo); break;
+-            case Action::LaunchApp: {
+-                const auto& path = apps_[appSelected_].path;
+-                const Result rc = native_home::launchHomebrew(path);
+-                if (R_SUCCEEDED(rc)) running_ = false;
+-                else {
+-                    char code[28]{};
+-                    std::snprintf(code, sizeof(code), "0x%08X", rc);
+-                    notice(std::string("App-Start abgelehnt: ") + code);
++            case Action::LaunchApp:
++                if (homebrewUsb_.active()) {
++                    pendingHomebrewLaunch_ = true;
++                    notice("USB-Dateizugriff wird beendet …");
++                } else {
++                    launchSelectedHomebrew();
+                 }
+                 break;
+-            }
+             case Action::Cheats: openCheats(); break;
+             case Action::CheatTab: chooseCheatTab(item.parameter); break;
+             case Action::CheatEntry: cheatEntry_ = item.parameter; break;

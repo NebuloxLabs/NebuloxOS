@@ -1,0 +1,230 @@
+diff --git a/source/library.cpp b/source/library.cpp
+index ea3f4c2..5508b51 100644
+--- a/source/library.cpp
++++ b/source/library.cpp
+@@ -127,8 +127,8 @@ GameCardSnapshot readGameCard() {
+ 
+ Library::Library(SDL_Renderer* renderer, std::optional<GameCardSnapshot> card)
+     : renderer_(renderer), result_(nsInitialize()), serviceOpen_(R_SUCCEEDED(result_)) {
+-    const auto remembered = game_card_library::ids();
+-    knownCards_.assign(remembered.begin(), remembered.end());
++    const auto catalog = game_card_library::catalog();
++    knownCards_.assign(catalog.remembered.begin(), catalog.remembered.end());
+     const auto append = [](auto& list, u64 id) {
+         if (std::ranges::find(list, id) == list.end()) list.push_back(id);
+     };
+@@ -157,10 +157,17 @@ Library::Library(SDL_Renderer* renderer, std::optional<GameCardSnapshot> card)
+         for (int index = 0; index < read; ++index) {
+             const u64 id = records[index].application_id;
+             if (!id) continue;
++            if (std::ranges::find(knownCards_, id) != knownCards_.end()) {
++                append(ids_, id);
++                continue;
++            }
++            if (std::ranges::binary_search(catalog.forgotten, id)) {
++                if (hasInstalledBase(id)) append(ids_, id);
++                continue;
++            }
+             bool installed = false;
+             // Retain the original record if this start context cannot query installation status.
+-            if (std::ranges::find(knownCards_, id) != knownCards_.end() ||
+-                R_FAILED(nsIsAnyApplicationEntityInstalled(id, &installed)) ||
++            if (R_FAILED(nsIsAnyApplicationEntityInstalled(id, &installed)) ||
+                 (installed && !hasOnlyDependentContent(id))) append(ids_, id);
+         }
+         if (read < static_cast<s32>(records.size())) break;
+diff --git a/source/main.cpp b/source/main.cpp
+index 90296bc..98230b1 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1,5 +1,6 @@
+ #include "graphics.hpp"
+ #include "game_favorites.hpp"
++#include "game_card_library.hpp"
+ #include "library.hpp"
+ #include "coverflow.hpp"
+ #include "management_worker.hpp"
+@@ -60,7 +61,7 @@ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overvi
+                     Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+                     StorageOpen, StorageFilter, StorageSort, StorageScope, StorageSearch, StorageRefresh,
+                     StorageSelect, StoragePage, StorageRemove, StorageConfirm,
+                     Favorites, FavoriteGame, FavoritePage, ToggleFavorite };
+@@ -289,6 +290,7 @@ private:
+     size_t reportPage_ = 0;
+     std::optional<management::RemovalRequest> removal_;
+     std::string removalTitle_;
++    u64 forgetCard_ = 0;
+     std::string removalDetail_;
+     bool removalBusy_ = false;
+     bool gameDataBusy_ = false;
+@@ -409,6 +411,7 @@ private:
+     bool dialogReturnsToQuick_ = false;
+     u64 profileTitle_ = 0;
+     native_home::GameLaunchNotice launchNotice_ = native_home::GameLaunchNotice::None;
++    u64 launchNoticeTitle_ = 0;
+     int profileCount_ = 0;
+     std::array<ProfileChoice, ACC_USER_LIST_SIZE> profiles_{};
+ 
+@@ -836,11 +839,14 @@ private:
+             const auto content = selected ? Graphics::Content::Verbatim : Graphics::Content::Interface;
+             const auto id = selected ? selected->id : library_->idAt(selected_);
+             const bool cardOnly = library_->requiresGameCard(id);
+-            const int indent = cardOnly ? 27 : 0;
+-            if (cardOnly) mark(GameCardIcon, 42, 515, gameCardReady(id) ? Cyan : Muted);
+             if (drawCovers) ui_.wrappedTitle(selected ? selected->name : "Wird geladen …",
+-                                            {42 + indent, 510, 323 - indent, 67}, content);
+-            else ui_.label(selected ? selected->name : "Wird geladen …", 42 + indent, 515, 22, White, 323 - indent, content);
++                                            {42, cardOnly ? 502 : 510, 323, 67}, content);
++            else ui_.label(selected ? selected->name : "Wird geladen …", 42, 515, 22, White, 323, content);
++            if (cardOnly) {
++                mark(GameCardIcon, 42, 567, Cyan);
++                ui_.label(gameCardReady(id) ? "Spielkarte eingelegt" : "Physische Spielkarte",
++                          69, 567, 18, Cyan, 260);
++            }
+             refButton(startButton, "A  Starten", Action::Launch, 2, 0, -1, 0, true);
+         } else {
+             refButton(startButton, "Schnellmenü", Action::Quick, 2, 0);
+@@ -966,8 +972,8 @@ private:
+             const bool cardOnly = i == 0 && library_->requiresGameCard(id);
+             const bool missing = cardOnly && !gameCardReady(id);
+             mark(cardOnly ? GameCardIcon : icons[i], box.x + 19, box.y + 18, active ? Cyan : InactiveIcon);
+-            ui_.label(missing ? "Spielkarte einlegen" : labels[i], box.x + 57, box.y + 14,
+-                      22, active ? Cyan : White, box.w - 69);
++            ui_.label(cardOnly ? (missing ? "Spielkarte einlegen" : "Spielkarte starten") : labels[i],
++                      box.x + 57, box.y + 14, 22, active ? Cyan : White, box.w - 69);
+             if (detailMotion_.ready())
+                 add(box, i == 0 ? Action::Launch : (i == 6 ? Action::Files : Action::Manage), i + 1, 0, i == 6 ? 1 : i);
+         }
+@@ -1031,7 +1037,9 @@ private:
+                 ui_.label(std::to_string(reportPage_ + 1) + " / " + std::to_string(reportPageCount()),
+                           inner + 305, 592, 16, Muted, 96);
+             }
+-            if (report_.canRemoveGame && !reportPending_)
++            if (library_->requiresGameCard(library_->idAt(selected_)))
++                refButton({inner + 405, 579, 317, 44}, "Aus Bibliothek entfernen", Action::ForgetGameCard, 1, 3);
++            else if (report_.canRemoveGame && !reportPending_)
+                 refButton({inner + 405, 579, 317, 44}, "Ganzes Spiel deinstallieren", Action::RemoveGameSelect, 1, 3);
+             return;
+         }
+@@ -1099,7 +1107,57 @@ private:
+         showGlassDialog(Overlay::RemoveGameContent);
+     }
+ 
++    bool canForgetGameCard(u64 id, const GameCardSnapshot& card) {
++        if (native_home::suspendedTitle() == id) {
++            notice("Beende zuerst das laufende Spiel.");
++            return false;
++        }
++        if (card.state == GameCardState::Unknown || card.state == GameCardState::Unreadable) {
++            notice("Spielkartenstatus nicht verfügbar. Entnimm die Karte und versuche es erneut.");
++            return false;
++        }
++        if (std::ranges::find(card.titles, id) != card.titles.end()) {
++            notice("Entnimm die Spielkarte, bevor du den Eintrag entfernst.");
++            return false;
++        }
++        return true;
++    }
++
++    void selectForgetGameCard() {
++        if (page_ != Page::Detail || section_ != Section::Contents || overlay_ != Overlay::None) return;
++        const auto id = library_->idAt(selected_);
++        if (!library_->requiresGameCard(id) || !canForgetGameCard(id, readGameCard())) return;
++        forgetCard_ = id;
++        showGlassDialog(Overlay::RemoveGameContent);
++    }
++
++    void confirmForgetGameCard() {
++        const auto id = forgetCard_;
++        if (page_ != Page::Detail || section_ != Section::Contents ||
++            id != library_->idAt(selected_) || !library_->requiresGameCard(id)) return;
++        closeOverlay();
++        auto card = readGameCard();
++        if (!canForgetGameCard(id, card)) return;
++        if (!game_card_library::forget(id)) {
++            notice("Der Eintrag konnte nicht von der microSD entfernt werden.");
++            return;
++        }
++        auto refreshed = std::make_unique<Library>(renderer_, card);
++        observeGameCard(std::move(card));
++        if (R_SUCCEEDED(refreshed->error())) library_ = std::move(refreshed);
++        else libraryRefreshQueued_ = true;
++        selected_ = std::clamp(selected_, 0, std::max(0, library_->count() - 1));
++        goHome();
++        controlCount_ = 0;
++        coverHits_ = {};
++        notice("Spielkarteneintrag entfernt.");
++    }
++
+     void confirmRemoval() {
++        if (overlay_ == Overlay::RemoveGameContent && forgetCard_) {
++            confirmForgetGameCard();
++            return;
++        }
+         if (overlay_ != Overlay::RemoveGameContent || !removal_ || removalBusy_ || worker_.busy() ||
+             page_ != Page::Detail || section_ != Section::Contents ||
+             removal_->application != library_->idAt(selected_)) return;
+@@ -1148,15 +1206,19 @@ private:
+     void removalDialog() {
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 205});
+         ui_.panel({235, 162, 810, 396});
+-        ui_.label(removalBusy_ ? "Deinstallation läuft …" : removalTitle_ + " deinstallieren?",
++        const bool forgetting = forgetCard_ != 0;
++        ui_.label(forgetting ? "Spielkarte aus Bibliothek entfernen?" :
++                  (removalBusy_ ? "Deinstallation läuft …" : removalTitle_ + " deinstallieren?"),
+                   275, 196, 34, White, 730);
+         const auto* title = library_->cached(selected_);
+         if (title) ui_.label(title->name, 275, 258, 24, White, 730, Graphics::Content::Verbatim);
+-        ui_.wrappedLabel(removalDetail_, {275, 306, 730, 60}, 20, Muted);
+-        ui_.label("Spielstände bleiben erhalten.", 275, 380, 20, White, 730);
++        ui_.wrappedLabel(forgetting ? "Beim nächsten Einlegen erscheint das Spiel erneut." : removalDetail_,
++                         {275, 306, 730, 60}, 20, Muted);
++        ui_.label(forgetting ? "Updates, DLC und Spielstände bleiben erhalten." : "Spielstände bleiben erhalten.",
++                  275, 380, 20, White, 730);
+         if (removalBusy_) return;
+         refButton({275, 468, 350, 55}, "Abbrechen", Action::Cancel, 0, 0);
+-        refButton({653, 468, 352, 55}, "Deinstallieren", Action::RemoveConfirm, 0, 1);
++        refButton({653, 468, 352, 55}, forgetting ? "Eintrag entfernen" : "Deinstallieren", Action::RemoveConfirm, 0, 1);
+     }
+ 
+     void selectSave(int index) {
+@@ -1697,7 +1759,10 @@ private:
+         switch (launchNotice_) {
+             case Notice::CheckUpdate:
+                 heading = "Spielstart blockiert";
+-                message = "Prüfe im Nintendo-HOME, ob für dieses Spiel ein Software-Update erforderlich ist.";
++                // Nintendo HOME required an update for Victor Vran in the hardware comparison.
++                message = launchNoticeTitle_ == 0x0100BB400B276000ULL
++                    ? "Überprüfen Sie die Version Ihres Spiels. Nintendo-HOME hat für Victor Vran ein Software-Update verlangt."
++                    : "Die Switch hat den Start bei der Versionsprüfung blockiert. Überprüfen Sie die Version Ihres Spiels.";
+                 break;
+             case Notice::InsertCard:
+                 heading = "Spielkarte einlegen";
+@@ -1732,6 +1797,7 @@ private:
+     void completeLaunch(native_home::GameLaunchResult launch, u64 title = 0) {
+         const Result result = launch.code;
+         launchNotice_ = native_home::gameLaunchNotice(launch);
++        launchNoticeTitle_ = title;
+         if (launchNotice_ != native_home::GameLaunchNotice::None) {
+             native_home::logLifecycle("game-launch-notice", "title=%016llX notice=%u rc=0x%08X",
+                                       static_cast<unsigned long long>(title), static_cast<unsigned>(launchNotice_), result);
+@@ -5084,6 +5150,7 @@ private:
+         if (overlay_ == Overlay::RemoveGameContent) {
+             if (removalBusy_) return;
+             removal_.reset();
++            forgetCard_ = 0;
+         }
+         if (overlay_ == Overlay::SupportInstallConfirm) {
+             showOverlay(Overlay::SupportLinks);
+@@ -5409,6 +5476,7 @@ private:
+             case Action::ModFiles: modFiles(); break;
+             case Action::RemoveContentSelect: selectRemoval(item.parameter); break;
+             case Action::RemoveGameSelect: selectRemoval(-1); break;
++            case Action::ForgetGameCard: selectForgetGameCard(); break;
+             case Action::RemoveConfirm: confirmRemoval(); break;
+             case Action::StorageOpen: show(Page::Storage); storageRefresh(); break;
+             case Action::StorageFilter: storageFilter_ = static_cast<storage_center::Filter>(item.parameter); storageBrowse(); break;

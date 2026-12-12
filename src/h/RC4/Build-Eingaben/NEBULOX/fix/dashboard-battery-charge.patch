@@ -1,0 +1,149 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -26,6 +26,7 @@
+ #include "network_settings.hpp"
+ #include "network_shield.hpp"
+ #include "tv_size.hpp"
++#include "battery_charge.hpp"
+ #include "system_memory.hpp"
+ #include "cover_touch.hpp"
+ #include "overclock_pin.hpp"
+@@ -177,6 +178,7 @@
+                         if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_ && !transferWorker_.busy()) goHome();
+                         break;
+                     case native_home::Event::Awake:
++                        chargeMonitor_.setVisible(false);
+                         musicPowerPending_ = false;
+                         sealParental();
+                         parentalPolicy_ = parental_.policy();
+@@ -196,6 +198,7 @@
+                 }
+             }
+             if (!boot_ && !native_home::dashboardHasFocus()) {
++                chargeMonitor_.setVisible(false);
+                 homeMusic_.stop();
+                 shieldOnlineRequest_.reset();
+                 pendingGameHandoff_ = {};
+@@ -454,6 +457,7 @@
+     premium::Preferences preferences_;
+     premium::Metrics metrics_;
+     bool metricsReady_ = false;
++    battery::ChargeMonitor chargeMonitor_;
+     bool sampledExtended_ = false;
+     Uint32 metricsTick_ = 0;
+     Uint32 temperatureTick_ = 0;
+@@ -770,19 +774,39 @@
+         else if (metrics_.network == "LAN") mark(3, x + 65, y + 1, White);
+         else ui_.label("—", x + 70, y, 18, Muted, 22);
+         ui_.label(metrics_.battery < 0 ? "—" : batteryText(), x + 96, y, 18, White, 66);
+-        ui_.line(x + 164, y + 5, x + 194, y + 5, White);
+-        ui_.line(x + 164, y + 16, x + 194, y + 16, White);
+-        ui_.line(x + 164, y + 5, x + 164, y + 16, White);
+-        ui_.line(x + 194, y + 5, x + 194, y + 16, White);
+-        ui_.rect({x + 196, y + 8, 3, 6}, White);
+-        if (metrics_.battery >= 0) ui_.rect({x + 167, y + 8, 25 * metrics_.battery / 100, 6}, Cyan);
+-        if (metrics_.batteryCharging) {
+-            constexpr SDL_Color charge{254, 226, 129, 255};
+-            ui_.rect({x + 201, y + 1, 16, 20}, {8, 17, 26, 249});
+-            ui_.line(x + 211, y + 3, x + 205, y + 11, charge);
+-            ui_.line(x + 205, y + 11, x + 212, y + 11, charge);
+-            ui_.line(x + 212, y + 11, x + 207, y + 19, charge);
+-        }
++        const int left = x + 164, right = x + 194;
++        const int top = y + 5, bottom = y + 16;
++        ui_.line(left, top, right, top, White);
++        ui_.line(left, bottom, right, bottom, White);
++        ui_.line(left, top, left, bottom, White);
++        ui_.line(right, top, right, bottom, White);
++        ui_.rect({right + 2, top + 3, 3, 6}, White);
++        if (metrics_.battery >= 0)
++            ui_.rect({left + 3, top + 3, 25 * metrics_.battery / 100, 6}, Cyan);
++        if (!chargeMonitor_.charging()) return;
++
++        const auto& theme = themes_.active();
++        const int centerX = (left + right) / 2;
++        const int centerY = (top + bottom + 1) / 2;
++        const auto drawBolt = [&](int cx, int cy, SDL_Color color) {
++            if (theme.style.material == themes::Material::Pixel) {
++                ui_.rect({cx + 1, cy - 4, 3, 3}, color);
++                ui_.rect({cx - 3, cy - 1, 7, 2}, color);
++                ui_.rect({cx - 3, cy + 1, 3, 3}, color);
++            } else {
++                ui_.line(cx + 3, cy - 4, cx - 4, cy, color);
++                ui_.line(cx - 4, cy, cx + 4, cy, color);
++                ui_.line(cx + 4, cy, cx - 3, cy + 3, color);
++                if (theme.style.material == themes::Material::Enamel || theme.style.material == themes::Material::Organic)
++                    ui_.roundedRect({cx - 2, cy - 1, 3, 3}, color, 1);
++            }
++        };
++        const auto outline = uiColor(theme.palette.smoke);
++        drawBolt(centerX - 1, centerY, outline);
++        drawBolt(centerX + 1, centerY, outline);
++        drawBolt(centerX, centerY - 1, outline);
++        drawBolt(centerX, centerY + 1, outline);
++        drawBolt(centerX, centerY, uiColor(theme.palette.shine));
+     }
+
+     void viewTitle(const char* label) {
+@@ -4336,12 +4360,21 @@
+         return true;
+     }
+
+-    bool moveDesignShortcut(const Control& current, int dy) {
++    bool moveDesignShortcut(const Control& current, int dx, int dy) {
+         if (page_ != Page::Design || settingsPane_ != 0 || overlay_ != Overlay::None || previewTheme_)
+             return false;
+         int row = 0;
+         int column = 0;
+-        if (dy > 0 && current.action == Action::Theme) {
++        if (!dy && dx > 0 && current.action == Action::Pane && current.parameter == 0) {
++            row = 1;
++            column = 1;
++        } else if (dy > 0 && (current.action == Action::ThemeCategory || current.action == Action::TvSizeOpen)) {
++            row = 1;
++            column = current.action == Action::ThemeCategory ? 3 : 5;
++        } else if (dy < 0 && current.action == Action::Theme) {
++            row = 0;
++            column = current.column <= 3 ? 3 : 5;
++        } else if (dy > 0 && current.action == Action::Theme) {
+             row = 2;
+             column = current.column <= 3 ? 1 : 4;
+         } else if (dy < 0 && current.action == Action::Preference &&
+@@ -4378,7 +4411,7 @@
+         }
+         if (!current) current = &controls_[0];
+         const bool currentPaneLocked = current->action == Action::Pane && paneNeedsPin(page_, current->parameter);
+-        if (moveDesignShortcut(*current, dy)) return;
++        if (moveDesignShortcut(*current, dx, dy)) return;
+         if (page_ == Page::Cheats && overlay_ == Overlay::None && cheatTab_ == 0 && !dy) {
+             if (dx > 0 && current->action == Action::RefreshCheats &&
+                 focusCheatControl(Action::CheatDisableAll)) return;
+@@ -4992,6 +5025,7 @@
+     }
+
+     void drawDashboard(float seconds) {
++        chargeMonitor_.setVisible(true);
+         homeMusic_.update(!musicPowerPending_ && preferences_.musicEnabled,
+                           preferences_.musicTrack, preferences_.musicVolume);
+         if (page_ == Page::Design && settingsPane_ == 1 && !musicListed_ && !musicListing_) refreshMusicList();
+--- a/source/premium_data.hpp
++++ b/source/premium_data.hpp
+@@ -66,7 +66,6 @@
+ struct Metrics {
+     int battery = -1;
+     int charger = -1;
+-    bool batteryCharging = false;
+     std::string network = "Unbekannt";
+     std::string ip;
+     std::uint64_t sdTotal = 0;
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -315,8 +315,6 @@
+         if (R_SUCCEEDED(psmGetBatteryChargePercentage(&level)) && level <= 100) values.battery = level;
+         PsmChargerType charger{};
+         if (R_SUCCEEDED(psmGetChargerType(&charger))) values.charger = charger;
+-        PsmBatteryChargeInfoFields charge{};
+-        if (R_SUCCEEDED(psmGetBatteryChargeInfoFields(&charge))) values.batteryCharging = charge.battery_charging;
+         psmExit();
+     }
+     if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {

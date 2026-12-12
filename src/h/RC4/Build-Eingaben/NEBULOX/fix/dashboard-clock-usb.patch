@@ -1,0 +1,131 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 6381cdf..9586313 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -43,7 +43,7 @@ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overvi
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+-                    ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh,
++                    ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, UsbFileTransfer,
+                     SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
+ 
+ struct Control {
+@@ -305,7 +305,8 @@ private:
+     bool installationPending_ = false;
+     support_install::Worker moduleInstaller_;
+     performance::Clock clockEditing_ = performance::Clock::Cpu;
+-    int clockChoice_ = 0;
++    u32 clockChoiceHz_ = 0;
++    u32 clockAutomaticHz_ = 0;
+     ControllerTab controllerTab_ = ControllerTab::Status;
+     int missionPage_ = 0;
+     bool missionLoaded_ = false;
+@@ -1056,7 +1057,14 @@ private:
+         if (end < files_.size()) button({428, 600, 174, 44}, "Nächste", Action::Scroll, 7, 2, 1);
+         if (recordings && (!recorder_.busy() || recorder_.recording()))
+             button({774, 600, 408, 44}, recorder_.recording() ? "Video beenden" : "Video aufnehmen", Action::Video, 7, 3);
+-        if (!gallery) ui_.label("Kopieren, Löschen und Installieren · Noch nicht verfügbar", 620, 614, 18, Muted, 590);
++        if (!gallery) {
++            if (choosingBackground_) {
++                ui_.label("Kopieren, Löschen und Installieren · Noch nicht verfügbar", 620, 614, 18, Muted, 590);
++            } else {
++                ui_.wrappedLabel("Kopieren, Löschen und Installieren · Noch nicht verfügbar", {624, 602, 306, 43}, 16, Muted);
++                refButton({941, 600, 267, 44}, "USB-Dateiübertragung", Action::UsbFileTransfer, 7, 3);
++            }
++        }
+     }
+ 
+     void openFile(int index) {
+@@ -1824,6 +1832,19 @@ private:
+         notice(message);
+     }
+ 
++    void openUsbFileTransfer() {
++        if (page_ != Page::Files || overlay_ != Overlay::None || choosingBackground_) return;
++        constexpr const char* path = "sdmc:/switch/haze.nro";
++        if (!hasFileHeader(path, 0x10, "NRO0")) {
++            notice("USB File Transfer fehlt oder ist ungültig. Prüfe switch/haze.nro.");
++            return;
++        }
++        finishDashboardRecording();
++        const Result rc = native_home::launchHomebrew(path);
++        if (R_FAILED(rc)) showActionFailure("USB-Dateiübertragung", rc);
++        else running_ = false;
++    }
++
+     void requestPower(native_home::PowerAction action, const char* label) {
+         finishDashboardRecording();
+         const Result rc = native_home::requestPower(action);
+@@ -2206,23 +2227,15 @@ private:
+             showActionFailure("Taktliste", rc);
+             return;
+         }
+-        clockChoice_ = 0;
+-        for (std::size_t i = 0; i < clockChoices_.count; ++i) {
+-            if (clockChoices_.rates[i] == clockState_.overrideHz[static_cast<std::size_t>(module)]) {
+-                clockChoice_ = static_cast<int>(i) + 1;
+-                break;
+-            }
+-        }
++        const auto index = static_cast<std::size_t>(clockEditing_);
++        clockChoiceHz_ = clockState_.overrideHz[index];
++        clockAutomaticHz_ = clockChoiceHz_ ? clockReferenceHz_[index] : clockState_.currentHz[index];
+         showGlassDialog(Overlay::ClockOverride);
+     }
+ 
+-    u32 selectedOverride() const {
+-        return clockChoice_ > 0 ? clockChoices_.rates[static_cast<std::size_t>(clockChoice_ - 1)] : 0;
+-    }
+-
+     void applyClockDialog() {
+         if (overlay_ != Overlay::ClockOverride) return;
+-        const auto selected = selectedOverride();
++        const auto selected = clockChoiceHz_;
+         const auto previous = clockState_.overrideHz[static_cast<std::size_t>(clockEditing_)];
+         closeOverlay();
+         if (selected == previous) return;
+@@ -2263,7 +2276,6 @@ private:
+ 
+     void clockDialog() {
+         const auto module = static_cast<std::size_t>(clockEditing_);
+-        const auto hz = selectedOverride();
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 210});
+         ui_.panel({237, 114, 806, 492});
+         ui_.label(std::string(clockNames[module]) + "-Takt einstellen", 278, 148, 34, White, 714);
+@@ -2276,7 +2288,7 @@ private:
+         ui_.centered("Ist-Takt: " + current + "    ·    Aktive Vorgabe: " + clockOverride(clockState_.overrideHz[module]),
+                      {278, 325, 725, 44}, 18, Muted);
+         ui_.centered("Standard  −  neue Vorgabe", {384, 373, 513, 29}, 18, Muted);
+-        ui_.centered(clockStandard(module) + "  −  " + clockOverride(hz), {384, 411, 513, 54}, 26, White);
++        ui_.centered(clockStandard(module) + "  −  " + clockOverride(clockChoiceHz_), {384, 411, 513, 54}, 26, White);
+         // Keep both buttons in the focus order when the selection reaches a limit.
+         refButton({278, 403, 96, 63}, "−", Action::ClockAdjust, 1, 0, -1, -1);
+         refButton({907, 403, 96, 63}, "+", Action::ClockAdjust, 1, 1, -1, 1);
+@@ -2831,11 +2843,13 @@ private:
+             case Action::ClockConfigure: openClockDialog(item.parameter); break;
+             case Action::ClockAdjust:
+                 if (overlay_ == Overlay::ClockOverride)
+-                    clockChoice_ = std::clamp(clockChoice_ + item.parameter, 0, static_cast<int>(clockChoices_.count));
++                    clockChoiceHz_ = performance::stepClockChoice(clockChoices_, clockChoiceHz_,
++                                                                  clockAutomaticHz_, item.parameter);
+                 break;
+             case Action::ClockApply: applyClockDialog(); break;
+             case Action::ClockResetOpen: openClockReset(); break;
+             case Action::ClockResetApply: applyClockReset(); break;
++            case Action::UsbFileTransfer: openUsbFileTransfer(); break;
+             case Action::FanRefresh: sampledPerformancePane_ = -1; metricsReady_ = false; break;
+             case Action::SupportHelp: openSupportLinks(item.parameter); break;
+             case Action::SupportDownload: startSupportDownload(false); break;
+@@ -2889,6 +2903,11 @@ private:
+     }
+ 
+     void move(int dx, int dy) {
++        if (overlay_ == Overlay::ClockOverride) {
++            if (dy) row_ = std::clamp(row_ - dy, 0, 1);
++            else column_ = std::clamp(column_ + dx, 0, 1);
++            return;
++        }
+         if (spatialPage() || glassDialogOpen()) { moveSpatial(dx, dy); return; }
+         const bool home = page_ == Page::Home && overlay_ == Overlay::None;
+         if (home) {

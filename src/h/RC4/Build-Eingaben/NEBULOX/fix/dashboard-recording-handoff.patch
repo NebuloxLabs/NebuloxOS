@@ -1,0 +1,170 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 4b39e65..f9e86e0 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -50,7 +50,7 @@ enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, Clock
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+-                    Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
++                    Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+                     WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline };
+@@ -139,7 +139,7 @@ public:
+                 homebrewUsb_.update(false, SDL_GetTicks());
+                 pendingHomebrewLaunch_ = false;
+                 if (recorder_.recording()) {
+-                    recorder_.stop();
++                    recorder_.stop("focus-lost");
+                     native_home::logLifecycle("video-stop", "reason=focus-lost");
+                 }
+                 padUpdate(&pad_);
+@@ -180,6 +180,7 @@ public:
+             pollManagement();
+             pollSupportInstallation();
+         }
++        finishDashboardRecording("applet-exit");
+         return true;
+     }
+ 
+@@ -1460,6 +1461,7 @@ private:
+         launchError_ = result;
+         launchErrorTime_ = SDL_GetTicks();
+         if (R_SUCCEEDED(result)) {
++            recorder_.stop("game-handoff");
+             native_home::logMemory("application-handoff");
+             running_ = false;
+         }
+@@ -1616,7 +1618,7 @@ private:
+ 
+     void toggleVideo() {
+         if (recorder_.recording()) {
+-            recorder_.stop();
++            recorder_.stop("user");
+             native_home::logLifecycle("video-stop", "reason=user");
+             return;
+         }
+@@ -1632,6 +1634,7 @@ private:
+             return;
+         }
+         native_home::logMemory("video-started");
++        notice("HOME-Aufnahme läuft. Für einen Spielclip im Spiel die Capture-Taste halten.");
+     }
+ 
+     void pollVideo() {
+@@ -1657,10 +1660,10 @@ private:
+             notice(saved->path.empty() ? "Video konnte nicht gespeichert werden." : "Videodatei liegt als .avi.part auf der microSD.");
+             return;
+         }
+-        if (page_ == Page::Gallery && !titleAlbum_) refreshFiles();
++        if (running_ && page_ == Page::Gallery && !titleAlbum_) refreshFiles();
+         char rate[32]{};
+         if (saved->frames > 1) std::snprintf(rate, sizeof(rate), "%.1f FPS · ", saved->actualFps());
+-        notice(std::string("Video gespeichert · ") + rate + name);
++        notice(std::string("HOME-Video gespeichert · ") + rate + name);
+     }
+ 
+     void fileView(bool gallery) {
+@@ -1675,8 +1678,9 @@ private:
+                 ui_.label("Videodatei", 774, 232, 22, White, 410);
+                 ui_.wrappedLabel(clip.path, {774, 271, 408, 101}, 18, Muted);
+             }
+-            ui_.wrappedLabel("Spielclips: Aufnahmetaste im kompatiblen Spiel gedrückt halten. Wiedergabe im Switch-Album.",
+-                             {774, 407, 420, 82}, 18, Muted);
++            ui_.wrappedLabel("Spielclips bei kompatiblen Spielen speichern: Capture-Taste im Spiel halten. "
++                             "Im Switch-Album findest du die letzten bis zu 30 Sekunden.",
++                             {774, 380, 420, 110}, 18, Muted);
+         }
+         if (!filesAvailable_ || files_.empty()) ui_.label(filesAvailable_ ? "Keine Einträge"
+             : "Ordner in diesem Startkontext nicht verfügbar", 73, 222, 22, White, 1080);
+@@ -1693,8 +1697,11 @@ private:
+         if (!gallery && filePath_ != "sdmc:/") button({52, 600, 174, 44}, "Überordner", Action::Parent, 7, 0);
+         if (filePage_) button({240, 600, 174, 44}, "Vorherige", Action::Scroll, 7, 1, -1);
+         if (end < files_.size()) button({428, 600, 174, 44}, "Nächste", Action::Scroll, 7, 2, 1);
+-        if (recordings && (!recorder_.busy() || recorder_.recording()))
+-            button({774, 600, 408, 44}, recorder_.recording() ? "Video beenden" : "Video aufnehmen", Action::Video, 7, 3);
++        if (recordings) {
++            if (!recorder_.busy() || recorder_.recording())
++                button({774, 600, 214, 44}, recorder_.recording() ? "HOME-Aufnahme aus" : "HOME aufnehmen", Action::Video, 7, 3);
++            refButton({999, 600, 203, 44}, "Switch-Album", Action::SystemAlbum, 7, 4);
++        }
+         if (!gallery) {
+             if (choosingBackground_) {
+                 ui_.label("Kopieren, Löschen und Installieren · Noch nicht verfügbar", 620, 614, 18, Muted, 590);
+@@ -3040,8 +3047,9 @@ private:
+         noticeTick_ = SDL_GetTicks();
+     }
+ 
+-    void finishDashboardRecording() {
++    void finishDashboardRecording(const char* reason = "requested") {
+         if (!recorder_.busy()) return;
++        recorder_.stop(reason);
+         recorder_.finish();
+         pollVideo();
+     }
+@@ -4041,8 +4049,8 @@ private:
+         if (quickMenuAvailable())
+             ui_.label(preferences_.quickKey ? "ZL + ZR  Schnellmenü" : "+  Schnellmenü", 996, 674, 18, Muted, 231);
+         const bool recording = recorder_.recording();
+-        const char* videoLabel = recorder_.busy() ? "Video wird gespeichert" : "− Video aufnehmen";
+-        if (recording) videoLabel = "− Aufnahme beenden";
++        const char* videoLabel = recorder_.busy() ? "HOME-Video speichern …" : "− HOME aufnehmen";
++        if (recording) videoLabel = "− HOME-Aufnahme aus";
+         ui_.label(videoLabel, 795, 674, 18, recording ? SDL_Color{255, 150, 145, 255} : Muted, 193);
+         if (R_FAILED(launchError_) && SDL_GetTicks() - launchErrorTime_ < 5500 &&
+             (page_ == Page::Home || page_ == Page::Detail)) {
+@@ -4411,6 +4419,14 @@ private:
+                 openFile(item.parameter);
+                 break;
+             case Action::Video: toggleVideo(); break;
++            case Action::SystemAlbum: {
++                finishDashboardRecording("system-album");
++                const auto rc = albumLaShowAllAlbumFiles();
++                native_home::logLifecycle("system-album-result", "rc=0x%08X", rc);
++                if (R_FAILED(rc)) showActionFailure("Switch-Album öffnen", rc);
++                else refreshFiles();
++                break;
++            }
+             case Action::OpenFile: openFile(item.parameter); break;
+             case Action::Parent: {
+                 const auto parent = filePath_.substr(0, std::max<size_t>(6, filePath_.find_last_of('/')));
+@@ -4449,8 +4465,10 @@ private:
+             case Action::Resume: {
+                 if (!native_home::suspendedTitle()) { notice("Kein pausiertes Spiel."); break; }
+                 const Result rc = native_home::resumeGame();
+-                if (R_SUCCEEDED(rc)) running_ = false;
+-                else {
++                if (R_SUCCEEDED(rc)) {
++                    recorder_.stop("game-handoff");
++                    running_ = false;
++                } else {
+                     char code[52]{};
+                     std::snprintf(code, sizeof(code), "Fortsetzen fehlgeschlagen (0x%08X).", rc);
+                     notice(code);
+diff --git a/source/video_capture.hpp b/source/video_capture.hpp
+index c69953d..dbba62a 100644
+--- a/source/video_capture.hpp
++++ b/source/video_capture.hpp
+@@ -41,7 +41,7 @@ public:
+ 
+     const char* start(SDL_Renderer* renderer, std::uint32_t ticks);
+     void capture(SDL_Renderer* renderer, std::uint32_t ticks, float renderSeconds);
+-    void stop();
++    void stop(const char* reason = "requested");
+     void finish();
+     bool busy() const { return running_; }
+     bool recording() const { return running_ && !stopping_ && !done_.load(std::memory_order_acquire); }
+diff --git a/source/video_capture.cpp b/source/video_capture.cpp
+index d9ea504..3ec6027 100644
+--- a/source/video_capture.cpp
++++ b/source/video_capture.cpp
+@@ -171,7 +171,7 @@ void DashboardRecorder::capture(SDL_Renderer* renderer, std::uint32_t ticks, flo
+     mutexUnlock(&mutex_);
+ }
+ 
+-void DashboardRecorder::stop() { stopFor("requested"); }
++void DashboardRecorder::stop(const char* reason) { stopFor(reason); }
+ 
+ void DashboardRecorder::stopFor(const char* reason) {
+     if (!running_ || stopping_) return;

@@ -1,0 +1,435 @@
+diff --git a/source/coverflow.cpp b/source/coverflow.cpp
+index b8ebe90..c5d82fb 100644
+--- a/source/coverflow.cpp
++++ b/source/coverflow.cpp
+@@ -6,9 +6,7 @@
+ #include <cmath>
+ 
+ namespace {
+-constexpr float HalfWidth = 125;
+-constexpr float HalfHeight = 147;
+-constexpr float Front = -12;
++constexpr float Front = home_case::Front;
+ constexpr float Back = 16;
+ 
+ SDL_Color rgba(SDL_Color color, float opacity) {
+@@ -80,7 +78,7 @@ void shell(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::Outl
+         if ((b.x - a.x) * (c.y - a.y) <= (b.y - a.y) * (c.x - a.x)) continue;
+         const int v = 4 * faces;
+         const auto light = [&](size_t k, bool edge) {
+-            const float height = (outline[k].y + HalfHeight) / (2 * HalfHeight);
++            const float height = (outline[k].y + home_case::HalfHeight) / (2 * home_case::HalfHeight);
+             if (palette) {
+                 const auto top = edge ? palette->metal : palette->smoke;
+                 const float f = 1 - height * .74f;
+@@ -100,39 +98,6 @@ void shell(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::Outl
+     if (faces) SDL_RenderGeometry(renderer, nullptr, vertices.data(), faces * 4, indices.data(), faces * 6);
+ }
+ 
+-enum class Surface { Art, Floor, Glaze };
+-
+-void artwork(SDL_Renderer* renderer, const flow::CasePose& pose, SDL_Texture* cover,
+-             SDL_Color tint, const cover::Slices& slices, Surface surface) {
+-    std::array<SDL_Vertex, 2 * cover::Slices::Capacity> vertices{};
+-    std::array<int, 6 * (cover::Slices::Capacity - 1)> indices{};
+-    for (int slice = 0; slice < slices.count; ++slice) {
+-        const auto [x, inset] = slices.values[slice];
+-        const float u = (x + cover::ArtHalf) / (2 * cover::ArtHalf);
+-        const float v = inset / (2 * cover::ArtHalf);
+-        auto top = pose.project(x, cover::ArtTop + inset, Front);
+-        auto bottom = pose.project(x, surface == Surface::Glaze ? -51 : cover::ArtBottom - inset, Front);
+-        auto topTint = tint;
+-        auto bottomTint = tint;
+-        if (surface == Surface::Floor) {
+-            top.y = pose.floor() + (bottom.y - top.y) * 0.24f;
+-            bottom.y = pose.floor() + 4;
+-            topTint.a = 0;
+-            bottomTint = rgba(tint, 0.25f);
+-        } else if (surface == Surface::Glaze) {
+-            bottomTint.a = 0;
+-        }
+-        const int p = 2 * slice;
+-        vertices[p] = vertex(top, topTint, u, v);
+-        vertices[p + 1] = vertex(bottom, bottomTint, u, 1.0f - v);
+-        if (slice + 1 < slices.count) {
+-            const int quad[]{p, p + 2, p + 3, p, p + 3, p + 1};
+-            std::copy_n(quad, 6, indices.data() + 6 * slice);
+-        }
+-    }
+-    SDL_RenderGeometry(renderer, cover, vertices.data(), 2 * slices.count, indices.data(), 6 * (slices.count - 1));
+-}
+-
+ void sweepCover(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::Outline& outline,
+                 polish::Light light, float opacity, const themes::Palette* palette) {
+     constexpr size_t capacity = cover::Polygon{}.points.size();
+@@ -238,9 +203,7 @@ void Coverflow::setStyle(bool reflections, int rounding, int shadows, int pace)
+ }
+ 
+ void Coverflow::updateShape() {
+-    artSlices_ = {cover::slices(rounding_, false), cover::slices(rounding_, true)};
+-    artOutline_ = cover::outline(cover::ArtHalf, cover::ArtHalf, cover::ArtY, rounding_);
+-    shell_ = cover::outline(HalfWidth, HalfHeight, 0, rounding_);
++    caseOutline_ = cover::outline(home_case::HalfWidth, home_case::HalfHeight, 0, rounding_ * .5f);
+ }
+ 
+ SDL_Rect Coverflow::stage() const {
+@@ -301,56 +264,8 @@ void Coverflow::background(const Title* selected, float seconds) {
+     shade(640, flow::FloorY, 620, 96, {24, 63, 85, 28});
+ }
+ 
+-void Coverflow::drawCase(const flow::CasePose& pose, SDL_Texture* cover, float front,
+-                         float opacity, bool focused, float floor, polish::Light sweep, float strength) const {
+-    const auto* palette = theme_->original() ? nullptr : &theme_->palette;
+-    const auto tone = [&](glass::Color themed, SDL_Color original) {
+-        if (!palette) return original;
+-        return SDL_Color{themed.r, themed.g, themed.b, original.a};
+-    };
+-    const auto& colors = theme_->palette;
+-    const auto outer = pose.face(-HalfWidth, -HalfHeight, HalfWidth, HalfHeight, Front);
+-    const auto bottom = pose.project(0, HalfHeight, Front);
+-    shade(bottom.x, bottom.y + 15, (outer[2].x - outer[3].x) * 0.75f, 34,
+-          rgba({1, 4, 12, 157}, opacity * shadows_));
+-    if (cover && reflections_ && floor > 0 && !budget_.reduced() && front > 0.10f)
+-        artwork(renderer_, pose, cover, rgba(tone(colors.shine, {159, 193, 216, 97}), opacity * front * floor), artSlices_[1], Surface::Floor);
+-    if (focused)
+-        shade(bottom.x, bottom.y - 48, 177, 143, rgba(tone(colors.secondary, {40, 163, 202, 65}), front * opacity));
+-
+-    shell(renderer_, pose, shell_, opacity, palette);
+-    const auto rim = focused ? Cyan : tone(colors.icon, {89, 116, 146, 201});
+-    plate(renderer_, pose, HalfWidth, HalfHeight, rounding_,
+-          rgba(rim, opacity * (focused ? 0.63f : 0.45f)), rgba(tone(colors.metal, {23, 40, 57, 255}), opacity));
+-    plate(renderer_, pose, HalfWidth - 1, HalfHeight - 1, std::max(0, rounding_ - 1),
+-          rgba(tone(colors.metal, {18, 37, 54, 255}), opacity), rgba(tone(colors.smoke, {3, 14, 24, 255}), opacity));
+-
+-    const auto light = static_cast<Uint8>(151 + front * 104);
+-    if (cover) {
+-        artwork(renderer_, pose, cover, rgba({light, light, light, 255}, opacity),
+-                artSlices_[budget_.reduced()], Surface::Art);
+-        if (reflections_ && front > 0.45f && (!budget_.reduced() || focused)) {
+-            artwork(renderer_, pose, nullptr, rgba(tone(colors.shine, {223, 242, 255, 36}), opacity * front),
+-                    artSlices_[1], Surface::Glaze);
+-        }
+-        if (sweep.opacity > 0)
+-            sweepCover(renderer_, pose, artOutline_, sweep, opacity * strength * theme_->layout.shimmerStrength, palette);
+-    } else {
+-        artwork(renderer_, pose, nullptr, rgba(tone(colors.metal, {20, 39, 60, 255}), opacity),
+-                artSlices_[1], Surface::Art);
+-        const flow::Quad diamond{pose.project(0, -46, Front), pose.project(31, -15, Front),
+-                                 pose.project(0, 16, Front), pose.project(-31, -15, Front)};
+-        fill(renderer_, diamond, rgba(tone(colors.icon, {72, 115, 143, 255}), opacity), rgba(tone(colors.secondary, {11, 70, 103, 255}), opacity));
+-    }
+-
+-    fill(renderer_, pose.face(-115, 107, 115, 109, Front), rgba(tone(colors.icon, {108, 146, 177, 103}), opacity),
+-         rgba(tone(colors.metal, {69, 102, 132, 69}), opacity));
+-    fill(renderer_, pose.face(-34, 126, 34, 129, Front), rgba(rim, opacity * (0.35f + front * 0.65f)),
+-         rgba(rim, opacity * (0.35f + front * 0.65f)));
+-}
+-
+-void Coverflow::drawHomeCase(const flow::CasePose& pose, const Title* title, float sharpness,
+-                             float opacity, polish::Light sweep, float strength) const {
++void Coverflow::drawCase(const flow::CasePose& pose, const Title* title, float sharpness,
++                         float opacity, polish::Light sweep, float strength, float floor) const {
+     const auto& palette = theme_->palette;
+     const auto base = uiColor(palette.smoke);
+     const auto metal = uiColor(palette.metal);
+@@ -359,7 +274,7 @@ void Coverflow::drawHomeCase(const flow::CasePose& pose, const Title* title, flo
+     const auto shine = uiColor(palette.shine);
+     const auto width = home_case::HalfWidth;
+     const auto height = home_case::HalfHeight;
+-    const auto radius = home_case::Radius;
++    const float radius = rounding_ * .5f;
+     const auto quad = pose.face(-width, -height, width, height, home_case::Front);
+     const auto bottom = pose.project(0, height, home_case::Front);
+     auto* texture = title ? title->cover : nullptr;
+@@ -373,17 +288,17 @@ void Coverflow::drawHomeCase(const flow::CasePose& pose, const Title* title, flo
+     if (shadows_ > 0)
+         shade(bottom.x, pose.floor() + 4, screenWidth * .73f, 23,
+               rgba({1, 4, 10, 132}, opacity * shadows_ * (.55f + .45f * sharpness)));
+-    if (texture && reflections_ && (!reduced || sharpness > .82f)) {
++    if (texture && floor > 0 && reflections_ && (!reduced || sharpness > .82f)) {
+         auto tint = mix(shine, SDL_Color{184, 194, 210, 255}, .70f);
+         tint.a = glass::byte(46 * (.22f + .78f * sharpness));
+-        printOnCase(renderer_, pose, texture, print, rgba(tint, opacity), 3, true);
++        printOnCase(renderer_, pose, texture, print, rgba(tint, opacity * floor), 3, true);
+     }
+ 
+-    shell(renderer_, pose, homeOutline_, opacity, &palette);
++    shell(renderer_, pose, caseOutline_, opacity, &palette);
+     const auto edge = mix(ink, shine, .24f + .20f * sharpness);
+     plate(renderer_, pose, width, height, radius,
+           rgba(edge, opacity), rgba(mix(base, ink, .30f), opacity));
+-    plate(renderer_, pose, width - 1.7f, height - 1.7f, radius - 1.7f,
++    plate(renderer_, pose, width - 1.7f, height - 1.7f, std::max(0.0f, radius - 1.7f),
+           rgba(mix(base, ink, .91f * faceLight), opacity), rgba(mix(base, ink, .43f * faceLight), opacity));
+ 
+     if (texture) {
+@@ -394,10 +309,10 @@ void Coverflow::drawHomeCase(const flow::CasePose& pose, const Title* title, flo
+     if (reflections_ && (!reduced || sharpness > .7f)) {
+         auto glaze = mix(shine, SDL_Color{238, 245, 255, 255}, .76f);
+         glaze.a = glass::byte(29 + 24 * sharpness);
+-        glazeCase(renderer_, pose, homeOutline_, rgba(glaze, opacity), reduced);
++        glazeCase(renderer_, pose, caseOutline_, rgba(glaze, opacity), reduced);
+     }
+     if (sweep.opacity > 0)
+-        sweepCover(renderer_, pose, homeOutline_, sweep, opacity * strength * theme_->layout.shimmerStrength * .75f,
++        sweepCover(renderer_, pose, caseOutline_, sweep, opacity * strength * theme_->layout.shimmerStrength * .75f,
+                    &palette);
+ }
+ CoverHits Coverflow::draw(const Library& library, bool focused, int selected, polish::Light sweep, float strength) const {
+@@ -410,7 +325,7 @@ CoverHits Coverflow::draw(const Library& library, bool focused, int selected, po
+         const auto casePose = pose(offset);
+         const float opacity = flow::smooth((range - std::abs(offset)) / .57f);
+         const float sharpness = std::exp(-1.9f * std::abs(offset));
+-        drawHomeCase(casePose, library.cached(index), sharpness, opacity,
++        drawCase(casePose, library.cached(index), sharpness, opacity,
+                      focused && index == selected ? sweep : polish::Light{}, strength);
+         if (opacity > .32f) {
+             hits.items[hits.count++] = {index, casePose.face(-home_case::HalfWidth, -home_case::HalfHeight,
+@@ -421,26 +336,27 @@ CoverHits Coverflow::draw(const Library& library, bool focused, int selected, po
+     return hits;
+ }
+ 
+-void Coverflow::drawDetail(const Library& library, int selected, const flow::DetailPose& detail) const {
++void Coverflow::drawDetail(const Library& library, int selected, const flow::DetailPose& detail,
++                           polish::Light sweep, float strength) const {
+     const float range = budget_.reduced() ? flow::ReducedRange : flow::FullRange;
++    // At the handoff both views use the displayed HOME position, even during a fast scroll.
++    const float position = std::lerp(homeSlide_.position(), position_, detail.lift);
+     if (detail.remainingCases > 0) {
+         const auto frame = stage();
+         SDL_RenderSetClipRect(renderer_, &frame);
+-        flow::forVisible(position_, library.count(), range, [&](int index, float offset) {
++        flow::forVisible(position, library.count(), range, [&](int index, float offset) {
+             if (index == selected) return;
+-            const auto* title = library.cached(index);
+             const float slide = (index < selected ? -155 : 155) * (1.0f - detail.remainingCases);
+-            const float opacity = std::clamp((range - std::abs(offset)) / 0.46f, 0.0f, 1.0f);
+-            const float focus = 0.28f + 0.72f * std::exp(-1.7f * std::abs(offset));
+-            drawCase(pose(offset, 0, 0, slide), title ? title->cover : nullptr,
+-                     focus, opacity * detail.remainingCases, false, detail.remainingCases);
++            const float opacity = flow::smooth((range - std::abs(offset)) / .57f) * detail.remainingCases;
++            const float sharpness = std::exp(-1.9f * std::abs(offset));
++            drawCase(pose(offset, 0, 0, slide), library.cached(index), sharpness, opacity, {}, 0,
++                     detail.remainingCases);
+         });
+         SDL_RenderSetClipRect(renderer_, nullptr);
+     }
+ 
+-    const auto* title = library.cached(selected);
+-    const float offset = selected - position_;
+-    const float focus = 0.28f + 0.72f * std::exp(-1.7f * std::abs(offset));
+-    drawCase(pose(offset, detail.lift, detail.dock), title ? title->cover : nullptr,
+-             std::lerp(focus, 1.0f, detail.lift), 1, true, detail.remainingCases);
++    const float offset = selected - position;
++    const float sharpness = std::exp(-1.9f * std::abs(offset));
++    drawCase(pose(offset, detail.lift, detail.dock), library.cached(selected),
++             std::lerp(sharpness, 1.0f, detail.lift), 1, sweep, strength, detail.remainingCases);
+ }
+diff --git a/source/coverflow.hpp b/source/coverflow.hpp
+index 7a72509..7619621 100644
+--- a/source/coverflow.hpp
++++ b/source/coverflow.hpp
+@@ -30,7 +30,8 @@ public:
+     void update(Library& library, int selected, float seconds);
+     void background(const Title* selected, float seconds);
+     CoverHits draw(const Library& library, bool focused, int selected, polish::Light sweep, float strength) const;
+-    void drawDetail(const Library& library, int selected, const flow::DetailPose& detail) const;
++    void drawDetail(const Library& library, int selected, const flow::DetailPose& detail,
++                    polish::Light sweep = {}, float strength = 0) const;
+ 
+ private:
+     SDL_Renderer* renderer_;
+@@ -41,19 +42,14 @@ private:
+     int rounding_ = 12;
+     float shadows_ = 1;
+     float pace_ = 1;
+-    std::array<cover::Slices, 2> artSlices_{};
+-    cover::Outline artOutline_{};
+-    cover::Outline shell_{};
+-    const cover::Outline homeOutline_ = cover::outline(home_case::HalfWidth, home_case::HalfHeight, 0, home_case::Radius);
++    cover::Outline caseOutline_{};
+ 
+     const themes::Spec* theme_ = &themes::Catalog.front();
+     flow::CasePose pose(float offset, float lift = 0, float dock = 0, float slide = 0) const;
+     void updateShape();
+     std::array<float, 3> ambient_{24, 102, 137};
+ 
+-    void drawCase(const flow::CasePose& pose, SDL_Texture* cover, float focus,
+-                  float opacity, bool focused, float floor = 1.0f, polish::Light sweep = {}, float strength = 0) const;
+-    void drawHomeCase(const flow::CasePose& pose, const Title* title, float sharpness,
+-                      float opacity, polish::Light sweep, float strength) const;
++    void drawCase(const flow::CasePose& pose, const Title* title, float sharpness,
++                  float opacity, polish::Light sweep, float strength, float floor = 1) const;
+     void shade(float x, float y, float width, float height, SDL_Color color) const;
+ };
+diff --git a/source/graphics.cpp b/source/graphics.cpp
+index bed999b..9ab54aa 100644
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -304,23 +304,24 @@ void Graphics::panel(SDL_Rect box, bool focused, bool selected, bool header) {
+ }
+ 
+ void Graphics::panelSweep(SDL_Rect box, polish::Light light, float strength) {
+-    if (!glassEffects_ || light.opacity <= 0 || box.w <= 36) return;
+-    const float left = box.x + 14;
+-    const float right = box.x + box.w - 14;
+-    const float middle = std::lerp(left - 34, right + 34, polish::ease(light.phase));
++    if (!glassEffects_ || light.opacity <= 0 || box.w < 16 || box.h < 16) return;
++    const float inset = std::clamp(box.w * .095f, 5.0f, 14.0f);
++    const float side = std::clamp(box.w * .22f, 7.0f, 34.0f);
++    const float left = box.x + inset;
++    const float right = box.x + box.w - inset;
++    const float middle = std::lerp(left - side, right + side, polish::ease(light.phase));
+     auto tint = palette_ ? uiColor(palette_->shimmer) : SDL_Color{107, 220, 248, 255};
+     const SDL_Color clear{tint.r, tint.g, tint.b, 0};
+-    const float top = box.y + 7;
+-    const float bottom = box.y + box.h - 9;
++    const float top = box.y + std::min(7.0f, .18f * box.h);
++    const float bottom = box.y + .78f * box.h;
+     constexpr int indices[]{0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4};
+-    const float width = 34;
+     SDL_Vertex vertices[6]{};
+     for (int i = 0; i < 3; ++i) {
+-        const float x = std::clamp(middle + (i - 1) * width, left, right);
+-        const float edge = std::clamp(std::min(x - left, right - x) / 24.0f, 0.0f, 1.0f);
++        const float x = std::clamp(middle + (i - 1) * side, left, right);
++        const float edge = std::clamp(std::min(x - left, right - x) / std::min(24.0f, side), 0.0f, 1.0f);
+         tint.a = glass::byte((i == 1 ? 78 : 0) * edge * light.opacity * strength * opacity_ / 255);
+         vertices[i * 2] = {{x, top}, tint, {}};
+-        vertices[i * 2 + 1] = {{std::max(left, x - 13), bottom}, clear, {}};
++        vertices[i * 2 + 1] = {{std::max(left, x - .38f * side), bottom}, clear, {}};
+     }
+     SDL_RenderGeometry(renderer_, nullptr, vertices, 6, indices, 12);
+ }
+diff --git a/source/main.cpp b/source/main.cpp
+index 6e9ae81..830528d 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -238,10 +238,7 @@ private:
+     video::DashboardRecorder recorder_;
+     CoverHits coverHits_;
+     polish::SelectionLights selectionLights_;
+-    polish::OneShot sidebarSweep_;
+-    polish::Light sidebarLight_;
+-    Page sidebarPage_ = Page::Home;
+-    int sidebarSelection_ = 0;
++    polish::MenuSweep menuSweep_;
+     flow::DetailMotion detailMotion_;
+     std::array<float, 7> tileHighlight_{};
+     Section section_ = Section::Overview;
+@@ -549,10 +546,9 @@ private:
+     }
+ 
+     void refButton(SDL_Rect box, const char* label, Action action, int row, int column,
+-                   int icon = -1, int parameter = 0, bool selected = false, polish::Light sweep = {}) {
++                   int icon = -1, int parameter = 0, bool selected = false) {
+         const bool active = focus(row, column);
+         ui_.panel(box, active, selected);
+-        if (sweep.opacity > 0) ui_.panelSweep(box, sweep, polish::intensity(preferences_.effectLevel));
+         const SDL_Color color = active || selected ? Cyan : White;
+         if (icon < 0) ui_.centered(label, {box.x + 8, box.y, box.w - 16, box.h}, 22, color);
+         else {
+@@ -700,7 +696,10 @@ private:
+             home(false);
+             ui_.setOpacity(1.0f);
+         }
+-        coverflow_.drawDetail(*library_, selected_, pose);
++        const bool gleam = preferences_.motion && preferences_.glassEffects && preferences_.coverSweep;
++        const auto sheen = gleam ? polish::Light{pose.dock, polish::ease(pose.dock * 5) *
++            polish::ease((1 - pose.dock) * 3)} : polish::Light{};
++        coverflow_.drawDetail(*library_, selected_, pose, sheen, polish::intensity(preferences_.effectLevel));
+         if (pose.panel <= 0.001f) return;
+ 
+         const auto* title = library_->cached(selected_);
+@@ -1621,8 +1620,7 @@ private:
+         for (size_t i = 0; i < names.size(); ++i) {
+             const SDL_Rect item{bounds.x + 13, bounds.y + 12 + static_cast<int>(i) * 67, bounds.w - 26, 57};
+             refButton(item, names[i], Action::Pane, static_cast<int>(i) + 1, 0,
+-                      icons[i], static_cast<int>(i), selected == static_cast<int>(i),
+-                      selected == static_cast<int>(i) ? sidebarLight_ : polish::Light{});
++                      icons[i], static_cast<int>(i), selected == static_cast<int>(i));
+         }
+     }
+ 
+@@ -3208,6 +3206,22 @@ private:
+         else showActionFailure("Homebrew-Start", rc);
+     }
+ 
++    void drawMenuSweep(float seconds) {
++        const bool enabled = preferences_.motion && preferences_.glassEffects &&
++            (page_ != Page::Detail || detailMotion_.ready()) &&
++            (overlay_ != Overlay::Quick || (quickOpening_ && quickProgress_ >= .88f));
++        const auto end = controls_.begin() + controlCount_;
++        const auto active = std::find_if(controls_.begin(), end,
++            [&](const Control& item) { return focus(item.row, item.column); });
++        std::optional<polish::MenuFocus> key;
++        if (active != end)
++            key = polish::MenuFocus{static_cast<int>(page_), static_cast<int>(overlay_), active->row,
++                                   active->column, static_cast<int>(active->action), active->parameter};
++        const auto light = menuSweep_.update(key, seconds, enabled);
++        if (key && light.opacity > 0)
++            ui_.panelSweep(active->box, light, polish::intensity(preferences_.effectLevel));
++    }
++
+     void drawDashboard(float seconds) {
+         const auto previousUsbState = homebrewUsb_.state();
+         homebrewUsb_.update(page_ == Page::Apps && overlay_ == Overlay::None, SDL_GetTicks());
+@@ -3284,13 +3298,6 @@ private:
+         }
+         if (page_ == Page::Home || page_ == Page::Files || page_ == Page::Gallery || page_ == Page::AppInfo) header();
+         else if (page_ != Page::Power) status(1038, 27);
+-        const bool sidebarActive = page_ == Page::System || page_ == Page::Design;
+-        const int currentPane = page_ == Page::System ? systemPane_ : settingsPane_;
+-        const bool categoryChanged = page_ == sidebarPage_ && currentPane != sidebarSelection_;
+-        sidebarLight_ = sidebarSweep_.update(seconds, 0.48f, categoryChanged,
+-            sidebarActive && overlay_ == Overlay::None && preferences_.motion && preferences_.glassEffects);
+-        sidebarPage_ = page_;
+-        sidebarSelection_ = currentPane;
+         const bool homeActive = page_ == Page::Home && overlay_ == Overlay::None;
+         const bool homeHasSelection = homeActive && selected_ >= 0 && selected_ < library_->count();
+         selectionLights_.update(homeHasSelection ? library_->idAt(selected_) : 0, homeHasSelection && coverFocused(),
+@@ -3346,6 +3353,7 @@ private:
+                 column_ = next.column;
+             }
+         }
++        drawMenuSweep(seconds);
+         recorder_.capture(renderer_, SDL_GetTicks());
+         ui_.end();
+     }
+diff --git a/source/polish_motion.hpp b/source/polish_motion.hpp
+index b8f950a..299b120 100644
+--- a/source/polish_motion.hpp
++++ b/source/polish_motion.hpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <optional>
+ 
+ namespace polish {
+ inline float ease(float value) {
+@@ -28,6 +29,24 @@ private:
+     float phase_ = 1;
+ };
+ 
++struct MenuFocus {
++    int page, overlay, row, column, action, parameter;
++    bool operator==(const MenuFocus&) const = default;
++};
++
++class MenuSweep {
++public:
++    Light update(std::optional<MenuFocus> focus, float seconds, bool enabled) {
++        const bool changed = focus != previous_;
++        previous_ = enabled ? focus : std::nullopt;
++        return animation_.update(seconds, .48f, changed, enabled && focus.has_value());
++    }
++
++private:
++    OneShot animation_;
++    std::optional<MenuFocus> previous_;
++};
++
+ class SelectionLights {
+ public:
+     void update(std::uint64_t title, bool focused, float seconds, bool sweepOn, bool pulseOn,

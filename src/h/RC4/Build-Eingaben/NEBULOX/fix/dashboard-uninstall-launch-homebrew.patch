@@ -1,0 +1,347 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 5225ed7..492f1a0 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -37,20 +37,21 @@ constexpr const char* BackgroundPath = "romfs:/dashboard.jpg";
+ constexpr const char* LogoPath = "romfs:/neboluxlogo_small.png";
+ constexpr int Margin = 42;
+ constexpr int SystemToolsContentX = 458;
++constexpr int HomebrewToolsPane = 7;
+ constexpr SDL_Rect ClockPinButton{SystemToolsContentX + 178, 514, 332, 44};
+ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h}; }
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, WifiProfiles, RemoveGameContent, SupportLinks, SupportInstallConfirm };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SupportLinks, SupportInstallConfirm };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, ClockPinChange, ClockPinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -131,7 +132,7 @@ public:
+                 }
+             }
+             if (!boot_ && !native_home::dashboardHasFocus()) {
+-                if (overlay_ == Overlay::ClockPinSettings) closeOverlay();
++                if (pinSettingsOpen()) closeOverlay();
+                 if (fanBoost_.active()) stopFanBoost();
+                 homebrewUsb_.update(false, SDL_GetTicks());
+                 pendingHomebrewLaunch_ = false;
+@@ -371,6 +372,9 @@ private:
+     overclock_pin::Guard clockPin_;
+     overclock_pin::Status clockPinStatus_ = overclock_pin::Status::Unconfigured;
+     bool clockPinStatusReady_ = false;
++    overclock_pin::Guard homebrewPin_{overclock_pin::Scope::Homebrew};
++    overclock_pin::Status homebrewPinStatus_ = overclock_pin::Status::Unconfigured;
++    bool homebrewPinStatusReady_ = false;
+     bool networkSampleReady_ = false;
+     Uint32 networkSampleTime_ = 0;
+     int cheatTab_ = 0;
+@@ -887,6 +891,9 @@ private:
+ 
+     void finishRemoval(const management::RemovalResult& result) {
+         const auto request = *removal_;
++        native_home::logLifecycle("game-removal-result", "title=%016llX whole=%u changed=%u rc=0x%08X",
++            static_cast<unsigned long long>(request.application), static_cast<unsigned>(!request.content),
++            static_cast<unsigned>(result.changed), result.result);
+         removalBusy_ = false;
+         closeOverlay();
+         if (result.changed) {
+@@ -896,13 +903,15 @@ private:
+             // NS may cache control data. Refresh cover and version at the same time.
+             auto refreshed = std::make_unique<Library>(renderer_);
+             if (R_SUCCEEDED(refreshed->error())) library_ = std::move(refreshed);
+-            if (!request.content) {
++            int restored = -1;
++            for (int i = 0; i < library_->count(); ++i) {
++                if (library_->idAt(i) == request.application) { restored = i; break; }
++            }
++            if ((!request.content && R_SUCCEEDED(result.result)) || restored < 0) {
+                 selected_ = std::clamp(selected_, 0, std::max(0, library_->count() - 1));
+                 goHome();
+             } else {
+-                for (int i = 0; i < library_->count(); ++i) {
+-                    if (library_->idAt(i) == request.application) { selected_ = i; break; }
+-                }
++                selected_ = restored;
+                 openManagement(Section::Contents);
+             }
+         } else {
+@@ -1027,7 +1036,21 @@ private:
+         return false;
+     }
+ 
++    void launchUpdateDialog() {
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 180});
++        ui_.panel({250, 214, 780, 292});
++        ui_.label("Spiel-Update erforderlich", 290, 248, 34, White, 700);
++        ui_.wrappedLabel("Bitte aktualisiere das Spiel auf den neuesten Patch und starte es danach erneut.",
++                         {290, 315, 700, 83}, 23, White);
++        refButton({775, 427, 215, 52}, "Schließen", Action::Cancel, 0, 0);
++    }
++
+     void completeLaunch(Result result) {
++        if (native_home::requiresGameUpdate(result)) {
++            launchError_ = 0;
++            showGlassDialog(Overlay::GameUpdateRequired);
++            return;
++        }
+         launchError_ = result;
+         launchErrorTime_ = SDL_GetTicks();
+         if (R_SUCCEEDED(result)) {
+@@ -1049,10 +1072,14 @@ private:
+             return;
+         }
+         const auto* info = library_->cached(selected_);
+-        if (info && info->localProfileSelection && loadProfiles()) {
+-            profileTitle_ = title;
+-            showGlassDialog(Overlay::Users);
+-            return;
++        if (info && info->localProfileSelection) {
++            const auto version = native_home::checkGameVersion(title);
++            if (R_FAILED(version)) { completeLaunch(version); return; }
++            if (loadProfiles()) {
++                profileTitle_ = title;
++                showGlassDialog(Overlay::Users);
++                return;
++            }
+         }
+         completeLaunch(native_home::launchGame(title));
+     }
+@@ -1078,6 +1105,11 @@ private:
+         ui_.label(value, x + 287, y, 22, White, width - 287);
+     }
+ 
++    bool authorizeHomebrew() {
++        if (homebrewPin_.status() == overclock_pin::Status::Protected) finishDashboardRecording();
++        return handlePin(homebrewPin_.authorize());
++    }
++
+     // App and SD views are populated from the mounted card on demand.
+     void openApps() {
+         show(Page::Apps);
+@@ -1994,9 +2026,9 @@ private:
+ 
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+-            "Controller Center", "Akku-Informationen", "Systeminformationen"};
++            "Controller Center", "Akku-Informationen", "Systeminformationen", "Homebrew"};
+         viewTitle("Systemtools");
+-        constexpr int icons[]{7, 13, 4, 6, 1, 15, 5};
++        constexpr int icons[]{7, 13, 4, 6, 1, 15, 5, 2};
+         sidebar(panes, systemPane_, {38, 84, 385, 566}, icons);
+         const int x = SystemToolsContentX;
+         auto hz = [](std::uint32_t value) {
+@@ -2051,6 +2083,8 @@ private:
+             infoLine("Frei", metrics_.sdTotal ? premium::storageSize(metrics_.sdFree) : premium::Unavailable, x, 296, 747);
+             track({x, 370, 747, 12}, metrics_.sdTotal ? std::optional<float>(static_cast<float>(used) / metrics_.sdTotal) : std::nullopt);
+             refButton({x, 430, 249, 55}, "Dateimanager", Action::Files, 1, 1, 6);
++        } else if (systemPane_ == HomebrewToolsPane) {
++            homebrewProtectionView(x);
+         } else if (systemPane_ == 5) {
+             infoLine("Akkustand", metrics_.battery < 0 ? premium::Unavailable : batteryText(), x, 170, 747);
+             infoLine("Ladegerät", metrics_.charger < 0 ? premium::Unavailable :
+@@ -2065,6 +2099,18 @@ private:
+         }
+     }
+ 
++    void homebrewProtectionView(int x) {
++        using overclock_pin::Status;
++        const bool protectedMenu = homebrewPinStatus_ == Status::Protected;
++        infoLine("Homebrew-PIN", protectedMenu ? "Aktiv" :
++                 homebrewPinStatus_ == Status::Unconfigured ? "Inaktiv" : premium::Unavailable, x, 170, 747);
++        ui_.wrappedLabel("Die PIN schützt den Homebrew-Zugang im NEBULØX-Hauptmenü.",
++                         {x, 245, 740, 56}, 18, Muted);
++        if (homebrewPinStatus_ != Status::Unavailable)
++            refButton({x, 322, 345, 52}, protectedMenu ? "Homebrew-PIN verwalten" : "Homebrew-PIN aktivieren",
++                      Action::HomebrewPinConfigure, 8, 1);
++    }
++
+     void themeGallery(int x) {
+         themes_.preparePreviews();
+         ui_.label("Theme Center", x, 148, 18, White, 220);
+@@ -2378,6 +2424,9 @@ private:
+         const bool clockPage = page_ == Page::System && systemPane_ == 1;
+         if (clockPage && !clockPinStatusReady_) clockPinStatus_ = clockPin_.status();
+         clockPinStatusReady_ = clockPage;
++        const bool homebrewPage = page_ == Page::System && systemPane_ == HomebrewToolsPane;
++        if (homebrewPage && !homebrewPinStatusReady_) homebrewPinStatus_ = homebrewPin_.status();
++        homebrewPinStatusReady_ = homebrewPage;
+         const auto now = SDL_GetTicks();
+         const bool fanVisible = page_ == Page::System && systemPane_ == 2 && overlay_ == Overlay::None;
+         if (fanBoost_.active() && (!fanVisible || !fanBoost_.remainingMs(now))) stopFanBoost();
+@@ -2552,7 +2601,8 @@ private:
+     bool glassDialogOpen() const {
+         return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+                overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset ||
+-               overlay_ == Overlay::ClockPinSettings || overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::RemoveGameContent ||
++               pinSettingsOpen() || overlay_ == Overlay::GameUpdateRequired ||
++               overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::RemoveGameContent ||
+                overlay_ == Overlay::SupportLinks ||
+                overlay_ == Overlay::SupportInstallConfirm;
+     }
+@@ -2669,52 +2719,65 @@ private:
+         refButton({900, 530, 240, 58}, "Zurück", Action::Cancel, 0, 2);
+     }
+ 
+-    bool handleClockPin(overclock_pin::Outcome outcome) {
++    bool handlePin(overclock_pin::Outcome outcome) {
+         using overclock_pin::Outcome;
+         switch (outcome) {
+             case Outcome::Accepted: return true;
+             case Outcome::Cancelled: break;
+-            case Outcome::Wrong: notice("Die Overclock-PIN ist falsch."); break;
++            case Outcome::Wrong: notice("Die PIN ist falsch."); break;
+             case Outcome::Mismatch: notice("Die beiden PIN-Eingaben stimmen nicht überein."); break;
+             case Outcome::Wait: notice("Zu viele falsche PIN-Eingaben. Warte 30 Sekunden."); break;
+-            case Outcome::Error: notice("Aktion für die Overclock-PIN fehlgeschlagen."); break;
++            case Outcome::Error: notice("PIN-Aktion fehlgeschlagen."); break;
+         }
+         return false;
+     }
+ 
+     bool authorizeClockChange() {
+         if (clockPin_.status() == overclock_pin::Status::Protected) finishDashboardRecording();
+-        return handleClockPin(clockPin_.authorize());
++        return handlePin(clockPin_.authorize());
++    }
++
++    bool pinSettingsOpen() const {
++        return overlay_ == Overlay::ClockPinSettings || overlay_ == Overlay::HomebrewPinSettings;
+     }
+ 
+-    void configureClockPin() {
+-        if (page_ != Page::System || systemPane_ != 1 || overlay_ != Overlay::None) return;
++    void configurePin(bool homebrew) {
++        if (page_ != Page::System || systemPane_ != (homebrew ? HomebrewToolsPane : 1) ||
++            overlay_ != Overlay::None) return;
+         finishDashboardRecording();
+-        clockPinStatus_ = clockPin_.status();
+-        if (clockPinStatus_ == overclock_pin::Status::Protected) {
+-            if (handleClockPin(clockPin_.unlockSettings())) showGlassDialog(Overlay::ClockPinSettings);
++        auto& guard = homebrew ? homebrewPin_ : clockPin_;
++        auto& status = homebrew ? homebrewPinStatus_ : clockPinStatus_;
++        status = guard.status();
++        if (status == overclock_pin::Status::Protected) {
++            if (handlePin(guard.unlockSettings()))
++                showGlassDialog(homebrew ? Overlay::HomebrewPinSettings : Overlay::ClockPinSettings);
+             return;
+         }
+-        if (handleClockPin(clockPin_.configure())) notice("Overclock-PIN gespeichert.");
+-        clockPinStatus_ = clockPin_.status();
++        if (handlePin(guard.configure())) notice(homebrew ? "Homebrew-PIN aktiviert." : "Overclock-PIN gespeichert.");
++        status = guard.status();
+     }
+ 
+-    void applyClockPinSettings(bool remove) {
+-        if (overlay_ != Overlay::ClockPinSettings) return;
+-        const auto result = remove ? clockPin_.removeSettingsPin() : clockPin_.changeSettingsPin();
++    void applyPinSettings(bool remove) {
++        if (!pinSettingsOpen()) return;
++        const bool homebrew = overlay_ == Overlay::HomebrewPinSettings;
++        auto& guard = homebrew ? homebrewPin_ : clockPin_;
++        auto& status = homebrew ? homebrewPinStatus_ : clockPinStatus_;
++        const auto result = remove ? guard.removeSettingsPin() : guard.changeSettingsPin();
+         closeOverlay();
+-        clockPinStatus_ = clockPin_.status();
+-        if (handleClockPin(result)) notice(remove ? "Overclock-PIN entfernt." : "Overclock-PIN geändert.");
++        status = guard.status();
++        if (handlePin(result)) notice(remove ? "PIN-Schutz deaktiviert." : "PIN geändert.");
+     }
+ 
+-    void clockPinDialog() {
++    void pinSettingsDialog() {
++        const bool homebrew = overlay_ == Overlay::HomebrewPinSettings;
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 180});
+         ui_.panel({570, 330, 464, 299});
+-        ui_.centered("Overclock-PIN", {594, 350, 416, 48}, 30, White);
+-        ui_.centered("Schutz für Taktänderungen und Takt-Reset", {594, 401, 416, 35}, 18, Muted);
++        ui_.centered(homebrew ? "Homebrew-PIN" : "Overclock-PIN", {594, 350, 416, 48}, 30, White);
++        ui_.centered(homebrew ? "Schutz für Homebrew im Hauptmenü" : "Schutz für Taktänderungen und Takt-Reset",
++                     {594, 401, 416, 35}, 18, Muted);
+         refButton({ClockPinButton.x, 457, ClockPinButton.w, ClockPinButton.h},
+-                  "PIN ändern", Action::ClockPinChange, 0, 0);
+-        refButton(ClockPinButton, "PIN entfernen", Action::ClockPinRemove, 1, 0);
++                  "PIN ändern", Action::PinChange, 0, 0);
++        refButton(ClockPinButton, homebrew ? "PIN deaktivieren" : "PIN entfernen", Action::PinRemove, 1, 0);
+         refButton({ClockPinButton.x, 571, ClockPinButton.w, ClockPinButton.h},
+                   "Schließen", Action::Cancel, 2, 0);
+     }
+@@ -2989,7 +3052,8 @@ private:
+         if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+         if (overlay_ == Overlay::ClockOverride) { clockDialog(); return; }
+         if (overlay_ == Overlay::ClockReset) { clockResetDialog(); return; }
+-        if (overlay_ == Overlay::ClockPinSettings) { clockPinDialog(); return; }
++        if (pinSettingsOpen()) { pinSettingsDialog(); return; }
++        if (overlay_ == Overlay::GameUpdateRequired) { launchUpdateDialog(); return; }
+         if (overlay_ == Overlay::WifiProfiles) { wifiProfilesDialog(); return; }
+         if (overlay_ == Overlay::RemoveGameContent) { removalDialog(); return; }
+         if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
+@@ -3353,6 +3417,7 @@ private:
+ 
+     void closeOverlay() {
+         if (overlay_ == Overlay::ClockPinSettings) clockPin_.lockSettings();
++        if (overlay_ == Overlay::HomebrewPinSettings) homebrewPin_.lockSettings();
+         if (overlay_ == Overlay::RemoveGameContent) {
+             if (removalBusy_) return;
+             removal_.reset();
+@@ -3411,7 +3476,7 @@ private:
+             case Action::Power: show(Page::Power); break;
+             case Action::Apps:
+                 if (page_ == Page::AppInfo) navigateBack();
+-                else openApps();
++                else if (authorizeHomebrew()) openApps();
+                 break;
+             case Action::AppInfo: appSelected_ = item.parameter; show(Page::AppInfo); break;
+             case Action::LaunchApp:
+@@ -3585,9 +3650,10 @@ private:
+                 break;
+             case Action::WifiProfileRefresh: reloadWifiProfiles(); break;
+             case Action::WifiSetup: openWifiSetup(); break;
+-            case Action::ClockPinConfigure: configureClockPin(); break;
+-            case Action::ClockPinChange: applyClockPinSettings(false); break;
+-            case Action::ClockPinRemove: applyClockPinSettings(true); break;
++            case Action::ClockPinConfigure: configurePin(false); break;
++            case Action::HomebrewPinConfigure: configurePin(true); break;
++            case Action::PinChange: applyPinSettings(false); break;
++            case Action::PinRemove: applyPinSettings(true); break;
+             case Action::RemoveContentSelect: selectRemoval(item.parameter); break;
+             case Action::RemoveGameSelect: selectRemoval(-1); break;
+             case Action::RemoveConfirm: confirmRemoval(); break;
+diff --git a/source/management.cpp b/source/management.cpp
+index 85bf2b1..c6b8464 100644
+--- a/source/management.cpp
++++ b/source/management.cpp
+@@ -249,7 +249,6 @@ Report contents(std::uint64_t application) {
+     Report report;
+     ContentSummary summary;
+     bool localBase = false;
+-    bool localOnly = true;
+     std::array<NsApplicationContentMetaStatus, 16> batch{};
+     for (int offset = 0; offset <= static_cast<int>(MaxInstalledContents); offset += batch.size()) {
+         s32 count = 0;
+@@ -271,7 +270,6 @@ Report contents(std::uint64_t application) {
+                 return report;
+             }
+             const bool local = entry.storageID == NcmStorageId_SdCard || entry.storageID == NcmStorageId_BuiltInUser;
+-            localOnly &= local;
+             localBase |= local && entry.meta_type == NcmContentMetaType_Application &&
+                          entry.application_id == application;
+             report.entries.push_back({contentType(entry.meta_type),
+@@ -281,7 +279,7 @@ Report contents(std::uint64_t application) {
+         if (count < static_cast<s32>(batch.size())) break;
+     }
+     report.content = summary;
+-    report.canRemoveGame = localOnly && localBase;
++    report.canRemoveGame = localBase;
+     report.message = report.entries.empty() ? "Keine zugänglichen installierten Inhalte."
+                                             : "Wähle ein Update, einen DLC oder das gesamte Spiel.";
+     return report;

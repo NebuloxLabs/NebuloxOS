@@ -1,0 +1,1028 @@
+diff --git a/source/game_data.cpp b/source/game_data.cpp
+new file mode 100644
+index 0000000..eb17e31
+--- /dev/null
++++ b/source/game_data.cpp
+@@ -0,0 +1,404 @@
++#include "game_data.hpp"
++
++#include <switch.h>
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <dirent.h>
++#include <fcntl.h>
++#include <memory>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace management {
++namespace {
++constexpr auto Invalid = MAKERESULT(Module_Libnx, LibnxError_BadInput);
++constexpr auto IoFailure = MAKERESULT(Module_Libnx, LibnxError_IoError);
++constexpr auto NoApplicationProcess = MAKERESULT(15, 1);
++constexpr std::uint64_t ArchiveMagic = 0x013156415358424E;
++constexpr std::uint64_t MaxArchiveSize = 0xFFFFFFFF;
++constexpr std::uint8_t End = 0, Folder = 1, File = 2;
++constexpr unsigned MaxDepth = 24;
++constexpr std::string_view SdDevice = "sdmc:";
++constexpr std::string_view BackupRoot = "sdmc:/NEBULOX/save-backups";
++constexpr std::string_view DisabledSuffix = ".nebulox-disabled";
++
++std::string hex(std::uint64_t value) {
++    char buffer[17]{};
++    std::snprintf(buffer, sizeof(buffer), "%016llX", static_cast<unsigned long long>(value));
++    return buffer;
++}
++
++std::string saveFolder(std::uint64_t application, const SaveKey& key) {
++    return std::string(BackupRoot) + "/" + hex(application) + "/" +
++           hex(key.userHigh) + hex(key.userLow) + "/" + hex(key.id);
++}
++
++std::string failure(const char* operation, Result rc) {
++    char code[16]{};
++    std::snprintf(code, sizeof(code), "0x%08X", rc);
++    return std::string(operation) + " (" + code + ").";
++}
++
++struct SaveFileSystem {
++    FsFileSystem handle{};
++    ~SaveFileSystem() { if (serviceIsActive(&handle.s)) fsFsClose(&handle); }
++};
++
++struct Directory {
++    FsDir handle{};
++    ~Directory() { if (serviceIsActive(&handle.s)) fsDirClose(&handle); }
++};
++
++struct SaveFile {
++    FsFile handle{};
++    ~SaveFile() { if (serviceIsActive(&handle.s)) fsFileClose(&handle); }
++};
++
++using Stream = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
++using Buffer = std::array<char, 0x8000>;
++using Digest = std::array<std::uint8_t, 32>;
++
++class Archive {
++public:
++    Archive(std::FILE* stream, bool writing) : stream_(stream), writing_(writing) {
++        sha256ContextCreate(&sha_);
++    }
++
++    bool transfer(void* data, std::size_t size) {
++        if (size > MaxArchiveSize - Digest{}.size() - processed_) return false;
++        const auto count = writing_ ? std::fwrite(data, 1, size, stream_)
++                                    : std::fread(data, 1, size, stream_);
++        if (count != size) return false;
++        sha256ContextUpdate(&sha_, data, size);
++        processed_ += size;
++        return true;
++    }
++
++    template<class Value> bool value(Value& number) { return transfer(&number, sizeof(number)); }
++
++    bool finish() {
++        Digest digest{};
++        sha256ContextGetHash(&sha_, digest.data());
++        if (writing_) return std::fwrite(digest.data(), 1, digest.size(), stream_) == digest.size();
++        Digest saved{};
++        return std::fread(saved.data(), 1, saved.size(), stream_) == saved.size() &&
++            digest == saved && std::fgetc(stream_) == EOF && !std::ferror(stream_);
++    }
++
++private:
++    std::FILE* stream_;
++    bool writing_;
++    Sha256Context sha_{};
++    std::uint64_t processed_ = 0;
++};
++
++auto archiveHeader(std::uint64_t application, const SaveKey& key) {
++    return std::array<std::uint64_t, 5>{ArchiveMagic, application, key.id, key.userLow, key.userHigh};
++}
++
++bool validPath(std::string_view path) {
++    if (path.size() < 2 || path.size() >= FS_MAX_PATH || path.front() != '/') return false;
++    unsigned depth = 0;
++    for (std::size_t i = 1; i <= path.size();) {
++        const auto slash = path.find('/', i);
++        const auto component = path.substr(i, slash == path.npos ? path.npos : slash - i);
++        if (++depth > MaxDepth || component.empty() || component == "." || component == ".." ||
++            std::any_of(component.begin(), component.end(), [](unsigned char ch) {
++                return ch < 0x20 || ch == ':' || ch == '\\';
++            })) return false;
++        if (slash == path.npos) return true;
++        i = slash + 1;
++    }
++    return false;
++}
++
++Result copyToArchive(FsFileSystem& fs, const std::string& path, Archive& archive, Buffer& buffer) {
++    Directory directory;
++    Result rc = fsFsOpenDirectory(&fs, path.c_str(), FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles,
++                                  &directory.handle);
++    if (R_FAILED(rc)) return rc;
++    for (;;) {
++        FsDirectoryEntry entry{};
++        s64 count = 0;
++        rc = fsDirRead(&directory.handle, &count, 1, &entry);
++        if (R_FAILED(rc) || !count) return rc;
++        const auto nameLength = strnlen(entry.name, sizeof(entry.name));
++        if (count != 1 || nameLength == sizeof(entry.name) || std::memchr(entry.name, '/', nameLength))
++            return Invalid;
++        auto child = (path == "/" ? path : path + "/") + std::string(entry.name, nameLength);
++        if (!validPath(child)) return Invalid;
++        const bool isFolder = entry.type == FsDirEntryType_Dir;
++        if (!isFolder && (entry.type != FsDirEntryType_File || entry.file_size < 0)) return Invalid;
++        std::uint8_t tag = isFolder ? Folder : File;
++        auto length = static_cast<std::uint16_t>(child.size());
++        if (!archive.value(tag) || !archive.value(length) || !archive.transfer(child.data(), child.size()))
++            return IoFailure;
++        if (isFolder) {
++            rc = copyToArchive(fs, child, archive, buffer);
++            if (R_FAILED(rc)) return rc;
++            continue;
++        }
++        SaveFile source;
++        rc = fsFsOpenFile(&fs, child.c_str(), FsOpenMode_Read, &source.handle);
++        if (R_FAILED(rc)) return rc;
++        s64 size = 0;
++        rc = fsFileGetSize(&source.handle, &size);
++        if (R_FAILED(rc)) return rc;
++        if (size != entry.file_size || !archive.value(size)) return IoFailure;
++        for (s64 offset = 0; offset < size;) {
++            const auto chunk = static_cast<std::size_t>(std::min<s64>(buffer.size(), size - offset));
++            u64 countRead = 0;
++            rc = fsFileRead(&source.handle, offset, buffer.data(), chunk, FsReadOption_None, &countRead);
++            if (R_FAILED(rc)) return rc;
++            if (countRead != chunk || !archive.transfer(buffer.data(), chunk)) return IoFailure;
++            offset += chunk;
++        }
++    }
++}
++
++Result readArchive(std::FILE* stream, std::uint64_t application, const SaveKey& key, Buffer& buffer,
++                   FsFileSystem* target = nullptr) {
++    Archive archive(stream, false);
++    auto header = archiveHeader(application, key);
++    if (!archive.value(header) || header != archiveHeader(application, key)) return Invalid;
++    for (;;) {
++        std::uint8_t tag = End;
++        if (!archive.value(tag)) return IoFailure;
++        if (tag == End) return archive.finish() ? 0 : Invalid;
++        std::uint16_t length = 0;
++        if ((tag != Folder && tag != File) || !archive.value(length) || length >= FS_MAX_PATH) return Invalid;
++        std::string path(length, '\0');
++        if (!archive.transfer(path.data(), length) || !validPath(path)) return Invalid;
++        if (tag == Folder) {
++            if (target) {
++                const auto rc = fsFsCreateDirectory(target, path.c_str());
++                if (R_FAILED(rc)) return rc;
++            }
++            continue;
++        }
++        s64 size = 0;
++        if (!archive.value(size) || size < 0 || static_cast<std::uint64_t>(size) > MaxArchiveSize) return Invalid;
++        SaveFile file;
++        if (target) {
++            auto rc = fsFsCreateFile(target, path.c_str(), size, 0);
++            if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(target, path.c_str(), FsOpenMode_Write, &file.handle);
++            if (R_FAILED(rc)) return rc;
++        }
++        for (s64 offset = 0; offset < size;) {
++            const auto chunk = static_cast<std::size_t>(std::min<s64>(buffer.size(), size - offset));
++            if (!archive.transfer(buffer.data(), chunk)) return IoFailure;
++            if (target) {
++                const auto rc = fsFileWrite(&file.handle, offset, buffer.data(), chunk, FsWriteOption_None);
++                if (R_FAILED(rc)) return rc;
++            }
++            offset += chunk;
++        }
++        if (target) {
++            const auto rc = fsFileFlush(&file.handle);
++            if (R_FAILED(rc)) return rc;
++        }
++    }
++}
++
++bool makeDirectories(const std::string& directory) {
++    for (auto end = directory.find('/', 6);; end = directory.find('/', end + 1)) {
++        const auto parent = directory.substr(0, end);
++        if (::mkdir(parent.c_str(), 0777) && errno != EEXIST) return false;
++        struct stat info{};
++        if (::stat(parent.c_str(), &info) || !S_ISDIR(info.st_mode)) return false;
++        if (end == std::string::npos) return true;
++    }
++}
++
++Result writeBackup(FsFileSystem& fs, std::uint64_t application, const SaveKey& key, Buffer& buffer, bool safety) {
++    const auto folder = saveFolder(application, key);
++    if (!makeDirectories(folder)) return IoFailure;
++    const auto path = folder + "/" + (safety ? "before-" : "save-") +
++                      hex(static_cast<std::uint64_t>(std::time(nullptr))) + "-" + hex(armGetSystemTick()) + ".nbxsav";
++    const auto pending = path + ".tmp";
++    const int fd = ::open(pending.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666);
++    if (fd < 0) return IoFailure;
++    Stream output(::fdopen(fd, "wb"), std::fclose);
++    Result rc = IoFailure;
++    if (output) {
++        Archive archive(output.get(), true);
++        auto header = archiveHeader(application, key);
++        std::uint8_t end = End;
++        if (archive.value(header)) {
++            rc = copyToArchive(fs, "/", archive, buffer);
++            if (R_SUCCEEDED(rc) && (!archive.value(end) || !archive.finish() ||
++                                    std::fflush(output.get()) || ::fsync(fd))) rc = IoFailure;
++        }
++        if (std::fclose(output.release()) && R_SUCCEEDED(rc)) rc = IoFailure;
++    } else {
++        ::close(fd);
++    }
++    if (R_SUCCEEDED(rc)) {
++        Stream verify(std::fopen(pending.c_str(), "rb"), std::fclose);
++        rc = verify ? readArchive(verify.get(), application, key, buffer) : IoFailure;
++    }
++    if (R_SUCCEEDED(rc)) {
++        auto* sd = fsdevGetDeviceFileSystem("sdmc");
++        rc = sd ? fsFsRenameFile(sd, pending.c_str() + SdDevice.size(), path.c_str() + SdDevice.size()) : IoFailure;
++    }
++    if (R_FAILED(rc)) std::remove(pending.c_str());
++    return rc;
++}
++
++Result openSelectedSave(SaveFileSystem& fs, std::uint64_t application, const SaveKey& key, bool writable) {
++    FsSaveDataFilter filter{};
++    filter.filter_by_application_id = true;
++    filter.filter_by_user_id = true;
++    filter.filter_by_save_data_type = true;
++    filter.attr.application_id = application;
++    filter.attr.uid = {{key.userLow, key.userHigh}};
++    filter.attr.save_data_type = FsSaveDataType_Account;
++    FsSaveDataInfoReader reader{};
++    auto rc = fsOpenSaveDataInfoReaderWithFilter(&reader, FsSaveDataSpaceId_User, &filter);
++    if (R_FAILED(rc)) return rc;
++    FsSaveDataInfo entry{};
++    s64 count = 0;
++    rc = fsSaveDataInfoReaderRead(&reader, &entry, 1, &count);
++    fsSaveDataInfoReaderClose(&reader);
++    if (R_FAILED(rc)) return rc;
++    if (count != 1 || entry.save_data_id != key.id || entry.application_id != application ||
++        entry.uid.uid[0] != key.userLow || entry.uid.uid[1] != key.userHigh ||
++        entry.save_data_type != FsSaveDataType_Account || entry.save_data_space_id != FsSaveDataSpaceId_User ||
++        entry.save_data_rank != FsSaveDataRank_Primary || entry.save_data_index != 0) return Invalid;
++    return writable ? fsOpenSaveDataFileSystem(&fs.handle, FsSaveDataSpaceId_User, &filter.attr)
++                    : fsOpenReadOnlySaveDataFileSystem(&fs.handle, FsSaveDataSpaceId_User, &filter.attr);
++}
++
++bool validBackupName(std::string_view name, std::string_view prefix) {
++    if (!name.starts_with(prefix) || !name.ends_with(".nbxsav")) return false;
++    const auto stamp = name.substr(prefix.size(), name.size() - prefix.size() - 7);
++    return stamp.size() == 33 && stamp[16] == '-' &&
++           std::all_of(stamp.begin(), stamp.end(), [](char ch) {
++               return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F') || ch == '-';
++           });
++}
++
++std::string changeSave(const DataRequest& request) {
++    if (!request.save) return "Spielstand fehlt.";
++    const auto& key = *request.save;
++    const bool restore = request.operation != DataOperation::Backup;
++    SaveFileSystem fs;
++    auto rc = openSelectedSave(fs, request.application, key, restore);
++    if (R_FAILED(rc)) return failure("Spielstand öffnen fehlgeschlagen", rc);
++    auto buffer = std::make_unique<Buffer>();
++    if (!restore) {
++        rc = writeBackup(fs.handle, request.application, key, *buffer, false);
++        return R_SUCCEEDED(rc) ? "Spielstand-Backup erstellt." : failure("Backup fehlgeschlagen", rc);
++    }
++
++    const auto prefix = request.operation == DataOperation::Restore ? "save-" : "before-";
++    if (!validBackupName(request.archive, prefix)) return "Für diesen Spielstand ist kein passendes Backup vorhanden.";
++    const auto path = saveFolder(request.application, key) + "/" + request.archive;
++    Stream input(std::fopen(path.c_str(), "rb"), std::fclose);
++    rc = input ? readArchive(input.get(), request.application, key, *buffer) : IoFailure;
++    if (R_FAILED(rc) || std::fseek(input.get(), 0, SEEK_SET))
++        return failure("Backup beschädigt oder nicht lesbar", R_FAILED(rc) ? rc : IoFailure);
++
++    rc = writeBackup(fs.handle, request.application, key, *buffer, true);
++    if (R_FAILED(rc)) return failure("Wiederherstellung abgebrochen. Sicherheitskopie fehlgeschlagen", rc);
++    // SaveData is journaled. Only commit after the complete replacement and the second archive check.
++    rc = fsFsCleanDirectoryRecursively(&fs.handle, "/");
++    if (R_SUCCEEDED(rc)) rc = readArchive(input.get(), request.application, key, *buffer, &fs.handle);
++    if (R_SUCCEEDED(rc)) rc = fsFsCommit(&fs.handle);
++    return R_SUCCEEDED(rc) ? "Spielstand wiederhergestellt. Sicherheitskopie vorhanden."
++                          : failure("Wiederherstellung fehlgeschlagen. Sicherheitskopie vorhanden", rc);
++}
++
++std::string modPath(std::uint64_t application, ModKind kind, std::string_view root) {
++    return std::string(root) + "/atmosphere/contents/" + hex(application) + "/" + modName(kind);
++}
++
++bool modIsFile(ModKind kind) { return kind == ModKind::RomFsImage || kind == ModKind::ExeFsPackage; }
++
++enum class Node { Missing, Expected, Other };
++Node modNode(const std::string& path, ModKind kind) {
++    struct stat info{};
++    if (::stat(path.c_str(), &info)) return errno == ENOENT ? Node::Missing : Node::Other;
++    const bool expected = modIsFile(kind) ? S_ISREG(info.st_mode) : S_ISDIR(info.st_mode);
++    return expected ? Node::Expected : Node::Other;
++}
++
++std::string changeMod(const DataRequest& request) {
++    if (!request.mod) return "Mod fehlt.";
++    const auto [kind, expected] = *request.mod;
++    const auto state = modState(request.application, kind);
++    if (state != expected || (state != ModState::Enabled && state != ModState::Disabled))
++        return "Mod-Dateien haben sich geändert. Prüfe die Liste erneut.";
++    const auto active = modPath(request.application, kind, "sdmc:");
++    const std::string inactive = active + std::string(DisabledSuffix);
++    const bool disable = state == ModState::Enabled;
++    const auto& from = disable ? active : inactive;
++    const auto& to = disable ? inactive : active;
++    // Horizon's rename command refuses an existing destination, even if it appeared after the state check.
++    auto* sd = fsdevGetDeviceFileSystem("sdmc");
++    if (!sd) return "microSD nicht verfügbar.";
++    const auto rc = modIsFile(kind) ? fsFsRenameFile(sd, from.c_str() + SdDevice.size(), to.c_str() + SdDevice.size())
++                                    : fsFsRenameDirectory(sd, from.c_str() + SdDevice.size(), to.c_str() + SdDevice.size());
++    if (R_FAILED(rc)) return failure("Mod konnte nicht umgeschaltet werden", rc);
++    return disable ? "Mod deaktiviert. Gilt ab dem nächsten Spielstart."
++                   : "Mod aktiviert. Gilt ab dem nächsten Spielstart.";
++}
++} // namespace
++
++SaveBackups findSaveBackups(std::uint64_t application, const SaveKey& save) {
++    SaveBackups backups;
++    const auto folder = saveFolder(application, save);
++    DIR* directory = ::opendir(folder.c_str());
++    if (!directory) return backups;
++    while (const auto* entry = ::readdir(directory)) {
++        const std::string_view name = entry->d_name;
++        std::string* latest = nullptr;
++        if (validBackupName(name, "save-")) latest = &backups.manual;
++        else if (validBackupName(name, "before-")) latest = &backups.safety;
++        if (latest && name > *latest) {
++            struct stat info{};
++            if (!::stat((folder + "/" + entry->d_name).c_str(), &info) && S_ISREG(info.st_mode))
++                latest->assign(name);
++        }
++    }
++    ::closedir(directory);
++    return backups;
++}
++
++const char* modName(ModKind kind) {
++    switch (kind) {
++        case ModKind::RomFs: return "romfs";
++        case ModKind::RomFsImage: return "romfs.bin";
++        case ModKind::ExeFs: return "exefs";
++        case ModKind::ExeFsPackage: return "exefs.nsp";
++    }
++    return "";
++}
++
++ModState modState(std::uint64_t application, ModKind kind, std::string_view sdRoot) {
++    const auto active = modPath(application, kind, sdRoot);
++    const auto on = modNode(active, kind);
++    const auto off = modNode(active + std::string(DisabledSuffix), kind);
++    if (on == Node::Other || off == Node::Other) return ModState::Unavailable;
++    if (on == Node::Expected && off == Node::Expected) return ModState::Conflict;
++    if (on == Node::Expected) return ModState::Enabled;
++    return off == Node::Expected ? ModState::Disabled : ModState::Missing;
++}
++
++std::string changeGameData(const DataRequest& request) {
++    if (request.application < 0x0100000000010000ULL || request.application >= 0x0200000000000000ULL)
++        return "Dieser Titel unterstützt die gewählte Aktion nicht.";
++    u64 pid = 0;
++    auto rc = pmdmntInitialize();
++    if (R_FAILED(rc)) return failure("Spielprozess konnte nicht geprüft werden", rc);
++    rc = pmdmntGetApplicationProcessId(&pid);
++    pmdmntExit();
++    if (R_SUCCEEDED(rc) && pid) return "Beende zuerst das laufende Spiel.";
++    if (R_FAILED(rc) && rc != NoApplicationProcess) return failure("Spielprozess konnte nicht geprüft werden", rc);
++    return request.operation == DataOperation::ToggleMod ? changeMod(request) : changeSave(request);
++}
++} // namespace management
+\ No newline at end of file
+diff --git a/source/game_data.hpp b/source/game_data.hpp
+new file mode 100644
+index 0000000..1dfb10f
+--- /dev/null
++++ b/source/game_data.hpp
+@@ -0,0 +1,40 @@
++#pragma once
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace management {
++struct SaveKey {
++    std::uint64_t id;
++    std::uint64_t userLow;
++    std::uint64_t userHigh;
++};
++
++struct SaveBackups {
++    std::string manual;
++    std::string safety;
++};
++
++enum class ModKind { RomFs, RomFsImage, ExeFs, ExeFsPackage };
++enum class ModState { Missing, Enabled, Disabled, Conflict, Unavailable };
++struct ModEntry {
++    ModKind kind;
++    ModState state;
++};
++
++enum class DataOperation { Backup, Restore, RestoreSafety, ToggleMod };
++struct DataRequest {
++    std::uint64_t application;
++    DataOperation operation;
++    std::optional<SaveKey> save;
++    std::optional<ModEntry> mod;
++    std::string archive;
++};
++
++SaveBackups findSaveBackups(std::uint64_t application, const SaveKey& save);
++const char* modName(ModKind kind);
++ModState modState(std::uint64_t application, ModKind kind, std::string_view sdRoot = "sdmc:");
++std::string changeGameData(const DataRequest& request);
++} // namespace management
+\ No newline at end of file
+diff --git a/source/graphics.cpp b/source/graphics.cpp
+index c084ae3..bed999b 100644
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -303,6 +303,28 @@ void Graphics::panel(SDL_Rect box, bool focused, bool selected, bool header) {
+         palette_ ? uiColor(palette_->shine) : SDL_Color{149, 234, 255, 255});
+ }
+ 
++void Graphics::panelSweep(SDL_Rect box, polish::Light light, float strength) {
++    if (!glassEffects_ || light.opacity <= 0 || box.w <= 36) return;
++    const float left = box.x + 14;
++    const float right = box.x + box.w - 14;
++    const float middle = std::lerp(left - 34, right + 34, polish::ease(light.phase));
++    auto tint = palette_ ? uiColor(palette_->shimmer) : SDL_Color{107, 220, 248, 255};
++    const SDL_Color clear{tint.r, tint.g, tint.b, 0};
++    const float top = box.y + 7;
++    const float bottom = box.y + box.h - 9;
++    constexpr int indices[]{0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4};
++    const float width = 34;
++    SDL_Vertex vertices[6]{};
++    for (int i = 0; i < 3; ++i) {
++        const float x = std::clamp(middle + (i - 1) * width, left, right);
++        const float edge = std::clamp(std::min(x - left, right - x) / 24.0f, 0.0f, 1.0f);
++        tint.a = glass::byte((i == 1 ? 78 : 0) * edge * light.opacity * strength * opacity_ / 255);
++        vertices[i * 2] = {{x, top}, tint, {}};
++        vertices[i * 2 + 1] = {{std::max(left, x - 13), bottom}, clear, {}};
++    }
++    SDL_RenderGeometry(renderer_, nullptr, vertices, 6, indices, 12);
++}
++
+ void Graphics::edgePulse(SDL_Rect box, polish::Light light, float strength) {
+     if (light.opacity <= 0) return;
+     const float x = box.x + box.w / 2.0f;
+diff --git a/source/graphics.hpp b/source/graphics.hpp
+index 6e12d2f..9fbe77c 100644
+--- a/source/graphics.hpp
++++ b/source/graphics.hpp
+@@ -42,6 +42,7 @@ public:
+     void roundedRect(SDL_Rect box, SDL_Color color, int radius = glass::Radius);
+     void line(int x1, int y1, int x2, int y2, SDL_Color color);
+     void panel(SDL_Rect box, bool focused = false, bool selected = false, bool header = false);
++    void panelSweep(SDL_Rect box, polish::Light light, float strength);
+     void edgePulse(SDL_Rect box, polish::Light light, float strength);
+     void marquee(const std::string& text, SDL_Rect box, int size, SDL_Color color, float seconds);
+     void wrappedLabel(const std::string& text, SDL_Rect box, int size, SDL_Color color);
+diff --git a/source/main.cpp b/source/main.cpp
+index 492f1a0..6e9ae81 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -37,21 +37,22 @@ constexpr const char* BackgroundPath = "romfs:/dashboard.jpg";
+ constexpr const char* LogoPath = "romfs:/neboluxlogo_small.png";
+ constexpr int Margin = 42;
+ constexpr int SystemToolsContentX = 458;
+-constexpr int HomebrewToolsPane = 7;
++constexpr int HomebrewToolsPane = 6;
++constexpr int SystemInformationPane = 7;
+ constexpr SDL_Rect ClockPinButton{SystemToolsContentX + 178, 514, 332, 44};
+ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h}; }
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SupportLinks, SupportInstallConfirm };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -116,7 +117,7 @@ public:
+                 }
+                 switch (native_home::pollEvent()) {
+                     case native_home::Event::Home:
+-                        if (library_ && !moduleInstaller_.busy() && !removalBusy_) goHome();
++                        if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_) goHome();
+                         break;
+                     case native_home::Event::Awake:
+                         if (fanBoost_.active()) stopFanBoost();
+@@ -237,6 +238,10 @@ private:
+     video::DashboardRecorder recorder_;
+     CoverHits coverHits_;
+     polish::SelectionLights selectionLights_;
++    polish::OneShot sidebarSweep_;
++    polish::Light sidebarLight_;
++    Page sidebarPage_ = Page::Home;
++    int sidebarSelection_ = 0;
+     flow::DetailMotion detailMotion_;
+     std::array<float, 7> tileHighlight_{};
+     Section section_ = Section::Overview;
+@@ -248,6 +253,9 @@ private:
+     std::string removalTitle_;
+     std::string removalDetail_;
+     bool removalBusy_ = false;
++    bool gameDataBusy_ = false;
++    size_t saveEntry_ = 0;
++    std::optional<management::DataOperation> restoreOperation_;
+     u64 statsTitle_ = 0;
+     std::optional<unsigned> statsRequest_;
+     std::optional<management::ContentSummary> stats_;
+@@ -541,9 +549,10 @@ private:
+     }
+ 
+     void refButton(SDL_Rect box, const char* label, Action action, int row, int column,
+-                   int icon = -1, int parameter = 0, bool selected = false) {
++                   int icon = -1, int parameter = 0, bool selected = false, polish::Light sweep = {}) {
+         const bool active = focus(row, column);
+         ui_.panel(box, active, selected);
++        if (sweep.opacity > 0) ui_.panelSweep(box, sweep, polish::intensity(preferences_.effectLevel));
+         const SDL_Color color = active || selected ? Cyan : White;
+         if (icon < 0) ui_.centered(label, {box.x + 8, box.y, box.w - 16, box.h}, 22, color);
+         else {
+@@ -789,7 +798,8 @@ private:
+         if (title) ui_.label(title->name, inner, 191, 18, Muted, 720);
+         const bool uninstall = section_ == Section::Contents;
+         ui_.label(management::unavailable(section_), inner, 219, 18, Cyan, 720);
+-        ui_.label(reportPending_ ? "Wird gelesen …" : report_.message, inner, 253, 18, White, 720);
++        ui_.label(gameDataBusy_ && section_ == Section::Mods ? "Mod wird umgeschaltet …" :
++                  (reportPending_ ? "Wird gelesen …" : report_.message), inner, 253, 18, White, 720);
+         ui_.line(inner, 284, inner + 722, 284, {69, 160, 184, 120});
+         const size_t first = reportPage_ * EntriesPerPage;
+         const size_t end = std::min(first + EntriesPerPage, report_.entries.size());
+@@ -798,12 +808,19 @@ private:
+             const auto& entry = report_.entries[index];
+             const SDL_Rect box{inner, y, 722, 56};
+             const int row = 2 + static_cast<int>(index - first);
+-            const bool selectable = uninstall && !reportPending_ && report_.content && entry.installed &&
++            const bool removable = uninstall && report_.content && entry.installed &&
+                 management::removable(*entry.installed);
++            const bool toggleable = entry.mod && (entry.mod->state == management::ModState::Enabled ||
++                                                  entry.mod->state == management::ModState::Disabled);
++            const bool selectable = !reportPending_ && !gameDataBusy_ && (removable || entry.save || toggleable);
+             ui_.panel(box, selectable && focus(row, 0));
+             ui_.label(entry.title, inner + 10, y + 2, 18, selectable && focus(row, 0) ? Cyan : White, 702);
+             ui_.label(entry.detail, inner + 10, y + 28, 16, Muted, 702);
+-            if (selectable) add(box, Action::RemoveContentSelect, row, 0, static_cast<int>(index));
++            if (selectable) {
++                const auto action = removable ? Action::RemoveContentSelect :
++                    (entry.save ? Action::SaveSelect : Action::ModToggle);
++                add(box, action, row, 0, static_cast<int>(index));
++            }
+         }
+         if (uninstall) {
+             refButton({inner, 579, 177, 44}, "Zur Übersicht", Action::Overview, 1, 0);
+@@ -833,7 +850,7 @@ private:
+         const auto pages = reportPageCount();
+         if (pages <= 1) return;
+         reportPage_ = (reportPage_ + (forward ? 1 : pages - 1)) % pages;
+-        if (section_ == Section::Contents && row_ >= 2) {
++        if (interactiveReport() && row_ >= 2) {
+             row_ = 1;
+             column_ = forward ? 2 : 1;
+         }
+@@ -935,8 +952,88 @@ private:
+         refButton({653, 468, 352, 55}, "Deinstallieren", Action::RemoveConfirm, 0, 1);
+     }
+ 
++    void selectSave(int index) {
++        if (page_ != Page::Detail || section_ != Section::Saves || overlay_ != Overlay::None ||
++            reportPending_ || worker_.busy() || static_cast<size_t>(index) >= report_.entries.size() ||
++            !report_.entries[index].save) return;
++        saveEntry_ = static_cast<size_t>(index);
++        restoreOperation_.reset();
++        showGlassDialog(Overlay::SaveTools);
++    }
++
++    void startGameData(management::DataRequest request) {
++        if (worker_.busy() || !request.application) return;
++        if (native_home::suspendedTitle()) {
++            notice("Beende zuerst das laufende Spiel.");
++            return;
++        }
++        gameDataBusy_ = true;
++        controlCount_ = 0;
++        worker_.start(section_, request.application, {}, ++reportRequest_, {}, {}, std::move(request));
++    }
++
++    void cancelSaveRestore() {
++        restoreOperation_.reset();
++        row_ = column_ = 0;
++        controlCount_ = 0;
++    }
++
++    void startSave(management::DataOperation operation) {
++        if (overlay_ != Overlay::SaveTools || saveEntry_ >= report_.entries.size()) return;
++        const auto& entry = report_.entries[saveEntry_];
++        if (!entry.save) return;
++        const bool restore = operation != management::DataOperation::Backup;
++        const auto archive = !restore ? std::string{} :
++            (operation == management::DataOperation::Restore ? entry.backups.manual : entry.backups.safety);
++        if (restore && archive.empty()) return;
++        startGameData({library_->idAt(selected_), operation, entry.save, {}, archive});
++    }
++
++    void toggleMod(int index) {
++        if (page_ != Page::Detail || section_ != Section::Mods || overlay_ != Overlay::None ||
++            reportPending_ || static_cast<size_t>(index) >= report_.entries.size()) return;
++        const auto& entry = report_.entries[index];
++        if (entry.mod)
++            startGameData({library_->idAt(selected_), management::DataOperation::ToggleMod, {}, entry.mod, {}});
++    }
++
++    void saveToolsDialog() {
++        if (saveEntry_ >= report_.entries.size()) return;
++        const auto& entry = report_.entries[saveEntry_];
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 205});
++        ui_.panel({235, 157, 810, 400});
++        ui_.label(restoreOperation_ ? "Spielstand wiederherstellen?" : "Spielstand sichern", 275, 183, 34, White, 730);
++        if (const auto* title = library_->cached(selected_))
++            ui_.label(title->name, 275, 239, 22, White, 730);
++        ui_.label(entry.title + " · " + entry.detail, 275, 275, 18, Muted, 730);
++        if (gameDataBusy_) {
++            ui_.label(restoreOperation_ ? "Wiederherstellung läuft …" : "Backup wird erstellt …", 275, 376, 22, Cyan, 730);
++            return;
++        }
++        if (restoreOperation_) {
++            ui_.wrappedLabel("Der Spielstand dieses Profils wird ersetzt. Der aktuelle Stand wird vorher auf der microSD gesichert.",
++                             {275, 331, 730, 80}, 20, Muted);
++            refButton({275, 464, 350, 54}, "Abbrechen", Action::Cancel, 0, 0);
++            refButton({653, 464, 352, 54}, "Wiederherstellen", Action::SaveRestoreConfirm, 0, 1);
++            return;
++        }
++        refButton({275, 338, 352, 52}, "Backup erstellen", Action::SaveBackup, 0, 0);
++        if (!entry.backups.manual.empty())
++            refButton({653, 338, 352, 52}, "Letztes Backup wiederherstellen", Action::SaveRestore, 0, 1);
++        if (!entry.backups.safety.empty())
++            refButton({275, 404, 730, 52}, "Letzte Sicherheitskopie wiederherstellen", Action::SaveRestore, 1, 0, -1, 1);
++        refButton({275, 472, 235, 46}, "Zurück", Action::Cancel, 2, 0);
++    }
++
+     void pollManagement() {
+         if (auto done = worker_.poll()) {
++            if (gameDataBusy_ && done->request == reportRequest_) {
++                gameDataBusy_ = false;
++                if (overlay_ == Overlay::SaveTools) closeOverlay();
++                if (!done->report.message.empty()) report_ = std::move(done->report);
++                if (done->dataNotice) notice(*done->dataNotice);
++                return;
++            }
+             if (removalBusy_ && removal_ && done->removal) {
+                 finishRemoval(*done->removal);
+                 return;
+@@ -1524,7 +1621,8 @@ private:
+         for (size_t i = 0; i < names.size(); ++i) {
+             const SDL_Rect item{bounds.x + 13, bounds.y + 12 + static_cast<int>(i) * 67, bounds.w - 26, 57};
+             refButton(item, names[i], Action::Pane, static_cast<int>(i) + 1, 0,
+-                      icons[i], static_cast<int>(i), selected == static_cast<int>(i));
++                      icons[i], static_cast<int>(i), selected == static_cast<int>(i),
++                      selected == static_cast<int>(i) ? sidebarLight_ : polish::Light{});
+         }
+     }
+ 
+@@ -2026,9 +2124,9 @@ private:
+ 
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+-            "Controller Center", "Akku-Informationen", "Systeminformationen", "Homebrew"};
++            "Controller Center", "Akku-Informationen", "Homebrew", "Systeminformationen"};
+         viewTitle("Systemtools");
+-        constexpr int icons[]{7, 13, 4, 6, 1, 15, 5, 2};
++        constexpr int icons[]{7, 13, 4, 6, 1, 15, 2, 5};
+         sidebar(panes, systemPane_, {38, 84, 385, 566}, icons);
+         const int x = SystemToolsContentX;
+         auto hz = [](std::uint32_t value) {
+@@ -2221,7 +2319,7 @@ private:
+         } else if (settingsPane_ == 3) networkView(x);
+         else if (settingsPane_ == 4) {
+             infoLine("Version", "0.1.12", x, 246, 798);
+-            button({x, 304, 365, 50}, "Systeminformationen", Action::System, 1, 1, 6);
++            button({x, 304, 365, 50}, "Systeminformationen", Action::System, 1, 1, SystemInformationPane);
+             button({x + 381, 304, 365, 50}, "Bootscreen ansehen", Action::Replay, 1, 2);
+         } else if (settingsPane_ == 5) {
+             infoLine("Deutsch", "Aktiv", x, 246, 798);
+@@ -2537,9 +2635,13 @@ private:
+         column_ = page_ == Page::Cheats ? cheatTab_ : 0;
+     }
+ 
++    bool interactiveReport() const {
++        return section_ == Section::Contents || section_ == Section::Saves || section_ == Section::Mods;
++    }
++
+     bool spatialPage() const {
+         return overlay_ == Overlay::None && page_ != Page::Home &&
+-            (page_ != Page::Detail || section_ == Section::Contents);
++            (page_ != Page::Detail || interactiveReport());
+     }
+ 
+     bool focusCheatControl(Action action) {
+@@ -2602,7 +2704,7 @@ private:
+         return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+                overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset ||
+                pinSettingsOpen() || overlay_ == Overlay::GameUpdateRequired ||
+-               overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::RemoveGameContent ||
++               overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+                overlay_ == Overlay::SupportInstallConfirm;
+     }
+@@ -3056,6 +3158,7 @@ private:
+         if (overlay_ == Overlay::GameUpdateRequired) { launchUpdateDialog(); return; }
+         if (overlay_ == Overlay::WifiProfiles) { wifiProfilesDialog(); return; }
+         if (overlay_ == Overlay::RemoveGameContent) { removalDialog(); return; }
++        if (overlay_ == Overlay::SaveTools) { saveToolsDialog(); return; }
+         if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
+         if (overlay_ == Overlay::SupportInstallConfirm) { supportInstallConfirmDialog(); return; }
+         if (overlay_ == Overlay::Quick) {
+@@ -3181,6 +3284,13 @@ private:
+         }
+         if (page_ == Page::Home || page_ == Page::Files || page_ == Page::Gallery || page_ == Page::AppInfo) header();
+         else if (page_ != Page::Power) status(1038, 27);
++        const bool sidebarActive = page_ == Page::System || page_ == Page::Design;
++        const int currentPane = page_ == Page::System ? systemPane_ : settingsPane_;
++        const bool categoryChanged = page_ == sidebarPage_ && currentPane != sidebarSelection_;
++        sidebarLight_ = sidebarSweep_.update(seconds, 0.48f, categoryChanged,
++            sidebarActive && overlay_ == Overlay::None && preferences_.motion && preferences_.glassEffects);
++        sidebarPage_ = page_;
++        sidebarSelection_ = currentPane;
+         const bool homeActive = page_ == Page::Home && overlay_ == Overlay::None;
+         const bool homeHasSelection = homeActive && selected_ >= 0 && selected_ < library_->count();
+         selectionLights_.update(homeHasSelection ? library_->idAt(selected_) : 0, homeHasSelection && coverFocused(),
+@@ -3416,6 +3526,8 @@ private:
+     }
+ 
+     void closeOverlay() {
++        if (gameDataBusy_) return;
++        if (overlay_ == Overlay::SaveTools) restoreOperation_.reset();
+         if (overlay_ == Overlay::ClockPinSettings) clockPin_.lockSettings();
+         if (overlay_ == Overlay::HomebrewPinSettings) homebrewPin_.lockSettings();
+         if (overlay_ == Overlay::RemoveGameContent) {
+@@ -3654,6 +3766,17 @@ private:
+             case Action::HomebrewPinConfigure: configurePin(true); break;
+             case Action::PinChange: applyPinSettings(false); break;
+             case Action::PinRemove: applyPinSettings(true); break;
++            case Action::SaveSelect: selectSave(item.parameter); break;
++            case Action::SaveBackup: startSave(management::DataOperation::Backup); break;
++            case Action::SaveRestore:
++                restoreOperation_ = item.parameter ? management::DataOperation::RestoreSafety : management::DataOperation::Restore;
++                row_ = column_ = 0;
++                controlCount_ = 0;
++                break;
++            case Action::SaveRestoreConfirm:
++                if (restoreOperation_) startSave(*restoreOperation_);
++                break;
++            case Action::ModToggle: toggleMod(item.parameter); break;
+             case Action::RemoveContentSelect: selectRemoval(item.parameter); break;
+             case Action::RemoveGameSelect: selectRemoval(-1); break;
+             case Action::RemoveConfirm: confirmRemoval(); break;
+@@ -3664,7 +3787,10 @@ private:
+             case Action::SupportCancel:
+                 if (overlay_ == Overlay::SupportLinks && activeDownload_ == supportTopic_) cancelSupportDownload();
+                 break;
+-            case Action::Cancel: closeOverlay(); break;
++            case Action::Cancel:
++                if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
++                else closeOverlay();
++                break;
+             case Action::Quit:
+                 if (!native_home::suspendedTitle()) {
+                     notice("Kein pausiertes Spiel.");
+@@ -3757,7 +3883,7 @@ private:
+     bool quickMenuAvailable() const { return page_ != Page::Apps && page_ != Page::AppInfo; }
+ 
+     void control(u64 pressed) {
+-        if (removalBusy_) return;
++        if (removalBusy_ || gameDataBusy_) return;
+         if (page_ == Page::Detail && !detailMotion_.ready()) {
+             if (pressed & HidNpadButton_B) navigateBack();
+             return;
+@@ -3772,6 +3898,7 @@ private:
+         if (pressed & HidNpadButton_B) {
+             if (previewTheme_ && overlay_ == Overlay::None) dismissThemePreview();
+             else if (overlay_ == Overlay::Quick) quickOpening_ = false;
++            else if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
+             else if (overlay_ != Overlay::None) closeOverlay();
+             else navigateBack();
+         } else if (pressed & HidNpadButton_Minus) {
+@@ -3815,7 +3942,7 @@ private:
+     }
+ 
+     void touch(float x, float y) {
+-        if (removalBusy_) return;
++        if (removalBusy_ || gameDataBusy_) return;
+         if ((page_ == Page::Detail && !detailMotion_.ready()) ||
+             (overlay_ == Overlay::Quick && (quickProgress_ < 0.88f || !quickOpening_))) return;
+         const SDL_Point point{static_cast<int>(Width * x), static_cast<int>(Height * y)};
+diff --git a/source/management.cpp b/source/management.cpp
+index c6b8464..32ae340 100644
+--- a/source/management.cpp
++++ b/source/management.cpp
+@@ -16,7 +16,6 @@ namespace management {
+ namespace {
+ constexpr size_t MaxResults = 96;
+ constexpr size_t MaxDirectoryEntries = 160;
+-constexpr std::string_view Atmosphere = "/atmosphere/contents/";
+ 
+ std::string hex(u64 value) {
+     char text[17]{};
+@@ -141,9 +140,9 @@ const char* unavailable(Section section) {
+     switch (section) {
+         case Section::Cheats: return "Aktivieren / Deaktivieren · Noch nicht verfügbar";
+         case Section::Updates: return "Installation · Noch nicht verfügbar";
+-        case Section::Saves: return "Backup / Wiederherstellung · Noch nicht verfügbar";
++        case Section::Saves: return "Sicherung auf microSD";
+         case Section::Contents: return "Installierte Inhalte";
+-        case Section::Mods: return "Aktivieren / Deaktivieren · Noch nicht verfügbar";
++        case Section::Mods: return "LayeredFS / ExeFS";
+         case Section::Overview: return "";
+     }
+     return "";
+@@ -227,10 +226,16 @@ Report saves(std::uint64_t application) {
+         }
+         for (s64 i = 0; i < count; ++i) {
+             const auto& entry = batch[i];
+-            if (entry.application_id != application || entry.save_data_type != FsSaveDataType_Account) continue;
+-            add(report, profileName(entry.uid, accounts),
+-                "UID " + hex(entry.uid.uid[1]) + hex(entry.uid.uid[0]) + " · " +
+-                std::to_string(entry.size / 1024) + " KiB");
++            if (entry.application_id != application || entry.save_data_type != FsSaveDataType_Account ||
++                entry.save_data_space_id != FsSaveDataSpaceId_User || entry.save_data_index != 0 ||
++                entry.save_data_rank != FsSaveDataRank_Primary || !accountUidIsValid(&entry.uid)) continue;
++            if (report.entries.size() == MaxResults) break;
++            const SaveKey key{entry.save_data_id, entry.uid.uid[0], entry.uid.uid[1]};
++            const auto backups = findSaveBackups(application, key);
++            const auto status = !backups.manual.empty() ? "Backup vorhanden" :
++                (!backups.safety.empty() ? "Sicherheitskopie vorhanden" : "Noch kein Backup");
++            report.entries.push_back({profileName(entry.uid, accounts),
++                "Profil …" + hex(entry.uid.uid[0]).substr(8) + " · " + status, {}, key, backups});
+         }
+         if (report.entries.size() == MaxResults) {
+             report.limited = true;
+@@ -241,7 +246,7 @@ Report saves(std::uint64_t application) {
+     if (accounts) accountExit();
+     fsSaveDataInfoReaderClose(&reader);
+     if (R_FAILED(rc)) report.message = resultMessage("Speicherdaten konnten nicht vollständig gelesen werden", rc);
+-    else report.message = report.entries.empty() ? "Keine zugänglichen Benutzer-Spielstände." : "Benutzer-Spielstände · Lesemodus";
++    else report.message = report.entries.empty() ? "Keine zugänglichen Benutzer-Spielstände." : "Wähle das Profil für Backup oder Wiederherstellung.";
+     return report;
+ }
+ 
+@@ -287,28 +292,17 @@ Report contents(std::uint64_t application) {
+ 
+ Report mods(std::uint64_t application, std::string_view sdRoot) {
+     Report report;
+-    const std::string relative = std::string(Atmosphere) + hex(application);
+-    const auto folder = readDirectory(std::string(sdRoot) + relative);
+-    report.limited = folder.limited;
+-    bool exefs = false;
+-    bool package = false;
+-    for (const auto& entry : folder.entries) {
+-        if (entry.directory && entry.name == "romfs")
+-            add(report, "romfs/", relative + "/romfs");
+-        if (entry.directory && entry.name == "exefs") {
+-            exefs = true;
+-            add(report, "exefs/", relative + "/exefs");
+-        }
+-        if (!entry.directory && entry.name == "exefs.nsp") {
+-            package = true;
+-            add(report, "exefs.nsp", relative + "/exefs.nsp");
+-        }
++    for (const auto kind : {ModKind::RomFs, ModKind::RomFsImage, ModKind::ExeFs, ModKind::ExeFsPackage}) {
++        const auto state = modState(application, kind, sdRoot);
++        if (state == ModState::Missing) continue;
++        const char* detail = "Datei oder Ordner nicht verfügbar";
++        if (state == ModState::Enabled) detail = "Aktiv · A  Deaktivieren";
++        else if (state == ModState::Disabled) detail = "Deaktiviert · A  Aktivieren";
++        else if (state == ModState::Conflict) detail = "Aktive und deaktivierte Kopie vorhanden";
++        report.entries.push_back({modName(kind), detail, {}, {}, {}, ModEntry{kind, state}});
+     }
+-    if (exefs && package)
+-        add(report, "Mögliche ExeFS-Überlagerung", "ExeFS-Ordner und Paket liegen gleichzeitig vor.");
+-    if (folder.failed) report.message = "Atmosphère-Titelordner nicht lesbar.";
+-    else report.message = report.entries.empty() ? "Keine LayeredFS-/ExeFS-Dateien im Titelordner."
+-                                                : "Title-ID passt zum Pfad · Versionsverträglichkeit ungeprüft";
++    report.message = report.entries.empty() ? "Keine LayeredFS-/ExeFS-Dateien im Titelordner."
++                                            : "Änderungen gelten ab dem nächsten Spielstart.";
+     return report;
+ }
+ } // namespace management
+diff --git a/source/management.hpp b/source/management.hpp
+index 04f73bb..e03662e 100644
+--- a/source/management.hpp
++++ b/source/management.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "game_data.hpp"
+ #include "shared_cheats.hpp"
+ 
+ #include <cstddef>
+@@ -35,6 +36,9 @@ struct Entry {
+     std::string title;
+     std::string detail;
+     std::optional<InstalledContent> installed = {};
++    std::optional<SaveKey> save = {};
++    SaveBackups backups = {};
++    std::optional<ModEntry> mod = {};
+ };
+ 
+ struct ContentSummary {
+diff --git a/source/management_worker.cpp b/source/management_worker.cpp
+index 52f31ed..28e472e 100644
+--- a/source/management_worker.cpp
++++ b/source/management_worker.cpp
+@@ -14,7 +14,8 @@ void Worker::join() {
+ }
+ 
+ void Worker::start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
+-                   std::optional<shared_cheats::Change> change, std::optional<RemovalRequest> removal) {
++                   std::optional<shared_cheats::Change> change, std::optional<RemovalRequest> removal,
++                   std::optional<DataRequest> data) {
+     if (active_) return;
+     active_ = true;
+     done_.store(false, std::memory_order_relaxed);
+@@ -23,6 +24,7 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     installedVersion_ = std::move(installedVersion);
+     cheatChange_ = std::move(change);
+     removal_ = std::move(removal);
++    data_ = std::move(data);
+     result_ = {request, {}};
+ 
+     Result rc = threadCreate(&thread_, run, this, nullptr, 0x20000, 0x2C, -2);
+@@ -37,6 +39,7 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     char message[96]{};
+     std::snprintf(message, sizeof(message), "Lesedienst konnte nicht gestartet werden (0x%08X)", rc);
+     if (removal_) result_.removal = RemovalResult{"Deinstallation konnte nicht gestartet werden", rc};
++    else if (data_) result_.dataNotice = message;
+     else result_.report.message = message;
+     done_.store(true, std::memory_order_release);
+ }
+@@ -48,6 +51,7 @@ void Worker::run(void* context) {
+         worker.done_.store(true, std::memory_order_release);
+         return;
+     }
++    if (worker.data_) worker.result_.dataNotice = changeGameData(*worker.data_);
+     switch (worker.section_) {
+         case Section::Cheats: {
+             std::string notice;
+diff --git a/source/management_worker.hpp b/source/management_worker.hpp
+index 2f27ee0..03a365a 100644
+--- a/source/management_worker.hpp
++++ b/source/management_worker.hpp
+@@ -13,6 +13,7 @@ public:
+         unsigned request = 0;
+         Report report;
+         std::optional<RemovalResult> removal = {};
++        std::optional<std::string> dataNotice = {};
+     };
+ 
+     Worker() = default;
+@@ -23,7 +24,7 @@ public:
+     bool busy() const { return active_; }
+     void start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
+                std::optional<shared_cheats::Change> change = {},
+-               std::optional<RemovalRequest> removal = {});
++               std::optional<RemovalRequest> removal = {}, std::optional<DataRequest> data = {});
+     std::optional<Completion> poll();
+ 
+ private:
+@@ -36,6 +37,7 @@ private:
+     std::string installedVersion_;
+     std::optional<shared_cheats::Change> cheatChange_;
+     std::optional<RemovalRequest> removal_;
++    std::optional<DataRequest> data_;
+     Completion result_;
+ 
+     static void run(void* context);

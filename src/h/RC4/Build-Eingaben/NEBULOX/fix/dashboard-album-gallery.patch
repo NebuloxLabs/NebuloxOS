@@ -1,0 +1,86 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -78,7 +78,7 @@
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+-                    Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
++                    Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+                     WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, FileManagerPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldView, ShieldOperation, ShieldBackup, ShieldRestore, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+@@ -2098,8 +2098,7 @@
+                 ui_.label("Videodatei", 774, 232, 22, White, 410);
+                 ui_.wrappedLabel(clip.path, {774, 271, 408, 101}, 18, Muted, Graphics::Content::Verbatim);
+             }
+-            ui_.wrappedLabel("Spielclips bei kompatiblen Spielen speichern: Capture-Taste im Spiel halten. "
+-                             "Im Switch-Album findest du die letzten bis zu 30 Sekunden.",
++            ui_.wrappedLabel("Spielclips bei kompatiblen Spielen speichern: Capture-Taste im Spiel halten.",
+                              {774, 380, 420, 110}, 18, Muted);
+         }
+         if (!filesAvailable_ || files_.empty()) ui_.label(filesAvailable_ ? "Keine Einträge"
+@@ -2120,7 +2119,6 @@
+         if (recordings) {
+             if (!recorder_.busy() || recorder_.recording())
+                 button({774, 600, 214, 44}, recorder_.recording() ? "HOME-Aufnahme aus" : "HOME aufnehmen", Action::Video, 7, 3);
+-            refButton({999, 600, 203, 44}, "Switch-Album", Action::SystemAlbum, 7, 4);
+         }
+         if (!gallery) {
+             if (choosingBackground_) {
+@@ -5513,14 +5511,6 @@
+                 openFile(item.parameter);
+                 break;
+             case Action::Video: toggleVideo(); break;
+-            case Action::SystemAlbum: {
+-                finishDashboardRecording("system-album");
+-                const auto rc = albumLaShowAllAlbumFiles();
+-                native_home::logLifecycle("system-album-result", "rc=0x%08X", rc);
+-                if (R_FAILED(rc)) showActionFailure("Switch-Album öffnen", rc);
+-                else refreshFiles();
+-                break;
+-            }
+             case Action::OpenFile: openFile(item.parameter); break;
+             case Action::Parent: {
+                 const auto parent = filePath_.substr(0, std::max<size_t>(6, filePath_.find_last_of('/')));
+diff --git a/source/premium_data.cpp b/source/premium_data.cpp
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -1,3 +1,4 @@
++#include "album_location.hpp"
+ #include "sd_paths.hpp"
+ #include "premium_data.hpp"
+ #include "premium_format.hpp"
+@@ -232,13 +233,30 @@
+     auto recordings = listFiles(nebulox::sd::layout().videos, available);
+     std::erase_if(recordings, [](const File& item) { return !item.video; });
+     std::reverse(recordings.begin(), recordings.end());
+-    DIR* dir = opendir("sdmc:/Nintendo/Album");
++    u64 mmc = 0;
++    if (R_FAILED(splInitialize())) return recordings;
++    const auto mmcResult = splGetConfig(static_cast<SplConfigItem>(65007), &mmc);
++    splExit();
++    if (R_FAILED(mmcResult) || mmc > 1) return recordings;
++
++    std::string album = "sdmc:/Nintendo/Album";
++    if (mmc == 1) {
++        Stream config(std::fopen("sdmc:/emuMMC/emummc.ini", "rb"), std::fclose);
++        if (!config) return recordings;
++        std::array<char, 4096> text{};
++        const auto size = std::fread(text.data(), 1, text.size(), config.get());
++        if (size == text.size() || std::ferror(config.get())) return recordings;
++        album = album_location::emuAlbum({text.data(), size});
++        if (album.empty()) return recordings;
++    }
++
++    DIR* dir = opendir(album.c_str());
+     if (!dir) return recordings;
+     closedir(dir);
+     available = true;
+     size_t budget = 640;
+     std::vector<File> system;
+-    walk("sdmc:/Nintendo/Album", 4, budget, system, ".jpg", ".mp4");
++    walk(album, 4, budget, system, ".jpg", ".mp4");
+     for (auto& file : system) recordings.push_back(std::move(file));
+     return recordings;
+ }

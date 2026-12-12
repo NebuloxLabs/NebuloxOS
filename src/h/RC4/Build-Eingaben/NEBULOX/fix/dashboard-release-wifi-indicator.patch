@@ -1,0 +1,23 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -4067,6 +4067,10 @@
+         const Uint32 now = SDL_GetTicks();
+         if (metricsReady_ && extended == sampledExtended_ && now - metricsTick_ < (extended ? 5000 : 2500)) return;
+         metrics_ = premium::sample(extended);
++        if (metrics_.network != "WLAN" && metrics_.network != "LAN" && shieldMode_ != ShieldMode::Offline) {
++            bool localWifi = false;
++            if (R_SUCCEEDED(wifiConnection_.poll(localWifi)) && localWifi) metrics_.network = "WLAN";
++        }
+         metricsReady_ = true;
+         sampledExtended_ = extended;
+         metricsTick_ = now;
+@@ -4515,7 +4519,7 @@
+         const auto topic = supportTopic_;
+         if (!onlineAllowed([this, install, topic] {
+                 if (supportTopic_ == topic) startSupportDownload(install);
+-            }, topic == support_links::Topic::Mission)) return;
++            }, true)) return;
+         if (install) {
+             showOverlay(Overlay::SupportLinks);
+             controlCount_ = 0;

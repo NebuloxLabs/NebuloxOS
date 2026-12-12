@@ -1,0 +1,42 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -2772,6 +2772,8 @@
+         wifiProfileStatus_.clear();
+         showGlassDialog(Overlay::WifiProfiles);
+         startWifiScan();
++        if (R_SUCCEEDED(wifiProfilesResult_) && wifiProfiles_.empty())
++            wifiProfileStatus_ = "Erstes WLAN: Nintendo → Manuelle Einrichtung → Speichern → Zurück.";
+         row_ = wifiRows_.empty() ? 6 : 0;
+         column_ = 1;
+     }
+@@ -2888,6 +2890,8 @@
+             notice("Schalte WLAN ein, um Netze zu suchen.");
+             return;
+         }
++        std::vector<network_settings::Profile> before;
++        const auto profilesBefore = network_settings::savedWifiProfiles(before);
+         stopWifiScan();
+         stopWifiConnection();
+         wifiProfileStatus_.clear();
+@@ -2901,7 +2905,10 @@
+             networkState_.connection != network_settings::Connection::Ethernet)
+             wifiProfileStatus_ = "IPv4 vorhanden · Systemtest offen.";
+         wifiLifecycleChanged();
+-        startWifiScan();
++        returnFromWifiSetup(before, R_SUCCEEDED(result) && R_SUCCEEDED(profilesBefore));
++        native_home::logLifecycle("wifi-setup-profiles", "before_rc=0x%08X after_rc=0x%08X before=%u after=%u new_profile=%u",
++            profilesBefore, wifiProfilesResult_, static_cast<unsigned>(before.size()),
++            static_cast<unsigned>(wifiProfiles_.size()), static_cast<unsigned>(wifiSetupTarget_.has_value()));
+         if (R_FAILED(result))
+             showActionFailure("Nintendo-WLAN-Dialog öffnen", result);
+     }
+@@ -4529,7 +4536,7 @@
+         const auto topic = supportTopic_;
+         if (!onlineAllowed([this, install, topic] {
+                 if (supportTopic_ == topic) startSupportDownload(install);
+-            }, true)) return;
++            })) return;
+         if (install) {
+             showOverlay(Overlay::SupportLinks);
+             controlCount_ = 0;

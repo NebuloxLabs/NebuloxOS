@@ -1,0 +1,543 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 5ff6deb..2a7cb20 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -45,14 +45,14 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup };
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -117,7 +117,7 @@ public:
+                 }
+                 switch (native_home::pollEvent()) {
+                     case native_home::Event::Home:
+-                        if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_) goHome();
++                        if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_) goHome();
+                         break;
+                     case native_home::Event::Awake:
+                         if (fanBoost_.active()) stopFanBoost();
+@@ -299,6 +299,15 @@ private:
+     std::size_t cheatPreviewEntry_ = 0;
+     std::size_t cheatPreviewCodePage_ = 0;
+     bool cheatWorkflowWriting_ = false;
++    std::optional<unsigned> modRequest_;
++    std::optional<mod_manager::Item> modItem_;
++    std::optional<mod_manager::Plan> modPlan_;
++    std::optional<mod_manager::Operation> modConfirm_;
++    std::vector<mod_manager::Item> modBrowser_;
++    std::size_t modBrowsePage_ = 0;
++    std::string modNotice_;
++    int modLegacy_ = -1;
++    bool modBusyWriting_ = false;
+     Page page_ = Page::Home;
+     Overlay overlay_ = Overlay::None;
+     int row_ = 0;
+@@ -802,7 +811,12 @@ private:
+     void detailReport(const Title* title, int x) {
+         const int inner = x + 24;
+         ui_.label(management::title(section_), inner, 143, 34, White, 720);
+-        if (title) ui_.label(title->name, inner, 191, 18, Muted, 720);
++        const bool mods = section_ == Section::Mods;
++        if (title) ui_.label(title->name, inner, 191, 18, Muted, mods ? 340 : 720);
++        if (mods && !reportPending_ && !worker_.busy()) {
++            refButton({inner+360,177,174,40},"Online suchen",Action::ModOnline,0,1);
++            refButton({inner+548,177,174,40},"SD-Import",Action::ModImport,0,2);
++        }
+         const bool uninstall = section_ == Section::Contents;
+         ui_.label(management::unavailable(section_), inner, 219, 18, Cyan, 720);
+         ui_.label(gameDataBusy_ && section_ == Section::Mods ? "Mod wird umgeschaltet …" :
+@@ -817,15 +831,14 @@ private:
+             const int row = 2 + static_cast<int>(index - first);
+             const bool removable = uninstall && report_.content && entry.installed &&
+                 management::removable(*entry.installed);
+-            const bool toggleable = entry.mod && (entry.mod->state == management::ModState::Enabled ||
+-                                                  entry.mod->state == management::ModState::Disabled);
+-            const bool selectable = !reportPending_ && !gameDataBusy_ && (removable || entry.save || toggleable);
++            const bool selectable = !reportPending_ && !gameDataBusy_ &&
++                (removable || entry.save || (mods && (entry.mod || entry.package)));
+             ui_.panel(box, selectable && focus(row, 0));
+             ui_.label(entry.title, inner + 10, y + 2, 18, selectable && focus(row, 0) ? Cyan : White, 702);
+             ui_.label(entry.detail, inner + 10, y + 28, 16, Muted, 702);
+             if (selectable) {
+                 const auto action = removable ? Action::RemoveContentSelect :
+-                    (entry.save ? Action::SaveSelect : Action::ModToggle);
++                    (entry.save ? Action::SaveSelect : Action::ModOpen);
+                 add(box, action, row, 0, static_cast<int>(index));
+             }
+         }
+@@ -1004,6 +1017,256 @@ private:
+             startGameData({library_->idAt(selected_), management::DataOperation::ToggleMod, {}, entry.mod, {}});
+     }
+ 
++
++    using ModOp = mod_manager::Operation;
++    using ModState = mod_manager::State;
++
++    mod_manager::Game currentModGame() const {
++        const auto* game = library_->cached(selected_);
++        return {library_->idAt(selected_), game ? game->name : "", game ? game->version : ""};
++    }
++
++    void startModTask(ModOp op, bool confirmed = false) {
++        if (page_ != Page::Detail || section_ != Section::Mods || worker_.busy() || download_.busy()) return;
++        const auto game = currentModGame();
++        if (!game.title) return;
++        modBusyWriting_ = op == ModOp::Install || op == ModOp::Toggle || op == ModOp::Remove ||
++                          op == ModOp::Purge || op == ModOp::Restore;
++        modRequest_ = ++reportRequest_;
++        modConfirm_.reset();
++        row_ = column_ = 0;
++        worker_.start(Section::Mods, game.title, game.version, *modRequest_, {}, {}, {}, {},
++            mod_manager::Request{op, game, modItem_.value_or(mod_manager::Item{}), modPlan_, confirmed});
++    }
++
++    void openModBrowser(ModOp operation) {
++        if (page_ != Page::Detail || section_ != Section::Mods || overlay_ != Overlay::None ||
++            worker_.busy() || download_.busy() || reportPending_) return;
++        modBrowser_.clear();
++        modBrowsePage_ = 0;
++        modItem_.reset();
++        modPlan_.reset();
++        modLegacy_ = -1;
++        modNotice_.clear();
++        showGlassDialog(Overlay::ModManager);
++        startModTask(operation);
++    }
++
++    void openModDetails(int index) {
++        if (page_ != Page::Detail || section_ != Section::Mods || overlay_ != Overlay::None ||
++            reportPending_ || index < 0 || static_cast<std::size_t>(index) >= report_.entries.size()) return;
++        const auto& entry = report_.entries[index];
++        if (!entry.mod && !entry.package) return;
++        modBrowser_.clear();
++        modPlan_.reset();
++        modNotice_.clear();
++        modLegacy_ = -1;
++        if (entry.package) modItem_ = *entry.package;
++        else {
++            const auto game = currentModGame();
++            char title[25]{};
++            std::snprintf(title,sizeof(title),"%016llX",static_cast<unsigned long long>(game.title));
++            modLegacy_ = index;
++            mod_manager::Item item;
++            item.name = entry.title;
++            item.detail = "Manuell installiert · Umfang ist der gesamte angezeigte Datei- oder Ordnereintrag.";
++            item.source = mod_manager::Source::Manual;
++            item.path = std::string("sdmc:/atmosphere/contents/") + title + "/" + entry.title;
++            const auto state = entry.mod->state;
++            item.state = state == management::ModState::Enabled ? ModState::Enabled :
++                         state == management::ModState::Disabled ? ModState::Disabled : ModState::Conflict;
++            if (item.state == ModState::Disabled) item.path += ".nebulox-disabled";
++            modItem_ = std::move(item);
++        }
++        showGlassDialog(Overlay::ModManager);
++    }
++
++    void completeModTask(mod_manager::Reply reply) {
++        modRequest_.reset();
++        modBusyWriting_ = false;
++        modNotice_ = std::move(reply.message);
++        if (reply.changed) {
++            modItem_.reset();
++            modPlan_.reset();
++            modBrowser_.clear();
++            openManagement(Section::Mods);
++            row_ = column_ = 0;
++        } else if (reply.plan) {
++            modPlan_ = std::move(reply.plan);
++        } else if (!reply.items.empty()) {
++            modBrowser_ = std::move(reply.items);
++            modBrowsePage_ = 0;
++            modItem_.reset();
++            row_ = 1;
++            column_ = 0;
++        }
++    }
++
++    void chooseModResult(int index) {
++        if (modRequest_ || index < 0 || static_cast<std::size_t>(index) >= modBrowser_.size()) return;
++        modItem_ = modBrowser_[index];
++        modPlan_.reset();
++        modNotice_.clear();
++        row_ = column_ = 0;
++    }
++
++    void modBack() {
++        if (modRequest_) { closeOverlay(); return; }
++        if (modConfirm_) modConfirm_.reset();
++        else if (modPlan_) modPlan_.reset();
++        else if (modItem_ && !modBrowser_.empty()) modItem_.reset();
++        else { closeOverlay(); return; }
++        row_ = !modItem_ && !modBrowser_.empty() ? 1 : 0;
++        column_ = 0;
++    }
++
++    void requestModChange(ModOp op) {
++        if (worker_.busy() || modRequest_) return;
++        if (op == ModOp::Toggle && modLegacy_ < 0 && modItem_ &&
++            (modItem_->state == ModState::Enabled || !modItem_->experimental)) {
++            startModTask(op);
++        } else {
++            modConfirm_ = op;
++            row_ = column_ = 0;
++        }
++    }
++
++    void confirmModChange() {
++        if (!modConfirm_) return;
++        if (modLegacy_ >= 0 && *modConfirm_ == ModOp::Toggle) {
++            const int index = modLegacy_;
++            closeOverlay();
++            toggleMod(index);
++            return;
++        }
++        startModTask(*modConfirm_,true);
++    }
++
++    void modFiles() {
++        if (!modItem_ || modItem_->path.empty()) return;
++        auto folder = modItem_->path;
++        if (modLegacy_ >= 0 && (modItem_->name == "exefs.nsp" || modItem_->name == "romfs.bin"))
++            folder.resize(folder.find_last_of('/'));
++        show(Page::Files);
++        choosingBackground_ = false;
++        filePath_ = std::move(folder);
++        refreshFiles();
++    }
++
++    static const char* modSource(mod_manager::Source source) {
++        switch (source) {
++            case mod_manager::Source::GameBanana: return "GameBanana";
++            case mod_manager::Source::GitHub: return "GitHub";
++            case mod_manager::Source::Manual: return "Manuell installiert";
++            default: return "SD-Import";
++        }
++    }
++
++    void modManagerDialog() {
++        ui_.rect({0,0,Width,Height},{0,5,12,220});
++        ui_.panel({72,56,1136,609});
++        ui_.label("Mod Manager",101,82,34,White,1050);
++        if (const auto* game = library_->cached(selected_))
++            ui_.label(game->name + (game->version.empty() ? "" : " · " + game->version),101,131,22,White,1050);
++        ui_.line(101,171,1175,171,paletteDivider());
++        if (modRequest_) {
++            ui_.label(modBusyWriting_ ? "Änderung wird vorbereitet und geprüft …" : "Anfrage läuft …",101,213,22,Muted,1050);
++            if (!modBusyWriting_) refButton({101,586,204,49},"Abbrechen",Action::ModBack,0,0);
++            return;
++        }
++        if (modConfirm_) {
++            const auto operation = *modConfirm_;
++            const char* title = operation == ModOp::Install ? "Mod installieren?" :
++                operation == ModOp::Remove ? "Mod deinstallieren?" :
++                operation == ModOp::Purge ? "Verwaltete Dateien endgültig löschen?" :
++                operation == ModOp::Restore ? "Mod wiederherstellen?" : "Mod umschalten?";
++            ui_.label(title,101,204,26,White,1050);
++            if (modItem_) ui_.label(modItem_->name,101,250,22,Cyan,1050);
++            std::string text;
++            if (operation == ModOp::Install) text = modPlan_ && modPlan_->package.experimental
++                ? "Experimentell. Die Installation legt das Paket deaktiviert ab. Aktivieren ist ein eigener Schritt."
++                : "Dateien werden für den gewählten Titel geprüft und deaktiviert abgelegt.";
++            else if (operation == ModOp::Purge) text = "Löscht den angezeigten, deinstallierten Paketordner. Der Installationsnachweis bleibt im Verlauf.";
++            else if (operation == ModOp::Remove) text = "Entfernt die verwalteten Dateien aus dem aktiven Mod-Pfad. Die geprüfte Kopie bleibt zur Wiederherstellung erhalten.";
++            else if (operation == ModOp::Toggle) text = modLegacy_ >= 0
++                ? "Der gesamte angezeigte Datei- oder Ordnereintrag wird umgeschaltet. Die Änderung greift ab dem nächsten Spielstart."
++                : "Experimentelle Aktivierung. Die Änderung greift ab dem nächsten Spielstart.";
++            else text = "Stellt die gesicherte Installation im ausgeschalteten Zustand wieder her.";
++            ui_.wrappedLabel(text,{101,301,1020,98},22,Muted);
++            if (modItem_ && !modItem_->path.empty()) ui_.wrappedLabel(modItem_->path,{101,402,1020,85},16,Muted);
++            refButton({101,586,258,49},"Abbrechen",Action::ModBack,0,0);
++            refButton({814,586,361,49},operation == ModOp::Purge ? "Endgültig löschen" : "Bestätigen",Action::ModConfirm,0,1);
++            return;
++        }
++
++        if (modPlan_) {
++            const auto& plan = *modPlan_;
++            ui_.label(plan.package.name,101,208,26,White,1050);
++            ui_.label(std::string(mod_package::name(*plan.package.kind)) + " · " + std::to_string(plan.files.size()) +
++                      " Dateien · " + std::to_string(plan.size) + " Bytes",101,250,18,Muted,1030);
++            ui_.label(plan.package.experimental ? "Kompatibilität offen · experimentelle Installation" :
++                      "NSO-Build-ID bestätigt · Laufzeit auf Switch offen",101,282,18,Cyan,1030);
++            if (!plan.build.empty()) ui_.label("NSO-Build-ID " + plan.build,101,311,16,Muted,1050);
++            for (std::size_t i = 0; i < std::min<std::size_t>(5,plan.files.size()); ++i)
++                ui_.label(plan.files[i].path,101,346+static_cast<int>(i)*29,16,White,1045);
++            if (plan.files.size() > 5) ui_.label("Weitere Dateien: " + std::to_string(plan.files.size()-5),101,497,16,Muted,1045);
++            ui_.wrappedLabel(modNotice_,{101,529,1050,46},16,Muted);
++            refButton({815,586,360,49},"Deaktiviert installieren",Action::ModChange,0,1,-1,static_cast<int>(ModOp::Install));
++        } else if (modItem_) {
++            const auto& item = *modItem_;
++            ui_.label(item.name,101,204,26,White,1050);
++            ui_.label(std::string(modSource(item.source)) + (item.author.empty() ? "" : " · " + item.author),101,251,18,Cyan,1050);
++            ui_.wrappedLabel(item.detail,{101,281,1050,82},18,Muted);
++            int y = 373;
++            if (!item.path.empty()) {
++                ui_.wrappedLabel(item.path,{101,y,1060,52},16,White);
++                y += 55;
++            }
++            if (item.kind) { ui_.label(mod_package::name(*item.kind),101,y,16,White,275); }
++            if (!item.build.empty()) ui_.label("Build-ID " + item.build,380,y,16,Muted,790);
++            if (item.size && !item.kind) ui_.label(std::to_string(item.size) + " Bytes",101,y,16,Muted,790);
++            if (!item.version.empty())
++                ui_.label((item.managed ? "Spielversion " : "Mod-Version ") + item.version,101,y+23,16,Muted,1050);
++            ui_.wrappedLabel(modNotice_,{101,474,1050,48},16,Muted);
++            if (item.managed || modLegacy_ >= 0) {
++                if (item.state == ModState::Disabled || item.state == ModState::Enabled)
++                    refButton({379,586,254,49},item.state == ModState::Disabled ? "Aktivieren" : "Deaktivieren",
++                              Action::ModChange,0,1,-1,static_cast<int>(ModOp::Toggle));
++                if (item.managed && (item.state == ModState::Enabled || item.state == ModState::Disabled))
++                    refButton({646,586,231,49},"Deinstallieren",Action::ModChange,0,2,-1,static_cast<int>(ModOp::Remove));
++                if (item.managed && item.state == ModState::Removed) {
++                    refButton({379,586,254,49},"Wiederherstellen",Action::ModChange,0,1,-1,static_cast<int>(ModOp::Restore));
++                    refButton({646,586,245,49},"Endgültig löschen",Action::ModChange,0,2,-1,static_cast<int>(ModOp::Purge));
++                }
++            }
++            if (item.managed || item.source == mod_manager::Source::Manual)
++                refButton({909,586,266,49},"Dateien anzeigen",Action::ModFiles,0,3);
++            else {
++                const auto operation = item.source == mod_manager::Source::Sd ? ModOp::Inspect : ModOp::Download;
++                const char* label = operation == ModOp::Inspect ? "Paket prüfen" : item.url.empty() ? "Dateien suchen" : "Herunterladen";
++                refButton({815,586,360,49},label,Action::ModTask,0,1,-1,static_cast<int>(operation));
++            }
++        } else {
++            ui_.wrappedLabel(modNotice_,{101,189,1055,52},18,Muted);
++            constexpr std::size_t perPage = 6;
++            const auto first = modBrowsePage_ * perPage;
++            const auto end = std::min(first + perPage, modBrowser_.size());
++            for (std::size_t i = first; i < end; ++i) {
++                const auto& item = modBrowser_[i];
++                const int row = static_cast<int>(i - first) + 1;
++                const SDL_Rect box{101,244+(row-1)*53,1074,46};
++                const bool active = focus(row,0);
++                ui_.panel(box,active);
++                ui_.label(item.name,115,box.y + 9,18,active ? Cyan : White,780);
++                ui_.label(modSource(item.source),926,box.y + 12,16,Muted,222);
++                add(box,Action::ModResult,row,0,static_cast<int>(i));
++            }
++            if (first) refButton({368,586,202,49},"Vorherige",Action::ModPage,7,1,-1,-1);
++            if (end < modBrowser_.size()) refButton({586,586,202,49},"Nächste",Action::ModPage,7,2,-1,1);
++        }
++        refButton({101,586,204,49},"Zurück",Action::ModBack,!modItem_ && !modPlan_ && !modBrowser_.empty() ? 7 : 0,0);
++    }
++
+     void saveToolsDialog() {
+         if (saveEntry_ >= report_.entries.size()) return;
+         const auto& entry = report_.entries[saveEntry_];
+@@ -1034,6 +1297,11 @@ private:
+ 
+     void pollManagement() {
+         if (auto done = worker_.poll()) {
++            if (done->modReply) {
++                if (overlay_ == Overlay::ModManager && modRequest_ == done->request)
++                    completeModTask(std::move(*done->modReply));
++                return;
++            }
+             if (done->cheatWorkflow) {
+                 if (overlay_ == Overlay::CheatWorkflow && cheatWorkflowRequest_ == done->request)
+                     completeCheatWorkflow(std::move(*done->cheatWorkflow));
+@@ -2969,7 +3237,7 @@ private:
+                pinSettingsOpen() || overlay_ == Overlay::GameUpdateRequired ||
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+-               overlay_ == Overlay::SupportInstallConfirm || overlay_ == Overlay::CheatWorkflow;
++               overlay_ == Overlay::SupportInstallConfirm || overlay_ == Overlay::CheatWorkflow || overlay_ == Overlay::ModManager;
+     }
+ 
+     void showGlassDialog(Overlay overlay) {
+@@ -3413,6 +3681,7 @@ private:
+ 
+     void modal() {
+         controlCount_ = 0;
++        if (overlay_ == Overlay::ModManager) { modManagerDialog(); return; }
+         if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+         if (overlay_ == Overlay::Controllers) { controllerDialog(); return; }
+@@ -3800,6 +4069,15 @@ private:
+     }
+ 
+     void closeOverlay() {
++        if (overlay_ == Overlay::ModManager) {
++            if (modBusyWriting_) return;
++            if (modRequest_) worker_.cancelCheatPreview();
++            modRequest_.reset();
++            modItem_.reset();
++            modPlan_.reset();
++            modConfirm_.reset();
++            modBrowser_.clear();
++        }
+         if (overlay_ == Overlay::CheatWorkflow) {
+             if (cheatWorkflowWriting_) return;
+             if (cheatWorkflowRequest_) worker_.cancelCheatPreview();
+@@ -4073,6 +4351,19 @@ private:
+                 if (restoreOperation_) startSave(*restoreOperation_);
+                 break;
+             case Action::ModToggle: toggleMod(item.parameter); break;
++            case Action::ModOpen: openModDetails(item.parameter); break;
++            case Action::ModOnline: openModBrowser(ModOp::Search); break;
++            case Action::ModImport: openModBrowser(ModOp::Import); break;
++            case Action::ModBack: modBack(); break;
++            case Action::ModResult: chooseModResult(item.parameter); break;
++            case Action::ModPage:
++                item.parameter < 0 ? --modBrowsePage_ : ++modBrowsePage_;
++                row_ = 1; column_ = 0;
++                break;
++            case Action::ModTask: startModTask(static_cast<ModOp>(item.parameter)); break;
++            case Action::ModChange: requestModChange(static_cast<ModOp>(item.parameter)); break;
++            case Action::ModConfirm: confirmModChange(); break;
++            case Action::ModFiles: modFiles(); break;
+             case Action::RemoveContentSelect: selectRemoval(item.parameter); break;
+             case Action::RemoveGameSelect: selectRemoval(-1); break;
+             case Action::RemoveConfirm: confirmRemoval(); break;
+@@ -4195,6 +4486,7 @@ private:
+             if (previewTheme_ && overlay_ == Overlay::None) dismissThemePreview();
+             else if (overlay_ == Overlay::Quick) quickOpening_ = false;
+             else if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
++            else if (overlay_ == Overlay::ModManager) modBack();
+             else if (overlay_ != Overlay::None) closeOverlay();
+             else navigateBack();
+         } else if (pressed & HidNpadButton_Minus) {
+diff --git a/source/management.cpp b/source/management.cpp
+index 32ae340..b1ed5ca 100644
+--- a/source/management.cpp
++++ b/source/management.cpp
+@@ -142,7 +142,7 @@ const char* unavailable(Section section) {
+         case Section::Updates: return "Installation · Noch nicht verfügbar";
+         case Section::Saves: return "Sicherung auf microSD";
+         case Section::Contents: return "Installierte Inhalte";
+-        case Section::Mods: return "LayeredFS / ExeFS";
++        case Section::Mods: return "LayeredFS · ExeFS · IPS";
+         case Section::Overview: return "";
+     }
+     return "";
+@@ -292,16 +292,27 @@ Report contents(std::uint64_t application) {
+ 
+ Report mods(std::uint64_t application, std::string_view sdRoot) {
+     Report report;
++    for (auto& package : mod_manager::installed({application, {}, {}}, sdRoot)) {
++        Entry entry{package.name, package.detail};
++        entry.package = std::move(package);
++        report.entries.push_back(std::move(entry));
++    }
+     for (const auto kind : {ModKind::RomFs, ModKind::RomFsImage, ModKind::ExeFs, ModKind::ExeFsPackage}) {
+         const auto state = modState(application, kind, sdRoot);
+         if (state == ModState::Missing) continue;
++        const bool managed = std::ranges::any_of(report.entries, [&](const Entry& entry) {
++            return entry.package && entry.package->managed && entry.package->state == mod_manager::State::Enabled &&
++                ((kind == ModKind::RomFs && entry.package->kind == mod_package::Kind::RomFs) ||
++                 (kind == ModKind::ExeFs && entry.package->kind == mod_package::Kind::ExeFs));
++        });
++        if (managed) continue;
+         const char* detail = "Datei oder Ordner nicht verfügbar";
+         if (state == ModState::Enabled) detail = "Aktiv · A  Deaktivieren";
+         else if (state == ModState::Disabled) detail = "Deaktiviert · A  Aktivieren";
+         else if (state == ModState::Conflict) detail = "Aktive und deaktivierte Kopie vorhanden";
+         report.entries.push_back({modName(kind), detail, {}, {}, {}, ModEntry{kind, state}});
+     }
+-    report.message = report.entries.empty() ? "Keine LayeredFS-/ExeFS-Dateien im Titelordner."
++    report.message = report.entries.empty() ? "Keine zugeordneten Mods. Für globale IPS-Patches zuerst das Spiel starten."
+                                             : "Änderungen gelten ab dem nächsten Spielstart.";
+     return report;
+ }
+diff --git a/source/management.hpp b/source/management.hpp
+index e03662e..437e455 100644
+--- a/source/management.hpp
++++ b/source/management.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "game_data.hpp"
++#include "mod_manager.hpp"
+ #include "shared_cheats.hpp"
+ 
+ #include <cstddef>
+@@ -39,6 +40,7 @@ struct Entry {
+     std::optional<SaveKey> save = {};
+     SaveBackups backups = {};
+     std::optional<ModEntry> mod = {};
++    std::optional<mod_manager::Item> package = {};
+ };
+ 
+ struct ContentSummary {
+diff --git a/source/management_worker.cpp b/source/management_worker.cpp
+index 69d79ad..f79c69c 100644
+--- a/source/management_worker.cpp
++++ b/source/management_worker.cpp
+@@ -15,7 +15,8 @@ void Worker::join() {
+ 
+ void Worker::start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
+                    std::optional<shared_cheats::Change> change, std::optional<RemovalRequest> removal,
+-                   std::optional<DataRequest> data, std::optional<shared_cheats::Workflow> workflow) {
++                   std::optional<DataRequest> data, std::optional<shared_cheats::Workflow> workflow,
++                   std::optional<mod_manager::Request> mod) {
+     if (active_) return;
+     active_ = true;
+     done_.store(false, std::memory_order_relaxed);
+@@ -26,6 +27,7 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     removal_ = std::move(removal);
+     data_ = std::move(data);
+     workflow_ = std::move(workflow);
++    mod_ = std::move(mod);
+     cancelPreview_.store(false, std::memory_order_relaxed);
+     result_ = {request, {}};
+ 
+@@ -43,12 +45,19 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     if (removal_) result_.removal = RemovalResult{"Deinstallation konnte nicht gestartet werden", rc};
+     else if (data_) result_.dataNotice = message;
+     else if (workflow_) result_.cheatWorkflow = shared_cheats::WorkflowResult{{}, message};
++    else if (mod_) result_.modReply = mod_manager::Reply{{},{},message,false};
+     else result_.report.message = message;
+     done_.store(true, std::memory_order_release);
+ }
+ 
+ void Worker::run(void* context) {
+     auto& worker = *static_cast<Worker*>(context);
++    if (worker.mod_) {
++        worker.result_.modReply = mod_manager::run(*worker.mod_, worker.cancelPreview_);
++        worker.mod_.reset();
++        worker.done_.store(true, std::memory_order_release);
++        return;
++    }
+     if (worker.workflow_) {
+         worker.result_.cheatWorkflow = shared_cheats::runWorkflow(*worker.workflow_, worker.cancelPreview_);
+         worker.workflow_.reset();
+diff --git a/source/management_worker.hpp b/source/management_worker.hpp
+index b59e05a..c1fd9a4 100644
+--- a/source/management_worker.hpp
++++ b/source/management_worker.hpp
+@@ -15,6 +15,7 @@ public:
+         std::optional<RemovalResult> removal = {};
+         std::optional<std::string> dataNotice = {};
+         std::optional<shared_cheats::WorkflowResult> cheatWorkflow = {};
++        std::optional<mod_manager::Reply> modReply = {};
+     };
+ 
+     Worker() = default;
+@@ -26,7 +27,8 @@ public:
+     void start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
+                std::optional<shared_cheats::Change> change = {},
+                std::optional<RemovalRequest> removal = {}, std::optional<DataRequest> data = {},
+-               std::optional<shared_cheats::Workflow> workflow = {});
++               std::optional<shared_cheats::Workflow> workflow = {},
++               std::optional<mod_manager::Request> mod = {});
+     void cancelCheatPreview() { cancelPreview_.store(true, std::memory_order_relaxed); }
+     std::optional<Completion> poll();
+ 
+@@ -42,6 +44,7 @@ private:
+     std::optional<RemovalRequest> removal_;
+     std::optional<DataRequest> data_;
+     std::optional<shared_cheats::Workflow> workflow_;
++    std::optional<mod_manager::Request> mod_;
+     std::atomic_bool cancelPreview_{false};
+     Completion result_;
+ 

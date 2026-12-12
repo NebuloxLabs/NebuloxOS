@@ -1,0 +1,26 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -4544,6 +4544,7 @@
+         if (installationTopic_ == supportTopic_) installationTopic_.reset();
+         activeDownload_ = supportTopic_;
+         if (download_.start(*info.asset)) {
++            supportHttpsScope_ = shieldHttpsScope();
+             if (install) installAfterDownload_ = supportTopic_;
+         } else notice("Download konnte nicht gestartet werden.");
+     }
+@@ -4561,6 +4562,14 @@
+     }
+
+     void pollSupportInstallation() {
++        if (supportHttpsScope_ && !download_.busy()) {
++            const auto result = download_.state();
++            if (result == support_download::State::Saved)
++                noteShieldHttps(*supportHttpsScope_, true);
++            else if (result == support_download::State::NetworkError)
++                noteShieldHttps(*supportHttpsScope_, false);
++            supportHttpsScope_.reset();
++        }
+         if (installAfterDownload_ && !download_.busy()) {
+             const auto topic = *installAfterDownload_;
+             installAfterDownload_.reset();

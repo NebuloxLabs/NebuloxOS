@@ -1,0 +1,330 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1,5 +1,6 @@
+ #include "release_version.hpp"
+ #include "sd_paths.hpp"
++#include "home_music.hpp"
+ #include "launch_feedback.hpp"
+ #include "expansion_stats.hpp"
+ #include "expansion_collections.hpp"
+@@ -77,7 +78,7 @@
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+-                    Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
++                    Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+                     WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ParentalCommand, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldView, ShieldOperation, ShieldBackup, ShieldRestore, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+@@ -164,10 +165,12 @@
+                         notice(gameCardErrorText("Spielkarte konnte nicht gelesen werden.", eventResult));
+                         break;
+                     case native_home::Event::Home:
++                        shieldOnlineRequest_.reset();
+                         pendingGameHandoff_ = {};
+                         if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_ && !transferWorker_.busy()) goHome();
+                         break;
+                     case native_home::Event::Awake:
++                        musicPowerPending_ = false;
+                         sealParental();
+                         parentalPolicy_ = parental_.policy();
+                         shieldAwoke();
+@@ -184,6 +187,8 @@
+                 }
+             }
+             if (!boot_ && !native_home::dashboardHasFocus()) {
++                homeMusic_.stop();
++                shieldOnlineRequest_.reset();
+                 pendingGameHandoff_ = {};
+                 sealParental();
+                 if (fanBoost_.active()) stopFanBoost();
+@@ -249,6 +254,7 @@
+             pollSaveTransfer();
+             pollSupportInstallation();
+         }
++        homeMusic_.stop();
+         finishDashboardRecording("applet-exit");
+         return true;
+     }
+@@ -257,6 +263,7 @@
+ #include "expansion_panel.inc"
+ #include "save_transfer_panel.inc"
+ #include "parental_panel.inc"
++#include "audio_settings.inc"
+     bool prepareHome() {
+         if (!background_) {
+             native_home::logLifecycle("background-begin");
+@@ -504,7 +511,6 @@
+     int shieldConfirm_ = 0, shieldView_ = 0;
+     bool shieldInvalidated_ = false;
+     Uint32 shieldRefreshed_ = 0;
+-    std::string shieldOnlineProfile_;
+     std::optional<network_shield::Action> queuedShieldAction_;
+     std::vector<network_settings::Profile> wifiProfiles_;
+     network_settings::ProfileConnection wifiConnection_;
+@@ -1325,10 +1331,8 @@
+ 
+     void startModTask(ModOp op, bool confirmed = false) {
+         if (page_ != Page::Detail || section_ != Section::Mods || worker_.busy() || download_.busy()) return;
+-        if ((op == ModOp::Search || op == ModOp::Download) && !onlineAllowed()) {
+-            modNotice_ = "Network Shield: Onlineabruf in den Netzwerkeinstellungen vorübergehend freigeben.";
+-            return;
+-        }
++        if ((op == ModOp::Search || op == ModOp::Download) &&
++            !onlineAllowed([this, op, confirmed] { startModTask(op, confirmed); })) return;
+         const auto game = currentModGame();
+         if (!game.title) return;
+         modBusyWriting_ = op == ModOp::Install || op == ModOp::Toggle || op == ModOp::Remove ||
+@@ -1830,13 +1834,17 @@
+     }
+ 
+     void launchAfterRecording(std::function<void()> launch) {
++        auto handoff = [this, target = std::move(launch)] {
++            homeMusic_.stop();
++            target();
++        };
+         if (!recorder_.busy()) {
+-            launch();
++            handoff();
+             return;
+         }
+         recorder_.stop("before-game-handoff");
+         native_home::logLifecycle("video-handoff", "state=waiting-for-recorder");
+-        pendingGameHandoff_ = std::move(launch);
++        pendingGameHandoff_ = std::move(handoff);
+     }
+ 
+     void cancelPendingGameHandoff() {
+@@ -2404,10 +2412,12 @@
+             notice("Prüfung läuft noch. Bitte versuche es gleich erneut.");
+             return;
+         }
+-        if (op == CheatOp::Online && !onlineAllowed()) return;
+-        if (op == CheatOp::Online && download_.busy()) {
+-            notice("Ein anderer Download läuft. Bitte danach erneut suchen.");
+-            return;
++        if (op == CheatOp::Online) {
++            if (download_.busy()) {
++                notice("Ein anderer Download läuft. Bitte danach erneut suchen.");
++                return;
++            }
++            if (!onlineAllowed([this, op] { openCheatPreview(op); })) return;
+         }
+         cheatWorkflow_ = {};
+         cheatWorkflow_.operation = op;
+@@ -3754,10 +3764,7 @@
+             tile(b, "Cover-Rundungen", std::to_string(preferences_.rounding) + " px", Action::Preference, 9, 2, 8);
+             tile(c, "Schattenintensität", std::to_string(preferences_.shadows) + " %", Action::Preference, 9, 3, 9);
+         } else if (settingsPane_ == 1) {
+-            infoLine("UI-Sounds", premium::Unavailable, x, 246, 798);
+-            infoLine("Startsound", premium::Unavailable, x, 303, 798);
+-            infoLine("Navigationssounds", premium::Unavailable, x, 360, 798);
+-            infoLine("Oberflächenlautstärke", premium::Unavailable, x, 417, 798);
++            audioSettings(x);
+         } else if (settingsPane_ == 2) {
+             tile({x, 245, 390, 56}, "Analogstick-Navigation", preferences_.analog ? "An" : "Aus", Action::Preference, 1, 1, 10);
+             tile({x + 410, 245, 390, 56}, "Quick-Menu-Taste", preferences_.quickKey ? "ZL + ZR" : "+", Action::Preference, 1, 2, 11);
+@@ -3768,9 +3775,7 @@
+         else if (settingsPane_ == 4) {
+             languageSettings(x);
+         } else if (settingsPane_ == 5) {
+-            infoLine("Installierte Version", NEBULOX_RELEASE_VERSION, x, 246, 798);
+-            infoLine("Lokale Dashboard-Updates", premium::Unavailable, x, 303, 798);
+-            infoLine("GitHub-Releases", premium::Unavailable, x, 360, 798);
++            updateSettings(x);
+         } else if (settingsPane_ == DataManagementSettingsPane) dataManagementView(x);
+         else if (settingsPane_ == ParentalSettingsPane) parentalView(x);
+         else if (settingsPane_ == SystemInformationSettingsPane) {
+@@ -3843,6 +3848,7 @@
+             return;
+         }
+         finishDashboardRecording();
++        homeMusic_.stop();
+         const Result rc = native_home::launchHomebrew(path);
+         if (R_FAILED(rc)) showActionFailure("USB-Dateiübertragung", rc);
+         else running_ = false;
+@@ -3851,8 +3857,13 @@
+     void requestPower(native_home::PowerAction action, const char* label) {
+         if (shieldWriting()) { notice("Warte, bis die Hosts-Änderung abgeschlossen ist."); return; }
+         finishDashboardRecording();
++        homeMusic_.stop();
++        musicPowerPending_ = true;
+         const Result rc = native_home::requestPower(action);
+-        if (R_FAILED(rc)) showActionFailure(label, rc);
++        if (R_FAILED(rc)) {
++            musicPowerPending_ = false;
++            showActionFailure(label, rc);
++        }
+     }
+ 
+     static bool hasFileHeader(const char* path, long offset, std::string_view magic, long maxSize = 0) {
+@@ -3881,6 +3892,7 @@
+             return;
+         }
+         finishDashboardRecording();
++        homeMusic_.stop();
+         const Result rc = native_home::launchHomebrew(tool);
+         native_home::logLifecycle("hekate-tool-dispatch", "rc=0x%08X", rc);
+         if (R_SUCCEEDED(rc)) running_ = false;
+@@ -4454,7 +4466,8 @@
+         if (overlay_ != expectedOverlay || download_.busy() || moduleInstaller_.busy()) return;
+         const auto& info = support_links::Topics[static_cast<std::size_t>(supportTopic_)];
+         if (!info.asset) return;
+-        if (install && supportTopic_ == support_links::Topic::Mission) {
++        if (install && supportTopic_ == support_links::Topic::Mission &&
++            support_install::missionArchivePresent(*info.asset)) {
+             showOverlay(Overlay::SupportLinks);
+             controlCount_ = 0;
+             installationTopic_ = supportTopic_;
+@@ -4462,7 +4475,8 @@
+             installationPending_ = moduleInstaller_.start(support_install::Module::Mission, *info.asset);
+             return;
+         }
+-        if (!onlineAllowed()) return;
++        if (worker_.busy()) { notice("Eine andere NEBULØX-Aufgabe läuft. Bitte danach erneut versuchen."); return; }
++        if (!onlineAllowed([this, install] { startSupportDownload(install); })) return;
+         if (install) {
+             showOverlay(Overlay::SupportLinks);
+             controlCount_ = 0;
+@@ -4551,7 +4565,7 @@
+         ui_.label(info.asset->fileName, 167, 178, 22, Cyan, 945, Graphics::Content::Verbatim);
+         ui_.wrappedLabel(clock ? "Gleiche Firmware und Atmosphère zuerst mit den offiziellen Release-Hinweisen ab. "
+                          "NEBULØX bestätigt die Kompatibilität deiner Kombination nicht." :
+-                         "Lege das offizielle Release-ZIP unter SD:/NEBULOX/downloads ab. Die Installation prüft Firmware und Atmosphère.",
++                         "Das offizielle Release-ZIP wird von GitHub geladen, falls es lokal fehlt. Die Installation prüft Firmware und Atmosphère.",
+                          {167, 225, 945, 86}, 22, White);
+         ui_.label(clock ? "SD: atmosphere/contents/00FF0000636C6BFF, config/sys-clk und switch"
+                         : "SD: atmosphere/contents/010000000000bd00, exefs_patches und config/MissionControl",
+@@ -4667,7 +4681,7 @@
+             refButton({845, 588, 292, 50}, "Download abbrechen", Action::SupportCancel, 0, 1);
+         else if (info.asset && !download_.busy()) {
+             refButton({459, 588, 240, 50}, "Nur ZIP laden", Action::SupportDownload, 0, 1);
+-            refButton({772, 588, 365, 50}, supportTopic_ == support_links::Topic::Mission
++            refButton({772, 588, 365, 50}, supportTopic_ == support_links::Topic::Mission && missionArchiveFound_
+                       ? "Von microSD installieren" : "Herunterladen & installieren", Action::SupportInstallPreview, 0, 2);
+         }
+     }
+@@ -4733,6 +4747,7 @@
+     void launchSelectedHomebrew() {
+         if (!allowArea(ProtectedArea::Homebrew)) return;
+         const auto& path = apps_[appSelected_].path;
++        homeMusic_.stop();
+         const Result rc = native_home::launchHomebrew(path);
+         if (R_SUCCEEDED(rc)) running_ = false;
+         else showActionFailure("Homebrew-Start", rc);
+@@ -4756,6 +4771,9 @@
+     }
+ 
+     void drawDashboard(float seconds) {
++        homeMusic_.update(!musicPowerPending_ && preferences_.musicEnabled,
++                          preferences_.musicTrack, preferences_.musicVolume);
++        if (page_ == Page::Design && settingsPane_ == 1 && !musicListed_ && !musicListing_) refreshMusicList();
+         const auto previousUsbState = homebrewUsb_.state();
+         homebrewUsb_.update(page_ == Page::Apps && overlay_ == Overlay::None && !rawRestricted(), SDL_GetTicks());
+         if (homebrewUsb_.state() == homebrew_usb::State::Failed &&
+@@ -5066,6 +5084,7 @@
+         if (page_ == Page::Expansion && page != Page::Expansion)
+             statsCanceled_.store(true, std::memory_order_relaxed);
+         if (page_ == Page::Storage && storageRemovalBusy_) return;
++        if (page != page_) shieldOnlineRequest_.reset();
+         if (page == Page::Home && storageLibraryDirty_) {
+             auto refreshed = std::make_unique<Library>(renderer_);
+             if (R_SUCCEEDED(refreshed->error())) {
+@@ -5118,6 +5137,7 @@
+     }
+ 
+     void closeOverlay() {
++        shieldOnlineRequest_.reset();
+         if (overlay_ == Overlay::StorageRemoval) {
+             if (storageRemovalBusy_) return;
+             storageRemoval_.reset();
+@@ -5414,6 +5434,7 @@
+                 auto& activePane = page_ == Page::System ? systemPane_ : settingsPane_;
+                 if (activePane != item.parameter) {
+                     if (page_ == Page::Design && item.parameter == ParentalSettingsPane && !allowParentalAdmin()) break;
++                    shieldOnlineRequest_.reset();
+                     activePane = item.parameter;
+                     if (page_ == Page::Design) previewTheme_.reset();
+                     controlCount_ = 0;
+@@ -5430,6 +5451,8 @@
+             case Action::CancelTheme: dismissThemePreview(); break;
+             case Action::Preference: editPreference(item.parameter); break;
+             case Action::Language: chooseLanguage(item.parameter); break;
++            case Action::Music: musicCommand(item.parameter); break;
++            case Action::ReleaseCheck: releaseCommand(item.parameter); break;
+             case Action::Resume: {
+                 if (!native_home::suspendedTitle()) { notice("Kein pausiertes Spiel."); break; }
+                 launchAfterRecording([this] {
+@@ -5475,6 +5498,7 @@
+                 break;
+             case Action::Unsupported: notice(premium::Unavailable); break;
+             case Action::Replay:
++                homeMusic_.stop();
+                 recorder_.stop();
+                 boot_.reset(IMG_LoadTexture(renderer_, BootPath));
+                 bootStart_ = SDL_GetTicks();
+--- a/source/premium_data.hpp
++++ b/source/premium_data.hpp
+@@ -28,6 +28,10 @@
+     bool shortcutPulse = true;
+     int effectLevel = 1;
+     localization::Language language = localization::Language::German;
++    bool musicEnabled = false;
++    int musicVolume = 30;
++    std::string musicTrack{};
++    std::string releaseRepo{};
+ };
+ 
+ Preferences loadPreferences();
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -1,6 +1,8 @@
+ #include "album_location.hpp"
+ #include "sd_paths.hpp"
+ #include "premium_data.hpp"
++#include "home_music.hpp"
++#include "support_download.hpp"
+ #include "premium_format.hpp"
+ #include "video_capture.hpp"
+ 
+@@ -110,8 +112,25 @@
+         settings.shortcutPulse = pulse == 1;
+         settings.effectLevel = std::clamp(level, 0, 2);
+         int savedLanguage = 0;
+-        if (fscanf(file.get(), " LANG1 %3d", &savedLanguage) == 1)
++        if (fscanf(file.get(), " LANG1 %3d", &savedLanguage) == 1) {
+             settings.language = localization::fromPreference(savedLanguage);
++            int music, volume;
++            if (fscanf(file.get(), " MUSIC1 %1d %3d", &music, &volume) == 2 &&
++                fgets(path, sizeof(path), file.get()) &&
++                fgets(path, sizeof(path), file.get())) {
++                const auto track = std::string(path, strcspn(path, "\r\n"));
++                if (home_music::trackName(track)) {
++                    settings.musicTrack = track;
++                    settings.musicEnabled = music == 1;
++                }
++                settings.musicVolume = std::clamp(volume, 0, 100);
++                if (fgets(path, sizeof(path), file.get())) {
++                    const std::string repoLine(path, strcspn(path, "\r\n"));
++                    if (repoLine.starts_with("REPO1 ") && support_download::validRepository(repoLine.substr(6)))
++                        settings.releaseRepo = repoLine.substr(6);
++                }
++            }
++        }
+     }
+     return settings;
+ }
+@@ -121,10 +140,11 @@
+     if (!nebulox::sd::ensureDirectory(paths.config)) return false;
+     FILE* file = fopen(paths.settingsPending, "w");
+     if (!file) return false;
+-    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\n",
++    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\nMUSIC1 %d %d\n%s\nREPO1 %s\n",
+         s.theme, s.motion, s.reflections, s.analog, s.customBackground, s.transparency, s.intensity, s.rounding,
+         s.shadows, s.quickKey, s.backgroundPath.c_str(), s.glassEffects, s.coverSweep, s.shortcutPulse, s.effectLevel,
+-        static_cast<int>(s.language)) > 0;
++        static_cast<int>(s.language), s.musicEnabled, s.musicVolume, s.musicTrack.c_str(),
++        s.releaseRepo.c_str()) > 0;
+     const bool closed = fclose(file) == 0;
+     if (!wrote || !closed) return false;
+     if (rename(paths.settingsPending, paths.settings) == 0) return true;

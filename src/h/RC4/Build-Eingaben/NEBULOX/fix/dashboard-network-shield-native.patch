@@ -1,0 +1,37 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 4e20766..ea0df19 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -2734,8 +2734,10 @@ private:
+     }
+
+     void toggleWifi() {
+-        if (shieldMode_ == ShieldMode::Offline || shieldWriting()) {
+-            notice("WLAN kann im Offline-Modus oder während der Hosts-Änderung nicht umgeschaltet werden.");
++        if (shieldWriting()) { notice("WLAN ist während der Hosts-Änderung gesperrt."); return; }
++        if (shieldMode_ == ShieldMode::Offline) {
++            openShield();
++            shieldCommand(11);
+             return;
+         }
+         if (!networkSettingsOpen() || !networkState_.wifiEnabled) return;
+@@ -5256,6 +5258,7 @@ private:
+         if (overlay_ == Overlay::NetworkShield) {
+             queuedShieldAction_.reset();
+             if (shieldAction_ == network_shield::Action::Test && shieldWorker_.busy()) invalidateShield();
++            if (shieldAction_ == network_shield::Action::NativeTest && shieldWorker_.busy()) shieldWorker_.cancel();
+         }
+         if (overlay_ == Overlay::ModManager) {
+             if (modBusyWriting_) return;
+@@ -5627,6 +5630,11 @@ private:
+                 if (item.parameter == 0) runShield(network_shield::Action::Prepare);
+                 if (item.parameter == 1) runShield(network_shield::Action::PreparePolicy);
+                 if (item.parameter == 2) runShield(network_shield::Action::Export);
++                if (item.parameter == 3 || item.parameter == 4) {
++                    constexpr int last = static_cast<int>(network_shield::DnsNames.size() - 1) / 6;
++                    shieldDnsPage_ = std::clamp(shieldDnsPage_ + (item.parameter == 3 ? -1 : 1), 0, last);
++                }
++                if (item.parameter == 5 && shieldAction_ == network_shield::Action::NativeTest) shieldWorker_.cancel();
+                 break;
+             case Action::ShieldBackup: runShield(network_shield::Action::Backup); break;
+             case Action::ShieldRestore: shieldCommand(item.parameter); break;

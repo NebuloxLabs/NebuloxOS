@@ -1,0 +1,592 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 830528d..9c2f51a 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1327,13 +1327,30 @@ private:
+     void pollVideo() {
+         const auto saved = recorder_.poll();
+         if (!saved) return;
+-        native_home::logLifecycle("video-finished", "saved=%u", static_cast<unsigned>(saved->saved));
++        const auto name = saved->path.substr(saved->path.find_last_of('/') + 1);
++        native_home::logLifecycle("video-finished",
++            "saved=%u file=%s fps=%.2f avi_rate=%u/%u capture_span_ms=%u target_start=%u target_end=%u "
++            "captured=%u encoded=%u missed_slots=%u backpressure=%u read_errors=%u fallback_reason=%u stop=%s error=%s",
++            static_cast<unsigned>(saved->saved), name.c_str(), saved->actualFps(),
++            saved->playbackRate.rate, saved->playbackRate.scale, saved->captureSpanMs, video::TargetFps,
++            saved->finalTarget, saved->captured, saved->frames, saved->missedSlots, saved->backpressure,
++            saved->readErrors, saved->fallbackReason, saved->stopReason, saved->workerError);
++        native_home::logLifecycle("video-timing",
++            "file=%s render_avg_ms=%.2f render_peak_us=%u read_avg_ms=%.2f read_peak_us=%u "
++            "resize_avg_ms=%.2f jpeg_avg_ms=%.2f jpeg_peak_us=%u write_avg_ms=%.2f write_peak_us=%u "
++            "finalize_ms=%.2f jpeg_bytes=%llu write_MiB_s=%.2f",
++            name.c_str(), saved->render.averageMs(), saved->render.peakUs,
++            saved->readback.averageMs(), saved->readback.peakUs, saved->resize.averageMs(),
++            saved->encode.averageMs(), saved->encode.peakUs, saved->write.averageMs(), saved->write.peakUs,
++            saved->finalize.averageMs(), static_cast<unsigned long long>(saved->bytes), saved->writeMiBps());
+         if (!saved->saved) {
+             notice(saved->path.empty() ? "Video konnte nicht gespeichert werden." : "Videodatei liegt als .avi.part auf der microSD.");
+             return;
+         }
+         if (page_ == Page::Gallery && !titleAlbum_) refreshFiles();
+-        notice("Video gespeichert · " + saved->path.substr(saved->path.find_last_of('/') + 1));
++        char rate[32]{};
++        if (saved->frames > 1) std::snprintf(rate, sizeof(rate), "%.1f FPS · ", saved->actualFps());
++        notice(std::string("Video gespeichert · ") + rate + name);
+     }
+ 
+     void fileView(bool gallery) {
+@@ -3354,7 +3371,7 @@ private:
+             }
+         }
+         drawMenuSweep(seconds);
+-        recorder_.capture(renderer_, SDL_GetTicks());
++        if (recorder_.recording()) recorder_.capture(renderer_, SDL_GetTicks(), seconds);
+         ui_.end();
+     }
+ 
+diff --git a/source/video_avi.cpp b/source/video_avi.cpp
+index c2afdf4..bc85b14 100644
+--- a/source/video_avi.cpp
++++ b/source/video_avi.cpp
+@@ -34,14 +34,17 @@ bool AviWriter::begin(std::FILE* file, int width, int height) {
+     code("RIFF"); riffSize_ = position(); u32(0); code("AVI ");
+     code("LIST"); const long headerSize = position(); u32(0); code("hdrl");
+     code("avih"); u32(56);
+-    u32(1000000 / FramesPerSecond); u32(buffer * FramesPerSecond); u32(0); u32(0x10);
++    microseconds_ = position(); u32(1'000'000 / TargetFps);
++    bytesPerSecond_ = position(); u32(buffer * TargetFps); u32(0); u32(0x10);
+     mainCount_ = position(); u32(0);
+     u32(0); u32(1); u32(buffer); u32(width); u32(height);
+     for (int i = 0; i < 4; ++i) u32(0);
+ 
+     code("LIST"); const long streamSize = position(); u32(0); code("strl");
+     code("strh"); u32(56); code("vids"); code("MJPG");
+-    u32(0); u32(0); u32(0); u32(1); u32(FramesPerSecond); u32(0);
++    u32(0); u32(0); u32(0);
++    streamScale_ = position(); u32(1);
++    streamRate_ = position(); u32(TargetFps); u32(0);
+     streamCount_ = position(); u32(0);
+     u32(buffer); u32(UINT32_MAX); u32(0); u32(0); u32(width | (height << 16));
+ 
+@@ -55,16 +58,23 @@ bool AviWriter::begin(std::FILE* file, int width, int height) {
+     return good_;
+ }
+ 
+-bool AviWriter::frame(std::span<const std::uint8_t> jpeg) {
+-    // Keep the classic AVI well below its 2 GiB compatibility limit.
+-    if (!good_ || count_ == index_.size() || jpeg.empty() || jpeg.size() > 2 * 1024 * 1024) return false;
+-    const auto offset = position() - moviSize_ - 4;
++bool AviWriter::frame(std::span<const std::uint8_t> jpeg, std::uint32_t capturedMs) {
++    if (!good_ || count_ == index_.size() || jpeg.empty() || jpeg.size() > 2 * 1024 * 1024 ||
++        (count_ && capturedMs <= lastMs_)) return false;
++    const auto packet = position();
++    // Include the final index when checking the classic AVI 2 GiB compatibility limit.
++    if (!good_ || static_cast<std::uint64_t>(packet) + jpeg.size() + 17 + 16ULL * (count_ + 1) >= (1ULL << 31))
++        return false;
++    const auto offset = packet - moviSize_ - 4;
+     code("00dc"); u32(jpeg.size()); write(jpeg.data(), jpeg.size());
+     if (jpeg.size() % 2) {
+         const std::uint8_t padding = 0;
+         write(&padding, 1);
+     }
+     if (!good_) return false;
++    if (!count_) firstMs_ = capturedMs;
++    lastMs_ = capturedMs;
++    maxFrame_ = std::max(maxFrame_, static_cast<std::uint32_t>(jpeg.size()));
+     index_[count_++] = {static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(jpeg.size())};
+     return true;
+ }
+@@ -76,6 +86,13 @@ bool AviWriter::finish() {
+     for (unsigned i = 0; i < count_; ++i) {
+         code("00dc"); u32(0x10); u32(index_[i].offset); u32(index_[i].size);
+     }
++    const auto timing = frameRate();
++    const auto interval = (1'000'000ULL * timing.scale + timing.rate / 2) / timing.rate;
++    const auto bandwidth = ((maxFrame_ + 25ULL) * timing.rate + timing.scale - 1) / timing.scale;
++    patch(microseconds_, static_cast<std::uint32_t>(interval));
++    patch(bytesPerSecond_, static_cast<std::uint32_t>(std::min<std::uint64_t>(bandwidth, UINT32_MAX)));
++    patch(streamScale_, timing.scale);
++    patch(streamRate_, timing.rate);
+     patch(mainCount_, count_);
+     patch(streamCount_, count_);
+     patch(riffSize_, position() - 8);
+diff --git a/source/video_avi.hpp b/source/video_avi.hpp
+index 48f2baf..eb9ed65 100644
+--- a/source/video_avi.hpp
++++ b/source/video_avi.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "video_timing.hpp"
++
+ #include <array>
+ #include <cstdint>
+ #include <cstdio>
+@@ -8,24 +10,27 @@
+ namespace video {
+ inline constexpr int ClipWidth = 1280;
+ inline constexpr int ClipHeight = 720;
+-inline constexpr int FramesPerSecond = 15;
+ inline constexpr int MaxSeconds = 60;
+-inline constexpr int MaxFrames = FramesPerSecond * MaxSeconds;
++inline constexpr unsigned MaxFrames = TargetFps * MaxSeconds;
+ 
+ class AviWriter {
+ public:
+     // The caller owns the seekable file and closes it after finish().
+     bool begin(std::FILE* file, int width, int height);
+-    bool frame(std::span<const std::uint8_t> jpeg);
++    bool frame(std::span<const std::uint8_t> jpeg, std::uint32_t capturedMs);
+     bool finish();
+     unsigned frames() const { return count_; }
++    FrameRate frameRate() const { return measuredRate(count_, firstMs_, lastMs_); }
++    std::uint32_t captureSpanMs() const { return lastMs_ - firstMs_; }
+ 
+ private:
+     struct Entry { std::uint32_t offset, size; };
+     std::FILE* file_ = nullptr;
+     std::array<Entry, MaxFrames> index_{};
+     unsigned count_ = 0;
++    std::uint32_t firstMs_ = 0, lastMs_ = 0, maxFrame_ = 0;
+     long riffSize_ = 0, mainCount_ = 0, streamCount_ = 0, moviSize_ = 0;
++    long microseconds_ = 0, bytesPerSecond_ = 0, streamScale_ = 0, streamRate_ = 0;
+     bool good_ = false;
+ 
+     void write(const void* data, std::size_t size);
+diff --git a/source/video_capture.cpp b/source/video_capture.cpp
+index 8cefbdb..d9ea504 100644
+--- a/source/video_capture.cpp
++++ b/source/video_capture.cpp
+@@ -16,19 +16,34 @@ bool ensureDirectory(const char* path) {
+     return mkdir(path, 0777) == 0 || errno == EEXIST;
+ }
+ 
+-void downscale(const std::uint32_t* source, int width, int height, std::uint32_t* result) {
+-    const int cropW = std::min(width, height * ClipWidth / ClipHeight);
+-    const int cropH = std::min(height, width * ClipHeight / ClipWidth);
+-    const int left = (width - cropW) / 2;
+-    const int top = (height - cropH) / 2;
+-    for (int y = 0; y < ClipHeight; ++y) {
+-        const int row = top + (2 * y + 1) * cropH / (2 * ClipHeight);
+-        for (int x = 0; x < ClipWidth; ++x) {
+-            const int column = left + (2 * x + 1) * cropW / (2 * ClipWidth);
+-            result[y * ClipWidth + x] = source[row * width + column];
++std::uint32_t elapsedUs(u64 since) {
++    return static_cast<std::uint32_t>(armTicksToNs(armGetSystemTick() - since) / 1000);
++}
++
++class Downscale {
++public:
++    Downscale(int width, int height) : width_(width) {
++        const int cropW = std::min(width, height * ClipWidth / ClipHeight);
++        const int cropH = std::min(height, width * ClipHeight / ClipWidth);
++        const int left = (width - cropW) / 2;
++        const int top = (height - cropH) / 2;
++        for (int x = 0; x < ClipWidth; ++x) columns_[x] = left + (2 * x + 1) * cropW / (2 * ClipWidth);
++        for (int y = 0; y < ClipHeight; ++y) rows_[y] = top + (2 * y + 1) * cropH / (2 * ClipHeight);
++    }
++
++    void copy(const std::uint32_t* source, std::uint32_t* result) const {
++        for (int y = 0; y < ClipHeight; ++y) {
++            const auto* row = source + rows_[y] * width_;
++            auto* output = result + y * ClipWidth;
++            for (int x = 0; x < ClipWidth; ++x) output[x] = row[columns_[x]];
+         }
+     }
+-}
++
++private:
++    int width_;
++    std::array<int, ClipWidth> columns_;
++    std::array<int, ClipHeight> rows_;
++};
+ } // namespace
+ 
+ DashboardRecorder::~DashboardRecorder() {
+@@ -69,7 +84,7 @@ const char* DashboardRecorder::start(SDL_Renderer* renderer, std::uint32_t ticks
+     }
+     for (auto& frame : frames_) {
+         frame = {};
+-        frame.pixels.reset(new (std::nothrow) std::uint32_t[static_cast<size_t>(width_) * height_]{});
++        frame.pixels.reset(new (std::nothrow) std::uint32_t[static_cast<size_t>(width_) * height_]);
+         if (!frame.pixels) {
+             discard();
+             return "Für die Videoaufnahme ist nicht genügend Arbeitsspeicher frei.";
+@@ -77,7 +92,11 @@ const char* DashboardRecorder::start(SDL_Renderer* renderer, std::uint32_t ticks
+     }
+ 
+     started_ = ticks;
+-    lastAttempt_ = -1;
++    lastAttemptMs_ = 0;
++    cadence_ = {};
++    captured_ = missedSlots_ = backpressure_ = readErrors_ = fallbackReason_ = 0;
++    readback_ = render_ = {};
++    stopReason_ = "requested";
+     result_ = {};
+     stopping_ = false;
+     done_.store(false, std::memory_order_relaxed);
+@@ -100,42 +119,64 @@ void DashboardRecorder::discard() {
+     for (auto& frame : frames_) frame = {};
+ }
+ 
+-void DashboardRecorder::capture(SDL_Renderer* renderer, std::uint32_t ticks) {
++void DashboardRecorder::capture(SDL_Renderer* renderer, std::uint32_t ticks, float renderSeconds) {
+     if (!recording()) return;
+     const auto elapsed = ticks - started_;
+-    if (elapsed >= MaxSeconds * 1000) { stop(); return; }
+-    const int number = elapsed * FramesPerSecond / 1000;
+-    if (number == lastAttempt_) return;
+-    if (lastAttempt_ >= 0 && number - lastAttempt_ > FramesPerSecond) { stop(); return; }
+-    lastAttempt_ = number;
+-
+-    if (!mutexTryLock(&mutex_)) return;
+-    const auto slot = std::find_if(frames_.begin(), frames_.end(),
+-                                   [](const Frame& frame) { return frame.state == FrameState::Free; });
+-    mutexUnlock(&mutex_);
+-    if (slot == frames_.end()) return;
++    cadence_.observeRender(renderSeconds);
++    render_.add(static_cast<std::uint32_t>(std::clamp(renderSeconds, 0.0f, 1.0f) * 1'000'000));
++    if (elapsed >= MaxSeconds * 1000) { stopFor("duration-limit"); return; }
++    const int missed = cadence_.due(elapsed);
++    if (missed < 0) return;
++    missedSlots_ += static_cast<unsigned>(missed);
++    if ((captured_ || backpressure_) && elapsed - lastAttemptMs_ > 1000) {
++        stopFor("render-gap");
++        return;
++    }
++    lastAttemptMs_ = elapsed;
+ 
+-    // A free slot belongs to the main thread until it is marked Ready.
++    auto slot = frames_.end();
++    if (mutexTryLock(&mutex_)) {
++        slot = std::find_if(frames_.begin(), frames_.end(),
++                            [](const Frame& frame) { return frame.state == FrameState::Free; });
++        mutexUnlock(&mutex_);
++    }
++    if (slot == frames_.end()) {
++        ++backpressure_;
++        fallbackReason_ |= cadence_.observeAttempt(elapsed, static_cast<unsigned>(missed), false, 0);
++        return;
++    }
++
++    // The worker never accesses a free slot. The render thread publishes it after the readback.
+     int width = 0, height = 0;
+     if (SDL_GetRendererOutputSize(renderer, &width, &height) != 0 || width != width_ || height != height_) {
+-        stop();
++        stopFor("surface-changed");
+         return;
+     }
+     const SDL_Rect area{0, 0, width, height};
+-    if (SDL_RenderReadPixels(renderer, &area, SDL_PIXELFORMAT_RGBA32, slot->pixels.get(), width * 4) != 0) {
+-        stop();
++    const auto startRead = armGetSystemTick();
++    const int rc = SDL_RenderReadPixels(renderer, &area, SDL_PIXELFORMAT_RGBA32, slot->pixels.get(), width * 4);
++    const auto readUs = elapsedUs(startRead);
++    readback_.add(readUs);
++    if (rc != 0) {
++        ++readErrors_;
++        stopFor("readback-failed");
+         return;
+     }
++    ++captured_;
++    fallbackReason_ |= cadence_.observeAttempt(elapsed, static_cast<unsigned>(missed), true, readUs);
+     mutexLock(&mutex_);
+-    slot->number = number;
++    slot->capturedMs = elapsed;
+     slot->state = FrameState::Ready;
+     condvarWakeOne(&available_);
+     mutexUnlock(&mutex_);
+ }
+ 
+-void DashboardRecorder::stop() {
+-    if (!running_) return;
++void DashboardRecorder::stop() { stopFor("requested"); }
++
++void DashboardRecorder::stopFor(const char* reason) {
++    if (!running_ || stopping_) return;
+     mutexLock(&mutex_);
++    stopReason_ = reason;
+     stopping_ = true;
+     condvarWakeOne(&available_);
+     mutexUnlock(&mutex_);
+@@ -153,6 +194,15 @@ std::optional<DashboardRecorder::Completion> DashboardRecorder::poll() {
+     threadClose(&thread_);
+     running_ = false;
+     for (auto& frame : frames_) frame = {};
++    result_.captured = captured_;
++    result_.missedSlots = missedSlots_;
++    result_.backpressure = backpressure_;
++    result_.readErrors = readErrors_;
++    result_.finalTarget = cadence_.fps();
++    result_.fallbackReason = fallbackReason_;
++    result_.readback = readback_;
++    result_.render = render_;
++    result_.stopReason = stopReason_;
+     return std::move(result_);
+ }
+ 
+@@ -161,7 +211,7 @@ DashboardRecorder::Frame* DashboardRecorder::nextFrame() {
+     while (true) {
+         Frame* oldest = nullptr;
+         for (auto& frame : frames_)
+-            if (frame.state == FrameState::Ready && (!oldest || frame.number < oldest->number)) oldest = &frame;
++            if (frame.state == FrameState::Ready && (!oldest || frame.capturedMs < oldest->capturedMs)) oldest = &frame;
+         if (oldest) {
+             oldest->state = FrameState::Encoding;
+             mutexUnlock(&mutex_);
+@@ -177,50 +227,70 @@ DashboardRecorder::Frame* DashboardRecorder::nextFrame() {
+ 
+ void DashboardRecorder::run(void* context) {
+     auto& recorder = *static_cast<DashboardRecorder*>(context);
++    auto& stats = recorder.result_;
+     AviWriter writer;
++    // Buffer on the worker only and retain the existing two raw frame slots.
++    constexpr std::size_t BufferBytes = 64 * 1024;
++    const auto writeBuffer = std::unique_ptr<char[]>(new (std::nothrow) char[BufferBytes]);
++    if (writeBuffer) std::setvbuf(recorder.file_, writeBuffer.get(), _IOFBF, BufferBytes);
++
+     auto encoder = tjInitCompress();
+     const auto capacity = tjBufSize(ClipWidth, ClipHeight, TJSAMP_420);
+     auto* jpeg = capacity <= INT32_MAX ? tjAlloc(static_cast<int>(capacity)) : nullptr;
+     const bool resize = recorder.width_ != ClipWidth || recorder.height_ != ClipHeight;
+     const auto resized = std::unique_ptr<std::uint32_t[]>(
+         resize ? new (std::nothrow) std::uint32_t[ClipWidth * ClipHeight] : nullptr);
+-    unsigned long size = 0;
+-    unsigned first = 0;
++    const Downscale scale(recorder.width_, recorder.height_);
+     bool okay = encoder && jpeg && (!resize || resized) && writer.begin(recorder.file_, ClipWidth, ClipHeight);
++    if (!okay) stats.workerError = "initialize";
+     while (okay) {
+         auto* frame = recorder.nextFrame();
+         if (!frame) break;
+-        const unsigned number = frame->number;
+-        if (!size) first = number;
+-        while (writer.frames() < number - first && okay)
+-            okay = writer.frame({jpeg, size});
+-
+-        if (okay) {
+-            const std::uint32_t* pixels = frame->pixels.get();
+-            if (resize) {
+-                downscale(pixels, recorder.width_, recorder.height_, resized.get());
+-                pixels = resized.get();
+-            }
+-            size = capacity;
+-            okay = tjCompress2(encoder, reinterpret_cast<const unsigned char*>(pixels),
+-                               ClipWidth, ClipWidth * 4, ClipHeight, TJPF_RGBA, &jpeg, &size,
+-                               TJSAMP_420, 82, TJFLAG_NOREALLOC | TJFLAG_FASTDCT) == 0;
++        const auto date = frame->capturedMs;
++        const auto* pixels = frame->pixels.get();
++        if (resize) {
++            const auto start = armGetSystemTick();
++            scale.copy(pixels, resized.get());
++            stats.resize.add(elapsedUs(start));
++            pixels = resized.get();
+         }
++
++        unsigned long size = capacity;
++        const auto startEncode = armGetSystemTick();
++        okay = tjCompress2(encoder, reinterpret_cast<const unsigned char*>(pixels),
++                           ClipWidth, ClipWidth * 4, ClipHeight, TJPF_RGBA, &jpeg, &size,
++                           TJSAMP_420, 82, TJFLAG_NOREALLOC | TJFLAG_FASTDCT) == 0;
++        stats.encode.add(elapsedUs(startEncode));
+         mutexLock(&recorder.mutex_);
+         frame->state = FrameState::Free;
+         mutexUnlock(&recorder.mutex_);
+-        if (okay) okay = writer.frame({jpeg, size});
++        if (!okay) { stats.workerError = "encode"; break; }
++
++        const auto startWrite = armGetSystemTick();
++        // Timestamp every real frame once. Unavailable capture slots have no video payload.
++        okay = writer.frame({jpeg, size}, date);
++        stats.write.add(elapsedUs(startWrite));
++        if (okay) stats.bytes += size;
++        else stats.workerError = "write";
+     }
+     if (encoder) tjDestroy(encoder);
+     if (jpeg) tjFree(jpeg);
++    stats.frames = writer.frames();
++    stats.captureSpanMs = writer.captureSpanMs();
++    stats.playbackRate = writer.frameRate();
++    const auto startFinalize = armGetSystemTick();
+     const bool complete = okay && writer.finish();
+     const bool closed = std::fclose(std::exchange(recorder.file_, nullptr)) == 0;
++    stats.finalize.add(elapsedUs(startFinalize));
+     if (complete && closed) {
+         struct stat info{};
+         const bool saved = stat(recorder.finalPath_.c_str(), &info) != 0 && errno == ENOENT &&
+                            std::rename(recorder.pendingPath_.c_str(), recorder.finalPath_.c_str()) == 0;
+-        recorder.result_ = {saved ? recorder.finalPath_ : recorder.pendingPath_, saved};
++        stats.path = saved ? recorder.finalPath_ : recorder.pendingPath_;
++        stats.saved = saved;
++        if (!saved) stats.workerError = "rename";
+     } else {
++        if (okay) stats.workerError = stats.frames ? "finalize" : "no-frames";
+         std::remove(recorder.pendingPath_.c_str());
+     }
+     recorder.done_.store(true, std::memory_order_release);
+diff --git a/source/video_capture.hpp b/source/video_capture.hpp
+index d2c015e..c69953d 100644
+--- a/source/video_capture.hpp
++++ b/source/video_capture.hpp
+@@ -14,7 +14,25 @@ inline constexpr char Directory[] = "sdmc:/switch/NEBULOX/videos";
+ 
+ class DashboardRecorder {
+ public:
+-    struct Completion { std::string path; bool saved = false; };
++    struct Completion {
++        std::string path;
++        bool saved = false;
++        unsigned frames = 0;
++        std::uint32_t captureSpanMs = 0;
++        FrameRate playbackRate;
++        std::uint64_t bytes = 0;
++        Timing resize, encode, write, finalize;
++        unsigned captured = 0, missedSlots = 0, backpressure = 0, readErrors = 0;
++        unsigned finalTarget = TargetFps, fallbackReason = 0;
++        Timing readback, render;
++        const char* stopReason = "requested";
++        const char* workerError = "none";
++        double actualFps() const { return frames > 1 && captureSpanMs ? playbackRate.fps() : 0; }
++        double writeMiBps() const {
++            const auto timeUs = write.totalUs + finalize.totalUs;
++            return timeUs ? static_cast<double>(bytes) * 1'000'000 / timeUs / (1024 * 1024) : 0;
++        }
++    };
+ 
+     DashboardRecorder() = default;
+     ~DashboardRecorder();
+@@ -22,7 +40,7 @@ public:
+     DashboardRecorder& operator=(const DashboardRecorder&) = delete;
+ 
+     const char* start(SDL_Renderer* renderer, std::uint32_t ticks);
+-    void capture(SDL_Renderer* renderer, std::uint32_t ticks);
++    void capture(SDL_Renderer* renderer, std::uint32_t ticks, float renderSeconds);
+     void stop();
+     void finish();
+     bool busy() const { return running_; }
+@@ -33,7 +51,7 @@ private:
+     enum class FrameState { Free, Ready, Encoding };
+     struct Frame {
+         std::unique_ptr<std::uint32_t[]> pixels;
+-        int number = 0;
++        std::uint32_t capturedMs = 0;
+         FrameState state = FrameState::Free;
+     };
+ 
+@@ -45,14 +63,19 @@ private:
+     bool running_ = false;
+     bool stopping_ = false;
+     int width_ = 0, height_ = 0;
+-    int lastAttempt_ = -1;
+-    std::uint32_t started_ = 0;
++    std::uint32_t lastAttemptMs_ = 0, started_ = 0;
++    CaptureCadence cadence_;
++    // Capture counters are owned by the main thread. Worker counters live in result_.
++    unsigned captured_ = 0, missedSlots_ = 0, backpressure_ = 0, readErrors_ = 0, fallbackReason_ = 0;
++    Timing readback_, render_;
++    const char* stopReason_ = "requested";
+     std::FILE* file_ = nullptr;
+     std::string finalPath_, pendingPath_;
+     Completion result_;
+ 
+     static void run(void* context);
+     Frame* nextFrame();
++    void stopFor(const char* reason);
+     void discard();
+ };
+ } // namespace video
+diff --git a/source/video_timing.hpp b/source/video_timing.hpp
+new file mode 100644
+index 0000000..c732b8c
+--- /dev/null
++++ b/source/video_timing.hpp
+@@ -0,0 +1,88 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <numeric>
++
++namespace video {
++inline constexpr unsigned TargetFps = 25;
++inline constexpr unsigned FallbackFps = 15;
++
++struct FrameRate {
++    std::uint32_t rate = TargetFps;
++    std::uint32_t scale = 1;
++    double fps() const { return static_cast<double>(rate) / scale; }
++};
++
++// AVI uses one stream time base. Derive it from the span of real encoded frames.
++inline FrameRate measuredRate(unsigned frames, std::uint32_t firstMs, std::uint32_t lastMs) {
++    if (frames < 2 || lastMs <= firstMs) return {};
++    const std::uint32_t numerator = 1000 * (frames - 1);
++    const std::uint32_t denominator = lastMs - firstMs;
++    const auto divisor = std::gcd(numerator, denominator);
++    return {numerator / divisor, denominator / divisor};
++}
++
++struct Timing {
++    std::uint64_t totalUs = 0;
++    std::uint32_t peakUs = 0;
++    unsigned samples = 0;
++
++    void add(std::uint32_t timeUs) {
++        totalUs += timeUs;
++        peakUs = std::max(peakUs, timeUs);
++        ++samples;
++    }
++    double averageMs() const { return samples ? static_cast<double>(totalUs) / samples / 1000.0 : 0; }
++};
++
++class CaptureCadence {
++public:
++    // The returned count is the number of earlier slots missed since the last attempt.
++    // A single render pass can always deliver at most one new image.
++    int due(std::uint32_t elapsedMs) {
++        const int slot = static_cast<int>((elapsedMs - anchorMs_) * fps_ / 1000);
++        if (slot <= lastSlot_) return -1;
++        const int missed = slot - lastSlot_ - 1;
++        lastSlot_ = slot;
++        return missed;
++    }
++
++    void observeRender(float seconds) {
++        ++renders_;
++        if (seconds > .022f) ++slowRenders_;
++    }
++
++    unsigned observeAttempt(std::uint32_t elapsedMs, unsigned missed, bool captured, std::uint32_t readUs) {
++        opportunities_ += missed + 1;
++        lost_ += missed + !captured;
++        if (captured) read_.add(readUs);
++        if (elapsedMs - windowMs_ < 2000) return 0;
++
++        const bool dropping = lost_ >= 4 && lost_ * 10 >= opportunities_;
++        const bool expensiveRead = read_.samples > 0 && read_.averageMs() >= 10 &&
++            slowRenders_ * 5 >= renders_;
++        unsigned reason = 0;
++        if (fps_ > FallbackFps && (dropping || expensiveRead)) {
++            reason = (dropping ? 1u : 0u) | (expensiveRead ? 2u : 0u);
++            fps_ -= 5;
++            anchorMs_ = elapsedMs;
++            lastSlot_ = 0;
++        }
++        windowMs_ = elapsedMs;
++        opportunities_ = lost_ = renders_ = slowRenders_ = 0;
++        read_ = {};
++        return reason;
++    }
++
++    unsigned fps() const { return fps_; }
++
++private:
++    unsigned fps_ = TargetFps;
++    std::uint32_t anchorMs_ = 0;
++    int lastSlot_ = -1;
++    std::uint32_t windowMs_ = 0;
++    unsigned opportunities_ = 0, lost_ = 0, renders_ = 0, slowRenders_ = 0;
++    Timing read_;
++};
++} // namespace video
+\ No newline at end of file

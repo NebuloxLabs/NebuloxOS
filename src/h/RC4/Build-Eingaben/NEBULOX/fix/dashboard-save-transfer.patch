@@ -1,0 +1,452 @@
+diff --git a/source/game_data.cpp b/source/game_data.cpp
+index 47114de..fad848d 100644
+--- a/source/game_data.cpp
++++ b/source/game_data.cpp
+@@ -1,5 +1,6 @@
+ #include "sd_paths.hpp"
+ #include "game_data.hpp"
++#include "save_transfer_storage.hpp"
+ 
+ #include <switch.h>
+ #include <algorithm>
+@@ -65,12 +66,13 @@ using Digest = std::array<std::uint8_t, 32>;
+ 
+ class Archive {
+ public:
+-    Archive(std::FILE* stream, bool writing) : stream_(stream), writing_(writing) {
++    Archive(std::FILE* stream, bool writing, const std::atomic_bool* cancelled = nullptr)
++        : stream_(stream), writing_(writing), cancelled_(cancelled) {
+         sha256ContextCreate(&sha_);
+     }
+ 
+     bool transfer(void* data, std::size_t size) {
+-        if (size > MaxArchiveSize - Digest{}.size() - processed_) return false;
++        if ((cancelled_ && cancelled_->load()) || size > MaxArchiveSize - Digest{}.size() - processed_) return false;
+         const auto count = writing_ ? std::fwrite(data, 1, size, stream_)
+                                     : std::fread(data, 1, size, stream_);
+         if (count != size) return false;
+@@ -93,6 +95,7 @@ public:
+ private:
+     std::FILE* stream_;
+     bool writing_;
++    const std::atomic_bool* cancelled_;
+     Sha256Context sha_{};
+     std::uint64_t processed_ = 0;
+ };
+@@ -117,9 +120,18 @@ bool validPath(std::string_view path) {
+     return false;
+ }
+ 
++
++using SavePath = std::array<char, FS_MAX_PATH>;
++
++SavePath ipcSavePath(std::string_view path) {
++    SavePath buffer{};
++    if (path.size() < buffer.size()) std::copy(path.begin(), path.end(), buffer.begin());
++    return buffer;
++}
++
+ Result copyToArchive(FsFileSystem& fs, const std::string& path, Archive& archive, Buffer& buffer) {
+     Directory directory;
+-    Result rc = fsFsOpenDirectory(&fs, path.c_str(), FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles,
++    Result rc = fsFsOpenDirectory(&fs, ipcSavePath(path).data(), FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles,
+                                   &directory.handle);
+     if (R_FAILED(rc)) return rc;
+     for (;;) {
+@@ -144,7 +156,7 @@ Result copyToArchive(FsFileSystem& fs, const std::string& path, Archive& archive
+             continue;
+         }
+         SaveFile source;
+-        rc = fsFsOpenFile(&fs, child.c_str(), FsOpenMode_Read, &source.handle);
++        rc = fsFsOpenFile(&fs, ipcSavePath(child).data(), FsOpenMode_Read, &source.handle);
+         if (R_FAILED(rc)) return rc;
+         s64 size = 0;
+         rc = fsFileGetSize(&source.handle, &size);
+@@ -162,8 +174,8 @@ Result copyToArchive(FsFileSystem& fs, const std::string& path, Archive& archive
+ }
+ 
+ Result readArchive(std::FILE* stream, std::uint64_t application, const SaveKey& key, Buffer& buffer,
+-                   FsFileSystem* target = nullptr) {
+-    Archive archive(stream, false);
++                   FsFileSystem* target = nullptr, const std::atomic_bool* cancelled = nullptr) {
++    Archive archive(stream, false, cancelled);
+     auto header = archiveHeader(application, key);
+     if (!archive.value(header) || header != archiveHeader(application, key)) return Invalid;
+     for (;;) {
+@@ -176,7 +188,7 @@ Result readArchive(std::FILE* stream, std::uint64_t application, const SaveKey&
+         if (!archive.transfer(path.data(), length) || !validPath(path)) return Invalid;
+         if (tag == Folder) {
+             if (target) {
+-                const auto rc = fsFsCreateDirectory(target, path.c_str());
++                const auto rc = fsFsCreateDirectory(target, ipcSavePath(path).data());
+                 if (R_FAILED(rc)) return rc;
+             }
+             continue;
+@@ -185,8 +197,8 @@ Result readArchive(std::FILE* stream, std::uint64_t application, const SaveKey&
+         if (!archive.value(size) || size < 0 || static_cast<std::uint64_t>(size) > MaxArchiveSize) return Invalid;
+         SaveFile file;
+         if (target) {
+-            auto rc = fsFsCreateFile(target, path.c_str(), size, 0);
+-            if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(target, path.c_str(), FsOpenMode_Write, &file.handle);
++            auto rc = fsFsCreateFile(target, ipcSavePath(path).data(), size, 0);
++            if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(target, ipcSavePath(path).data(), FsOpenMode_Write, &file.handle);
+             if (R_FAILED(rc)) return rc;
+         }
+         for (s64 offset = 0; offset < size;) {
+@@ -215,18 +227,16 @@ bool makeDirectories(const std::string& directory) {
+     }
+ }
+ 
+-Result writeBackup(FsFileSystem& fs, std::uint64_t application, const SaveKey& key, Buffer& buffer, bool safety) {
+-    const auto folder = saveFolder(application, key);
+-    if (!makeDirectories(folder)) return IoFailure;
+-    const auto path = folder + "/" + (safety ? "before-" : "save-") +
+-                      hex(static_cast<std::uint64_t>(std::time(nullptr))) + "-" + hex(armGetSystemTick()) + ".nbxsav";
++Result writeArchiveFile(FsFileSystem& fs, std::uint64_t application, const SaveKey& key, Buffer& buffer,
++                        const std::string& path, const std::atomic_bool* cancelled = nullptr) {
++    if (!path.starts_with("sdmc:/") || path.size() > FS_MAX_PATH - 8) return Invalid;
+     const auto pending = path + ".tmp";
+     const int fd = ::open(pending.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666);
+     if (fd < 0) return IoFailure;
+     Stream output(::fdopen(fd, "wb"), std::fclose);
+     Result rc = IoFailure;
+     if (output) {
+-        Archive archive(output.get(), true);
++        Archive archive(output.get(), true, cancelled);
+         auto header = archiveHeader(application, key);
+         std::uint8_t end = End;
+         if (archive.value(header)) {
+@@ -240,16 +250,26 @@ Result writeBackup(FsFileSystem& fs, std::uint64_t application, const SaveKey& k
+     }
+     if (R_SUCCEEDED(rc)) {
+         Stream verify(std::fopen(pending.c_str(), "rb"), std::fclose);
+-        rc = verify ? readArchive(verify.get(), application, key, buffer) : IoFailure;
++        rc = verify ? readArchive(verify.get(), application, key, buffer, nullptr, cancelled) : IoFailure;
+     }
+     if (R_SUCCEEDED(rc)) {
+         auto* sd = fsdevGetDeviceFileSystem("sdmc");
+-        rc = sd ? fsFsRenameFile(sd, pending.c_str() + SdDevice.size(), path.c_str() + SdDevice.size()) : IoFailure;
++        rc = sd ? fsFsRenameFile(sd, ipcSavePath(std::string_view(pending).substr(SdDevice.size())).data(),
++                                 ipcSavePath(std::string_view(path).substr(SdDevice.size())).data()) : IoFailure;
+     }
+     if (R_FAILED(rc)) std::remove(pending.c_str());
+     return rc;
+ }
+ 
++
++Result writeBackup(FsFileSystem& fs, std::uint64_t application, const SaveKey& key, Buffer& buffer, bool safety) {
++    const auto folder = saveFolder(application, key);
++    if (!makeDirectories(folder)) return IoFailure;
++    const auto path = folder + "/" + (safety ? "before-" : "save-") +
++                      hex(static_cast<std::uint64_t>(std::time(nullptr))) + "-" + hex(armGetSystemTick()) + ".nbxsav";
++    return writeArchiveFile(fs, application, key, buffer, path);
++}
++
+ Result openSelectedSave(SaveFileSystem& fs, std::uint64_t application, const SaveKey& key, bool writable) {
+     FsSaveDataFilter filter{};
+     filter.filter_by_application_id = true;
+@@ -307,7 +327,7 @@ std::string changeSave(const DataRequest& request) {
+     rc = writeBackup(fs.handle, request.application, key, *buffer, true);
+     if (R_FAILED(rc)) return failure("Wiederherstellung abgebrochen. Sicherheitskopie fehlgeschlagen", rc);
+     // SaveData is journaled. Only commit after the complete replacement and the second archive check.
+-    rc = fsFsCleanDirectoryRecursively(&fs.handle, "/");
++    rc = fsFsCleanDirectoryRecursively(&fs.handle, ipcSavePath("/").data());
+     if (R_SUCCEEDED(rc)) rc = readArchive(input.get(), request.application, key, *buffer, &fs.handle);
+     if (R_SUCCEEDED(rc)) rc = fsFsCommit(&fs.handle);
+     return R_SUCCEEDED(rc) ? "Spielstand wiederhergestellt. Sicherheitskopie vorhanden."
+@@ -402,4 +422,142 @@ std::string changeGameData(const DataRequest& request) {
+     if (R_FAILED(rc) && rc != NoApplicationProcess) return failure("Spielprozess konnte nicht geprüft werden", rc);
+     return request.operation == DataOperation::ToggleMod ? changeMod(request) : changeSave(request);
+ }
+-} // namespace management
+\ No newline at end of file
++
++namespace transfer_access {
++
++constexpr SaveKey NeutralHeader{};
++
++Result idle() {
++    u64 pid = 0;
++    auto rc = pmdmntInitialize();
++    if (R_FAILED(rc)) return rc;
++    rc = pmdmntGetApplicationProcessId(&pid);
++    pmdmntExit();
++    return rc == NoApplicationProcess || (R_SUCCEEDED(rc) && !pid) ? 0 : R_FAILED(rc) ? rc : Invalid;
++}
++
++Result profile(const SaveKey& key) {
++    const auto rc = accountInitialize(AccountServiceType_System);
++    if (R_FAILED(rc)) return rc;
++    AccountProfile account{};
++    const auto checked = accountGetProfile(&account, {{key.userLow, key.userHigh}});
++    if (R_SUCCEEDED(checked)) accountProfileClose(&account);
++    accountExit();
++    return checked;
++}
++
++Result exportSave(std::uint64_t application, const SaveKey& key, const std::string& path,
++                  const std::atomic_bool& cancelled) {
++    if (!save_transfer::applicationTitle(application)) return Invalid;
++    auto rc = idle();
++    if (R_SUCCEEDED(rc)) rc = profile(key);
++    SaveFileSystem fs;
++    if (R_SUCCEEDED(rc)) rc = openSelectedSave(fs, application, key, false);
++    if (R_FAILED(rc)) return rc;
++    auto buffer = std::make_unique<Buffer>();
++    return writeArchiveFile(fs.handle, application, NeutralHeader, *buffer, path, &cancelled);
++}
++
++Result verifySave(std::uint64_t application, const std::string& path) {
++    if (!save_transfer::applicationTitle(application)) return Invalid;
++    Stream input(std::fopen(path.c_str(), "rb"), std::fclose);
++    if (!input) return IoFailure;
++    auto buffer = std::make_unique<Buffer>();
++    return readArchive(input.get(), application, NeutralHeader, *buffer);
++}
++
++Result importSave(const save_transfer::Item& incoming, std::uint64_t application, const SaveKey& key,
++                  const std::string& path, const std::string& safetyPath,
++                  const std::function<bool(const save_transfer::Item&)>& publishSafety) {
++    struct stat info{};
++    if (::stat(path.c_str(), &info) || !S_ISREG(info.st_mode) || info.st_size < 0 ||
++        static_cast<std::uint64_t>(info.st_size) != incoming.bytes) return Invalid;
++    Stream input(std::fopen(path.c_str(), "rb"), std::fclose);
++    if (!input) return IoFailure;
++    auto buffer = std::make_unique<Buffer>();
++    auto rc = readArchive(input.get(), application, NeutralHeader, *buffer);
++    if (R_FAILED(rc) || std::fseek(input.get(), 0, SEEK_SET)) return R_FAILED(rc) ? rc : IoFailure;
++    rc = idle();
++    if (R_SUCCEEDED(rc)) rc = profile(key);
++    if (R_FAILED(rc)) return rc;
++
++    SaveFileSystem fs;
++    rc = openSelectedSave(fs, application, key, true);
++    if (R_FAILED(rc)) return rc;
++    FsSaveDataExtraData extra{};
++    rc = fsReadSaveDataFileSystemExtraDataBySaveDataSpaceId(&extra, sizeof(extra), FsSaveDataSpaceId_User, key.id);
++    if (R_FAILED(rc)) return rc;
++    if (extra.data_size <= 0 || static_cast<std::uint64_t>(extra.data_size) < incoming.bytes) return Invalid;
++
++    return save_transfer::restoreChecked([&]() -> Result {
++        const auto written = writeArchiveFile(fs.handle, application, NeutralHeader, *buffer, safetyPath);
++        if (R_FAILED(written)) return written;
++        struct stat saved{};
++        if (::stat(safetyPath.c_str(), &saved) || saved.st_size < 0) return IoFailure;
++        const save_transfer::Item recovery{application, incoming.version, static_cast<std::uint64_t>(saved.st_size)};
++        return save_transfer::valid(recovery) && publishSafety(recovery) ? idle() : IoFailure;
++    }, [&] {
++        const auto cleared = fsFsCleanDirectoryRecursively(&fs.handle, ipcSavePath("/").data());
++        if (R_FAILED(cleared)) return cleared;
++        return readArchive(input.get(), application, NeutralHeader, *buffer, &fs.handle);
++    }, [&] { return fsFsCommit(&fs.handle); });
++}
++
++} // namespace transfer_access
++
++} // namespace management
++
++namespace save_transfer {
++
++Result inspectSoftware(std::uint64_t application, std::uint32_t& version) {
++    constexpr auto Invalid = MAKERESULT(Module_Libnx, LibnxError_BadInput);
++    if (!applicationTitle(application)) return Invalid;
++    const auto opened = nsInitialize();
++    if (R_FAILED(opened)) return opened;
++    struct Close { ~Close() { nsExit(); } } close;
++    bool base = false;
++    version = 0;
++    std::array<NsApplicationContentMetaStatus, 32> entries{};
++    for (int offset = 0; offset < 2048; offset += entries.size()) {
++        s32 count = 0;
++        const auto rc = nsListApplicationContentMetaStatus(application, offset, entries.data(), entries.size(), &count);
++        if (R_FAILED(rc)) return rc;
++        if (count < 0 || count > static_cast<s32>(entries.size())) return Invalid;
++        for (int i = 0; i < count; ++i) {
++            const auto& entry = entries[i];
++            if (entry.storageID != NcmStorageId_GameCard && entry.storageID != NcmStorageId_SdCard &&
++                entry.storageID != NcmStorageId_BuiltInUser) continue;
++            if (entry.meta_type == NcmContentMetaType_Application && entry.application_id == application) {
++                base = true;
++                version = std::max(version, entry.version);
++            } else if (entry.meta_type == NcmContentMetaType_Patch &&
++                       (entry.application_id == application || entry.application_id == (application | 0x800))) {
++                version = std::max(version, entry.version);
++            }
++        }
++        if (count < static_cast<s32>(entries.size())) return base ? 0 : Invalid;
++    }
++    return Invalid;
++}
++
++Result snapshot(std::uint64_t application, const management::SaveKey& key, const std::string& path,
++                const std::atomic_bool& cancelled) {
++    return management::transfer_access::exportSave(application, key, path, cancelled);
++}
++
++Result validateSnapshot(std::uint64_t application, const std::string& path) {
++    return management::transfer_access::verifySave(application, path);
++}
++
++Result importSnapshot(const Item& incoming, Mmc source, Mmc target, std::uint64_t application,
++                      const management::SaveKey& key, const std::string& path, const std::string& safetyPath,
++                      const std::function<bool(const Item&)>& publishSafety) {
++    std::uint32_t version = 0;
++    const auto rc = inspectSoftware(application, version);
++    if (R_FAILED(rc)) return rc;
++    if (!compatible(incoming, source, target, application, version))
++        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
++    return management::transfer_access::importSave(incoming, application, key, path, safetyPath, publishSafety);
++}
++
++} // namespace save_transfer
+diff --git a/source/main.cpp b/source/main.cpp
+index a96170a..95af84d 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -20,6 +20,7 @@
+ #include "video_capture.hpp"
+ #include "home_session.hpp"
+ #include "home_boot.hpp"
++#include "save_transfer.hpp"
+ #include "homebrew_usb.hpp"
+ #include "network_settings.hpp"
+ #include "network_shield.hpp"
+@@ -65,14 +66,15 @@ constexpr int GamingStatisticsTool = 7;
+ constexpr int BackupCenterTool = 8;
+ constexpr int SystemHealthTool = 9;
+ constexpr int RescueModeTool = 10;
+-constexpr int SystemInformationSettingsPane = 6;
++constexpr int DataManagementSettingsPane = 6;
++constexpr int SystemInformationSettingsPane = 7;
+ constexpr SDL_Rect ClockPinButton{SystemToolsContentX + 178, 514, 332, 44};
+ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h}; }
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, FileManagerPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, Credits };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, FileManagerPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+@@ -87,7 +89,7 @@ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overvi
+                     ExpansionCollections, ExpansionCollectionSelect, ExpansionCollectionGame,
+                     ExpansionCollectionPage, ExpansionCollectionGamesPage, ExpansionCollectionCommand,
+                     ExpansionWallpaper, ExpansionWallpaperTheme, ExpansionWallpaperFile, ExpansionWallpaperCommand,
+-                    ExpansionDisplay, ExpansionDisplayProfile, ExpansionBackupCommand, ExpansionHealthCommand, ExpansionRescueCommand, ExpansionTool, CreditsOpen, CreditsScroll };
++                    ExpansionDisplay, ExpansionDisplayProfile, ExpansionBackupCommand, ExpansionHealthCommand, ExpansionRescueCommand, ExpansionTool, SaveTransfer, CreditsOpen, CreditsScroll };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -162,7 +164,7 @@ public:
+                         break;
+                     case native_home::Event::Home:
+                         pendingGameHandoff_ = {};
+-                        if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_) goHome();
++                        if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_ && !transferWorker_.busy()) goHome();
+                         break;
+                     case native_home::Event::Awake:
+                         if (fanBoost_.active()) stopFanBoost();
+@@ -239,6 +241,7 @@ public:
+             } else control(pressed);
+             expansionTask_.poll();
+             pollManagement();
++            pollSaveTransfer();
+             pollSupportInstallation();
+         }
+         finishDashboardRecording("applet-exit");
+@@ -247,6 +250,7 @@ public:
+ 
+ private:
+ #include "expansion_panel.inc"
++#include "save_transfer_panel.inc"
+     bool prepareHome() {
+         if (!background_) {
+             native_home::logLifecycle("background-begin");
+@@ -3816,9 +3820,9 @@ private:
+ 
+     void settingsView() {
+         constexpr const char* panes[]{"Design & Darstellung", "Audio", "Controller", "Netzwerk",
+-                                     "Sprache", "Updates", "Systeminformationen"};
++                                     "Sprache", "Updates", "Datenverwaltung", "Systeminformationen"};
+         viewTitle("Einstellungen");
+-        constexpr int icons[]{7, 13, 4, 10, 1, 15, 5};
++        constexpr int icons[]{7, 13, 4, 10, 1, 15, 8, 5};
+         sidebar(panes, settingsPane_, {39, 84, 307, 566}, icons);
+         ui_.panel({360, 84, 869, 566});
+         const int x = 386;
+@@ -3892,7 +3896,8 @@ private:
+             infoLine("Installierte Version", NEBULOX_RELEASE_VERSION, x, 246, 798);
+             infoLine("Lokale Dashboard-Updates", premium::Unavailable, x, 303, 798);
+             infoLine("GitHub-Releases", premium::Unavailable, x, 360, 798);
+-        } else if (settingsPane_ == SystemInformationSettingsPane) {
++        } else if (settingsPane_ == DataManagementSettingsPane) dataManagementView(x);
++        else if (settingsPane_ == SystemInformationSettingsPane) {
+             const auto version = hosversionGet();
+             infoLine("Version", NEBULOX_RELEASE_VERSION, x, 148, 798);
+             infoLine("Entwicklung", "NebuloxLabs", x, 196, 798);
+@@ -4346,7 +4351,8 @@ private:
+                pinSettingsOpen() || overlay_ == Overlay::GameUpdateRequired ||
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::NetworkShield || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+-               overlay_ == Overlay::SupportInstallConfirm || overlay_ == Overlay::CheatWorkflow || overlay_ == Overlay::ModManager;
++               overlay_ == Overlay::SupportInstallConfirm || overlay_ == Overlay::CheatWorkflow || overlay_ == Overlay::ModManager ||
++               overlay_ == Overlay::SaveTransfer;
+     }
+ 
+     void showGlassDialog(Overlay overlay) {
+@@ -4901,6 +4907,7 @@ private:
+         if (overlay_ == Overlay::RemoveGameContent) { removalDialog(); return; }
+         if (overlay_ == Overlay::StorageRemoval) { storageRemovalDialog(); return; }
+         if (overlay_ == Overlay::SaveTools) { saveToolsDialog(); return; }
++        if (overlay_ == Overlay::SaveTransfer) { transferDialog(); return; }
+         if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
+         if (overlay_ == Overlay::SupportInstallConfirm) { supportInstallConfirmDialog(); return; }
+         if (overlay_ == Overlay::Quick) {
+@@ -5386,6 +5393,9 @@ private:
+     void execute(const Control& item) {
+         if (backupMutation_) return;
+         switch (item.action) {
++            case Action::SaveTransfer:
++                executeTransfer(static_cast<TransferButton>(item.parameter / 4096), item.parameter % 4096 - 1);
++                break;
+             case Action::CreditsOpen:
+                 creditsPage_ = 0;
+                 showGlassDialog(Overlay::Credits);
+@@ -5772,7 +5782,8 @@ private:
+                 if (overlay_ == Overlay::SupportLinks && activeDownload_ == supportTopic_) cancelSupportDownload();
+                 break;
+             case Action::Cancel:
+-                if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
++                if (overlay_ == Overlay::SaveTransfer) transferBack();
++                else if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
+                 else closeOverlay();
+                 break;
+             case Action::Quit:
+@@ -5873,6 +5884,18 @@ private:
+ 
+     void control(u64 pressed) {
+         if (removalBusy_ || gameDataBusy_) return;
++        if (overlay_ == Overlay::SaveTransfer && transferWorker_.busy()) {
++            if (pressed & HidNpadButton_B) transferBack();
++            else if (transferPairPhase_ == save_transfer::PairPhase::Confirm) {
++                if (pressed & HidNpadButton_A) {
++                    if (focus(0, 1)) executeTransfer(TransferButton::ApprovePeer, 0);
++                    else transferBack();
++                } else {
++                    move(!!(pressed & HidNpadButton_Right) - !!(pressed & HidNpadButton_Left), 0);
++                }
++            }
++            return;
++        }
+         if (page_ == Page::Detail && !detailMotion_.ready()) {
+             if (pressed & HidNpadButton_B) navigateBack();
+             return;
+@@ -5887,6 +5910,7 @@ private:
+         if (pressed & HidNpadButton_B) {
+             if (previewTheme_ && overlay_ == Overlay::None) dismissThemePreview();
+             else if (overlay_ == Overlay::Quick) quickOpening_ = false;
++            else if (overlay_ == Overlay::SaveTransfer) transferBack();
+             else if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
+             else if (overlay_ == Overlay::ModManager) modBack();
+             else if (overlay_ != Overlay::None) closeOverlay();

@@ -1,0 +1,312 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -38,6 +38,7 @@
+ #include "support_install_worker.hpp"
+ #include "theme_engine.hpp"
+ #include "theme_preview.hpp"
++#include "theme_center_layout.hpp"
+ #include <span>
+ #include <utility>
+
+@@ -77,9 +78,9 @@
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize, CharacterThemes };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+-enum class Action { Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, CharacterOpen, CharacterPick, CharacterPreview, CharacterApply, CharacterReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
++enum class Action { Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+@@ -278,7 +279,7 @@
+ #include "parental_panel.inc"
+ #include "audio_settings.inc"
+ #include "tv_size_panel.inc"
+-#include "character_theme_panel.inc"
++#include "theme_center_panel.inc"
+     bool prepareHome() {
+         if (!background_) {
+             native_home::logLifecycle("background-begin");
+@@ -775,6 +776,13 @@
+         ui_.line(x + 194, y + 5, x + 194, y + 16, White);
+         ui_.rect({x + 196, y + 8, 3, 6}, White);
+         if (metrics_.battery >= 0) ui_.rect({x + 167, y + 8, 25 * metrics_.battery / 100, 6}, Cyan);
++        if (metrics_.batteryCharging) {
++            constexpr SDL_Color charge{254, 226, 129, 255};
++            ui_.rect({x + 201, y + 1, 16, 20}, {8, 17, 26, 249});
++            ui_.line(x + 211, y + 3, x + 205, y + 11, charge);
++            ui_.line(x + 205, y + 11, x + 212, y + 11, charge);
++            ui_.line(x + 212, y + 11, x + 207, y + 19, charge);
++        }
+     }
+
+     void viewTitle(const char* label) {
+@@ -883,17 +891,30 @@
+         const bool tall = info.h > 155;
+         const auto start = rect(layout.start);
+         const bool startInInfo = SDL_HasIntersection(&info, &start);
+-        const int titleWidth = (startInInfo && !tall ? layout.start.x - info.x - 36 : info.w - 34);
++        const auto id = any ? library_->idAt(selected_) : 0;
++        const bool cardOnly = id && library_->requiresGameCard(id);
++        const bool inlineCard = cardOnly && info.h < 61;
++        const int titleWidth = startInInfo && !tall ? layout.start.x - info.x - 36 : info.w - 34;
+         if (any) {
+             const std::string title = game ? game->name : "Wird geladen …";
+             if (!tall || !game) {
+-                ui_.wrappedLabel(title, {info.x + 17, info.y + 14, titleWidth, info.h - 26}, 26, White);
++                const auto content = game ? Graphics::Content::Verbatim : Graphics::Content::Interface;
++                ui_.wrappedLabel(title, {info.x + 17, info.y + (cardOnly ? 8 : 14),
++                    titleWidth - (inlineCard ? 182 : 0), info.h - (cardOnly && !inlineCard ? 32 : 20)},
++                    26, White, content);
+             } else {
+                 ui_.wrappedTitle(title, {info.x + 17, info.y + 24, titleWidth, 128});
+                 ui_.line(info.x + 17, info.y + 162, info.x + info.w - 17, info.y + 162, paletteDivider());
+                 if (!game->publisher.empty()) ui_.label(game->publisher, info.x + 17, info.y + 178, 18, Muted, titleWidth, Graphics::Content::Verbatim);
+                 if (!game->version.empty()) ui_.label("Version " + game->version, info.x + 17, info.y + 211, 16, Muted, titleWidth);
+             }
++        }
++        if (cardOnly) {
++            const int cardX = info.x + 17 + (inlineCard ? titleWidth - 172 : 0);
++            const int cardY = info.y + (inlineCard ? 11 : (tall ? 247 : info.h - 24));
++            mark(GameCardIcon, cardX, cardY, Cyan);
++            ui_.label(gameCardReady(id) ? "Spielkarte eingelegt" : "Physische Spielkarte",
++                      cardX + 25, cardY, 16, Cyan, inlineCard ? 147 : titleWidth - 25);
+         }
+         refButton(rect(layout.start), any ? "A  Starten" : "Schnellmenü", any ? Action::Launch : Action::Quick,
+                   2, 0, -1, 0, any);
+@@ -3839,44 +3860,6 @@
+         }
+     }
+
+-    void themeGallery(int x) {
+-        themes_.preparePreviews();
+-        ui_.label("Theme Center", x, 148, 18, White, 220);
+-        if (themes_.busy()) ui_.label("Theme wird geladen …", x + 440, 148, 16, Muted, 320);
+-        if (previewTheme_) {
+-            const auto& preview = themes::get(*previewTheme_);
+-            const SDL_Rect screen{x + 10, 182, 782, 400};
+-            ui_.panel(screen);
+-            themes::drawPreview(renderer_, themes_.previews(), preview, {screen.x + 65, screen.y + 12, 652, 367});
+-            ui_.label(preview.name, x + 9, 608, 18, White, 190, Graphics::Content::Verbatim);
+-            button({x + 240, 593, 238, 45}, "B  Abbrechen", Action::CancelTheme, 10, 1);
+-            if (!themes_.busy()) refButton({x + 504, 593, 287, 45}, "A  Aktivieren", Action::ActivateTheme, 10, 2);
+-            return;
+-        }
+-        for (size_t i = 0; i < themes::Catalog.size(); ++i) {
+-            const auto& theme = themes::Catalog[i];
+-            const int column = static_cast<int>(i) + 1;
+-            const SDL_Rect box{x + (column - 1) * 162, 181, 150, 113};
+-            ui_.panel(box, focus(1, column), themes_.active().id == theme.id);
+-            themes::drawPreview(renderer_, themes_.previews(), theme, {box.x + 7, box.y + 7, 136, 74});
+-            ui_.centered(theme.name, {box.x + 2, box.y + 82, box.w - 4, 27}, 18,
+-                         themes_.active().id == theme.id ? Cyan : White, Graphics::Content::Verbatim);
+-            add(box, Action::Theme, 1, column, static_cast<int>(theme.id));
+-        }
+-    }
+-
+-    void dismissThemePreview() {
+-        if (!previewTheme_) return;
+-        row_ = 1;
+-        column_ = static_cast<int>(*previewTheme_) + 1;
+-        previewTheme_.reset();
+-        controlCount_ = 0;
+-    }
+-
+-    void activateTheme() {
+-        if (previewTheme_ && themes_.select(*previewTheme_)) dismissThemePreview();
+-    }
+-
+     void settingsView() {
+         constexpr const char* panes[]{"Design & Darstellung", "Audio", "Controller", "Netzwerk",
+                                      "Sprache", "Updates", "Datenverwaltung", "Kindersicherung", "Systeminformationen"};
+@@ -3885,12 +3868,14 @@
+         sidebar(panes, settingsPane_, {39, 84, 307, 566}, icons);
+         ui_.panel({360, 84, 869, 566});
+         const int x = 386;
+-        ui_.label(panes[settingsPane_], x, 104, 26, White, 791);
++        if (settingsPane_ == 0) {
++            const auto title = themes::center::title(x);
++            ui_.label(panes[0], title.x, title.y + 5, 26, White, title.w);
++        } else ui_.label(panes[settingsPane_], x, 104, 26, White, 791);
+         if (settingsPane_ == 0) {
+             themeGallery(x);
+             if (previewTheme_) return;
+-            refButton({x + 236, 96, 219, 42}, "Character Edition", Action::CharacterOpen, 0, 3);
+-            refButton({x + 474, 96, 330, 42}, "Bildschirmgröße anpassen", Action::TvSizeOpen, 0, 5);
++            refButton(rect(themes::center::tvSize(x)), "Bildschirmgröße anpassen", Action::TvSizeOpen, 0, 5);
+             const auto row = [&](int i, const char* text, const std::string& value, int control, bool effects = false) {
+                 const int column = effects ? 4 : 1;
+                 const SDL_Rect area{x + (effects ? 426 : 0), 310 + i * 39,
+@@ -4438,7 +4423,7 @@
+
+     bool glassDialogOpen() const {
+         return overlay_ == Overlay::Credits || overlay_ == Overlay::StorageRemoval || overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+-               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset || overlay_ == Overlay::TvSize || overlay_ == Overlay::CharacterThemes ||
++               overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset || overlay_ == Overlay::TvSize ||
+                overlay_ == Overlay::GameUpdateRequired ||
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::NetworkShield || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+@@ -4925,7 +4910,6 @@
+         controlCount_ = 0;
+         if (overlay_ == Overlay::Credits) { creditsDialog(); return; }
+         if (overlay_ == Overlay::TvSize) { tvSizeDialog(); return; }
+-        if (overlay_ == Overlay::CharacterThemes) { characterThemeDialog(); return; }
+         if (overlay_ == Overlay::ModManager) { modManagerDialog(); return; }
+         if (overlay_ == Overlay::CheatWorkflow) { cheatWorkflowDialog(); return; }
+         if (overlay_ == Overlay::Users) { profileDialog(); return; }
+@@ -5033,6 +5017,7 @@
+                 break;
+             default: break;
+         }
++        updateThemeCenter();
+         refreshThemeWallpaper();
+         updateProfile();
+         checkpointRescue();
+@@ -5131,15 +5116,17 @@
+             case Page::Gallery: fileView(true); break;
+             case Page::Power: power(); break;
+         }
++        if (character) ui_.rect({0, 660, Width, Height - 660}, {5, 12, 19, 222});
++        const auto footerText = character ? White : Muted;
+         ui_.line(Margin, 659, 1228, 659, paletteDivider());
+         ui_.label("Steuerkreuz / Stick  Navigieren     A  Auswählen     B  Zurück",
+-                  Margin, 674, 18, Muted, 800);
++                  Margin, 674, 18, footerText, 745);
+         if (quickMenuAvailable())
+-            ui_.label(preferences_.quickKey ? "ZL + ZR  Schnellmenü" : "+  Schnellmenü", 996, 674, 18, Muted, 231);
++            ui_.label(preferences_.quickKey ? "ZL + ZR  Schnellmenü" : "+  Schnellmenü", 996, 674, 18, footerText, 231);
+         const bool recording = recorder_.recording();
+         const char* videoLabel = recorder_.busy() ? "HOME-Video speichern …" : "− HOME aufnehmen";
+         if (recording) videoLabel = "− HOME-Aufnahme aus";
+-        ui_.label(videoLabel, 795, 674, 18, recording ? SDL_Color{255, 150, 145, 255} : Muted, 193);
++        ui_.label(videoLabel, 795, 674, 18, recording ? SDL_Color{255, 150, 145, 255} : footerText, 193);
+         if (R_FAILED(launchError_) && SDL_GetTicks() - launchErrorTime_ < 5500 &&
+             (page_ == Page::Home || page_ == Page::Detail)) {
+             char status[80]{};
+@@ -5347,6 +5334,7 @@
+         if (page != Page::Apps) homebrewUsb_.leave();
+         if (page != Page::AppInfo) pendingHomebrewLaunch_ = false;
+         if (page != Page::Design) previewTheme_.reset();
++        if (page == Page::Design && page_ != Page::Design) originalThemeCategory_ = false;
+         if (glassDialogOpen()) closeOverlay();
+         if (page == Page::Detail) {
+             if (page_ != Page::Detail) openManagement(Section::Overview);
+@@ -5430,7 +5418,6 @@
+             if (installAfterDownload_) cancelSupportDownload();
+         }
+         if (overlay_ == Overlay::None) return;
+-        if (overlay_ == Overlay::CharacterThemes) themes_.releaseCharacterPreviews();
+         if (overlay_ == Overlay::Quick) {
+             row_ = quickPreviousRow_;
+             column_ = quickPreviousColumn_;
+@@ -5686,7 +5673,10 @@
+                 if (activePane != item.parameter) {
+                     shieldOnlineRequest_.reset();
+                     activePane = item.parameter;
+-                    if (page_ == Page::Design) previewTheme_.reset();
++                    if (page_ == Page::Design) {
++                        previewTheme_.reset();
++                        if (settingsPane_ == 0) originalThemeCategory_ = false;
++                    }
+                     controlCount_ = 0;
+                 }
+                 break;
+@@ -5701,13 +5691,8 @@
+             case Action::CancelTheme: dismissThemePreview(); break;
+             case Action::Preference: editPreference(item.parameter); break;
+             case Action::TvSizeOpen: openTvSize(); break;
+-            case Action::CharacterOpen: openCharacterThemes(); break;
+-            case Action::CharacterPick: selectCharacter(static_cast<std::size_t>(item.parameter)); break;
+-            case Action::CharacterPreview:
+-                if (overlay_ == Overlay::CharacterThemes) characterLargePreview_ = !characterLargePreview_;
+-                break;
+-            case Action::CharacterApply: applyCharacter(false); break;
+-            case Action::CharacterReset: applyCharacter(true); break;
++            case Action::ThemeCategory: flipThemeCategory(); break;
++            case Action::ThemeReset: activateTheme(true); break;
+             case Action::TvSizeCommand: tvSizeCommand(static_cast<TvSizeAction>(item.parameter)); break;
+             case Action::Language: chooseLanguage(item.parameter); break;
+             case Action::Music: musicCommand(item.parameter); break;
+--- a/source/graphics.hpp
++++ b/source/graphics.hpp
+@@ -47,6 +47,8 @@
+     void rect(SDL_Rect box, SDL_Color color);
+     void roundedRect(SDL_Rect box, SDL_Color color, int radius = glass::Radius);
+     void line(int x1, int y1, int x2, int y2, SDL_Color color);
++    void characterTile(const themes::Spec& theme, SDL_Rect box, bool focused, bool selected);
++    void clearCharacterTiles();
+     void panel(SDL_Rect box, bool focused = false, bool selected = false, bool header = false);
+     void panelSweep(SDL_Rect box, polish::Light light, float strength);
+     void edgePulse(SDL_Rect box, polish::Light light, float strength);
+@@ -87,6 +89,7 @@
+     bool needsFallbackFont_ = false;
+     std::array<SDL_Texture*, 4> panels_{};
+     std::array<SDL_Texture*, 4> themePanels_{};
++    std::array<std::array<SDL_Texture*, 2>, themes::CharacterCatalog.size()> characterTileSkins_{};
+     const themes::Palette* palette_ = nullptr;
+     const themes::Spec* character_ = nullptr;
+     bool characterMotion_ = true;
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -181,6 +181,7 @@
+     SDL_DestroyTexture(wrappedTexture_);
+     for (auto* skin : panels_) SDL_DestroyTexture(skin);
+     for (auto* skin : themePanels_) SDL_DestroyTexture(skin);
++    clearCharacterTiles();
+     for (auto& item : textCache_) SDL_DestroyTexture(item.texture);
+     for (auto* font : fonts_) {
+         if (font) TTF_CloseFont(font);
+@@ -346,6 +347,30 @@
+     if (glassEffects_ && animate) drawReflection(renderer_, box, motion, character_ ?
+         glass::byte(opacity_ * character_->style.reflection) : opacity_,
+         palette_ ? uiColor(palette_->shine) : SDL_Color{149, 234, 255, 255});
++}
++
++void Graphics::characterTile(const themes::Spec& theme, SDL_Rect box, bool focused, bool selected) {
++    const auto index = static_cast<int>(theme.id) - static_cast<int>(themes::Id::NoxiPixel);
++    if (!theme.character() || index < 0 || index >= static_cast<int>(characterTileSkins_.size())) return;
++    auto& skins = characterTileSkins_[index];
++    if (!skins[0]) skins[0] = makePanelSkin(renderer_, false, true, false, &theme.palette, &theme);
++    if (!skins[0]) {
++        rect(box, uiColor(theme.palette.smoke));
++        return;
++    }
++    const int radius = theme.style.radius;
++    drawSkin(renderer_, skins[0], box, opacity_, radius);
++    if (!focused && !selected) return;
++    if (!skins[1]) skins[1] = makePanelSkin(renderer_, true, true, false, &theme.palette, &theme);
++    if (skins[1]) drawSkin(renderer_, skins[1], box, focused ? opacity_ : opacity_ * 3 / 4, radius);
++}
++
++void Graphics::clearCharacterTiles() {
++    for (auto& skins : characterTileSkins_) {
++        for (auto*& skin : skins) {
++            if (skin) SDL_DestroyTexture(std::exchange(skin, nullptr));
++        }
++    }
+ }
+
+ void Graphics::characterProgress(SDL_Rect box, float fraction) {
+--- a/source/premium_data.hpp
++++ b/source/premium_data.hpp
+@@ -66,6 +66,7 @@
+ struct Metrics {
+     int battery = -1;
+     int charger = -1;
++    bool batteryCharging = false;
+     std::string network = "Unbekannt";
+     std::string ip;
+     std::uint64_t sdTotal = 0;
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -315,6 +315,8 @@
+         if (R_SUCCEEDED(psmGetBatteryChargePercentage(&level)) && level <= 100) values.battery = level;
+         PsmChargerType charger{};
+         if (R_SUCCEEDED(psmGetChargerType(&charger))) values.charger = charger;
++        PsmBatteryChargeInfoFields charge{};
++        if (R_SUCCEEDED(psmGetBatteryChargeInfoFields(&charge))) values.batteryCharging = charge.battery_charging;
+         psmExit();
+     }
+     if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {

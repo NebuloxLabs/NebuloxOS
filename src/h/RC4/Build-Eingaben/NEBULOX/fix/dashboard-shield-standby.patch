@@ -1,0 +1,22 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -167,7 +167,7 @@
+                         if (library_ && !moduleInstaller_.busy() && !removalBusy_ && !gameDataBusy_ && !modBusyWriting_ && !transferWorker_.busy()) goHome();
+                         break;
+                     case native_home::Event::Awake:
+-                        invalidateShield();
++                        shieldAwoke();
+                         if (fanBoost_.active()) stopFanBoost();
+                         native_home::logMemory("wake");
+                         break;
+@@ -5256,7 +5256,8 @@
+         if (overlay_ == Overlay::NetworkShield) {
+             queuedShieldAction_.reset();
+             if (shieldAction_ == network_shield::Action::Test && shieldWorker_.busy()) invalidateShield();
+-            if (shieldAction_ == network_shield::Action::NativeTest && shieldWorker_.busy()) shieldWorker_.cancel();
++            if (shieldAction_ == network_shield::Action::NativeTest && shieldWorker_.busy() &&
++                shieldWake_ != ShieldWake::Testing) shieldWorker_.cancel();
+         }
+         if (overlay_ == Overlay::ModManager) {
+             if (modBusyWriting_) return;

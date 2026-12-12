@@ -1,0 +1,134 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -292,6 +292,8 @@
+     bool storageRemovalBusy_ = false;
+     bool storageLibraryDirty_ = false;
+     bool reportPending_ = false;
++    std::optional<unsigned> visibleReadRequest_;
++    Uint32 visibleReadSince_ = 0;
+     std::array<Control, 48> controls_{};
+     size_t controlCount_ = 0;
+     PadState pad_{};
+@@ -815,7 +817,8 @@
+             ui_.wrappedLabel(title->publisher, {x, 193, 412, 39}, 18, Muted, Graphics::Content::Verbatim);
+         ui_.line(x, 239, x + 411, 239, paletteDivider());
+         const bool loading = statsTitle_ != library_->idAt(selected_) || statsRequest_;
+-        const char* unavailable = loading ? "Wird geprüft …" : "Nicht verfügbar";
++        const char* unavailable = loading ? (slowGameRead() ? "Prüfung dauert länger …" : "Wird geprüft …")
++                                          : "Nicht verfügbar";
+         const std::string update = !stats_ ? unavailable :
+             (stats_->update ? "Intern v" + std::to_string(*stats_->update) : "Keiner installiert");
+         const std::string dlc = stats_ ? std::to_string(stats_->dlc) + " installiert" : unavailable;
+@@ -868,7 +871,8 @@
+         const bool uninstall = section_ == Section::Contents;
+         ui_.label(management::unavailable(section_), inner, 219, 18, Cyan, 720);
+         ui_.label(gameDataBusy_ && section_ == Section::Mods ? "Mod wird umgeschaltet …" :
+-                  (reportPending_ ? "Wird gelesen …" : report_.message), inner, 253, 18, White, 720);
++                  (reportPending_ ? (slowGameRead() ? "Lesen dauert länger …" : "Wird gelesen …") : report_.message),
++                  inner, 253, 18, White, 720);
+         ui_.line(inner, 284, inner + 722, 284, {69, 160, 184, 120});
+         const size_t first = reportPage_ * EntriesPerPage;
+         const size_t end = std::min(first + EntriesPerPage, report_.entries.size());
+@@ -1408,6 +1412,22 @@
+         refButton({275, 472, 235, 46}, "Zurück", Action::Cancel, 2, 0);
+     }
+ 
++    bool slowGameRead() const {
++        return visibleReadRequest_ && SDL_GetTicks() - visibleReadSince_ >= 5000;
++    }
++
++    void trackGameRead() {
++        std::optional<unsigned> pending;
++        if (page_ == Page::Cheats || page_ == Page::Detail) {
++            if (reportPending_) pending = reportRequest_;
++            else if (page_ == Page::Detail && section_ == Section::Overview) pending = statsRequest_;
++        }
++        if (pending != visibleReadRequest_) {
++            visibleReadRequest_ = pending;
++            visibleReadSince_ = SDL_GetTicks();
++        }
++    }
++
+     void pollManagement() {
+         pumpStorage();
+         if (auto done = worker_.poll()) {
+@@ -1437,10 +1457,12 @@
+                 return;
+             }
+             if (statsRequest_ && done->request == *statsRequest_) {
++                native_home::logLifecycle("game-read-end", "request=%u", done->request);
+                 stats_ = done->report.content;
+                 startStatus_ = done->report.startStatus;
+                 statsRequest_.reset();
+             } else if (reportPending_ && done->request == reportRequest_) {
++                native_home::logLifecycle("game-read-end", "request=%u entries=%zu", done->request, done->report.entries.size());
+                 if (section_ == Section::Contents && done->report.content) {
+                     statsTitle_ = library_->idAt(selected_);
+                     stats_ = done->report.content;
+@@ -1466,12 +1488,16 @@
+         const auto id = page_ == Page::Cheats ? cheatTitle_ : library_->idAt(game);
+         if (reportPending_) {
+             const auto* title = library_->cached(game);
++            native_home::logLifecycle("game-read-begin", "title=%016llX section=%u request=%u",
++                                      static_cast<unsigned long long>(id), static_cast<unsigned>(section_), reportRequest_);
+             worker_.start(section_, id, title ? title->version : "", reportRequest_);
+         } else if (page_ == Page::Detail && section_ == Section::Overview && statsTitle_ != id) {
+             statsTitle_ = id;
+             stats_.reset();
+             startStatus_.reset();
+             statsRequest_ = ++reportRequest_;
++            native_home::logLifecycle("game-read-begin", "title=%016llX section=%u request=%u",
++                                      static_cast<unsigned long long>(id), static_cast<unsigned>(section_), *statsRequest_);
+             worker_.start(Section::Overview, id, {}, *statsRequest_);
+         }
+     }
+@@ -1988,9 +2014,13 @@
+             if (focused < end) cheatEntry_ = rows[focused];
+         }
+         if (rows.empty()) {
+-            const auto empty = reportPending_ ? "Wird gelesen …" : !cheatQuery_.empty() ? "Keine Treffer"
+-                : !cheats && !codes ? report_.message : "Keine lokalen Einträge für diesen Titel.";
+-            ui_.wrappedLabel(empty, {70, 350, 550, 100}, 18, Muted);
++            std::string_view empty = "Keine lokalen Einträge für diesen Titel.";
++            if (reportPending_) empty = slowGameRead() ? "Lesen dauert länger …" : "Wird gelesen …";
++            else if (liveView && report_.entries.empty() && liveView->emptyMessage) empty = liveView->emptyMessage;
++            else if (!cheats && !codes && report_.entries.empty()) empty = report_.message;
++            else if (!liveView && report_.entries.empty() && !report_.message.empty()) empty = report_.message;
++            else if (!cheatQuery_.empty()) empty = "Keine Treffer";
++            ui_.wrappedLabel(std::string(empty), {70, 350, 550, 100}, 18, Muted);
+         }
+         for (size_t i = first; i < end; ++i) {
+             const int index = rows[i];
+@@ -2038,8 +2068,9 @@
+                      state->source == "Datenbank" && !reportPending_)
+                 refButton({688, 523, 515, 48}, liveView->installedTxt ? "Atmosphère-TXT ergänzen" : "Atmosphère-TXT erstellen",
+                           Action::CheatInstall, 11, 1);
+-            else ui_.wrappedLabel(reportPending_ ? "Cheat-Status wird geprüft …" : report_.message,
+-                                  {688, state ? 496 : 475, 515, state ? 79 : 93}, 18, Muted);
++            else ui_.wrappedLabel(reportPending_
++                                  ? (slowGameRead() ? "Cheat-Prüfung dauert länger …" : "Cheat-Status wird geprüft …")
++                                  : report_.message, {688, state ? 496 : 475, 515, state ? 79 : 93}, 18, Muted);
+         } else if (codes && state) {
+             ui_.label("Profil  " + state->build, 688, 372, 18, Cyan, 515);
+             std::string_view code(state->code);
+@@ -2092,7 +2123,11 @@
+     }
+ 
+     void openCheatPreview(CheatOp op) {
+-        if (page_ != Page::Cheats || !cheatTitle_ || worker_.busy() || reportPending_) return;
++        if (page_ != Page::Cheats || !cheatTitle_) return;
++        if (reportPending_ || worker_.busy()) {
++            notice("Prüfung läuft noch. Bitte versuche es gleich erneut.");
++            return;
++        }
+         if (op == CheatOp::Online && !onlineAllowed()) return;
+         if (op == CheatOp::Online && download_.busy()) {
+             notice("Ein anderer Download läuft. Bitte danach erneut suchen.");
+@@ -4447,6 +4482,7 @@
+             }
+             if (detailMotion_.closed()) restorePreviousView();
+         }
++        trackGameRead();
+         controlCount_ = 0;
+         coverHits_ = {};
+         ui_.begin();

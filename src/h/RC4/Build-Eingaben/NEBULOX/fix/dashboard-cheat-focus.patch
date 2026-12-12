@@ -1,0 +1,45 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 44402ea..63f6cf3 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1865,12 +1865,28 @@ private:
+ 
+     bool spatialPage() const { return page_ != Page::Home && page_ != Page::Detail && overlay_ == Overlay::None; }
+ 
++    bool focusCheatControl(Action action) {
++        const auto end = controls_.begin() + controlCount_;
++        const auto target = std::find_if(controls_.begin(), end, [&](const Control& item) {
++            return item.action == action && (action != Action::CheatEntry || item.parameter == cheatEntry_);
++        });
++        if (target == end) return false;
++        row_ = target->row;
++        column_ = target->column;
++        return true;
++    }
++
+     void moveSpatial(int dx, int dy) {
+         if ((!dx && !dy) || !controlCount_) return;
+         const Control* current = nullptr;
+         for (size_t i = 0; i < controlCount_; ++i)
+             if (focus(controls_[i].row, controls_[i].column)) { current = &controls_[i]; break; }
+         if (!current) current = &controls_[0];
++        if (page_ == Page::Cheats && overlay_ == Overlay::None && cheatTab_ == 0 && !dy) {
++            if (dx > 0 && current->action == Action::CheatEntry && current->parameter == cheatEntry_ &&
++                focusCheatControl(Action::ApplyCheat)) return;
++            if (dx < 0 && current->action == Action::ApplyCheat && focusCheatControl(Action::CheatEntry)) return;
++        }
+         const auto center = [](SDL_Rect rect) { return SDL_Point{rect.x + rect.w / 2, rect.y + rect.h / 2}; };
+         const auto origin = center(current->box);
+         const Control* best = nullptr;
+@@ -2255,7 +2271,10 @@ private:
+             case Action::Cheats: openCheats(); break;
+             case Action::CheatTab: chooseCheatTab(item.parameter); break;
+             case Action::CheatEntry: cheatEntry_ = item.parameter; break;
+-            case Action::ApplyCheat: applySelectedCheat(); break;
++            case Action::ApplyCheat:
++                applySelectedCheat();
++                focusCheatControl(Action::CheatEntry);
++                break;
+             case Action::RefreshCheats: chooseCheatTab(cheatTab_); break;
+             case Action::Search: cheatSearch(); break;
+             case Action::GameSection:

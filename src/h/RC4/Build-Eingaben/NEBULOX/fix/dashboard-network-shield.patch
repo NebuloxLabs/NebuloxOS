@@ -1,0 +1,311 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index 420bcf7..9606e61 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -7,6 +7,7 @@
+ #include "home_session.hpp"
+ #include "homebrew_usb.hpp"
+ #include "network_settings.hpp"
++#include "network_shield.hpp"
+ #include "overclock_pin.hpp"
+ #include "overclock_focus.hpp"
+ #include "mission_config.hpp"
+@@ -45,14 +46,14 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+ enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles };
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -385,6 +386,11 @@ private:
+     mission_control::Values missionDraft_;
+     int settingsPane_ = 0;
+     network_settings::State networkState_;
++    network_shield::Worker shieldWorker_;
++    network_shield::Report shieldReport_;
++    network_shield::Action shieldAction_ = network_shield::Action::Inspect;
++    bool shieldRestoreConfirm_ = false;
++    bool shieldGateEnabled_ = false;
+     std::vector<network_settings::Profile> wifiProfiles_;
+     network_settings::ProfileConnection wifiConnection_;
+     Result wifiProfilesResult_ = 0;
+@@ -1045,6 +1051,10 @@ private:
+ 
+     void startModTask(ModOp op, bool confirmed = false) {
+         if (page_ != Page::Detail || section_ != Section::Mods || worker_.busy() || download_.busy()) return;
++        if ((op == ModOp::Search || op == ModOp::Download) && !onlineAllowed()) {
++            modNotice_ = "Network Shield: DNS-Test in den Netzwerkeinstellungen wiederholen.";
++            return;
++        }
+         const auto game = currentModGame();
+         if (!game.title) return;
+         modBusyWriting_ = op == ModOp::Install || op == ModOp::Toggle || op == ModOp::Remove ||
+@@ -1952,6 +1962,7 @@ private:
+ 
+     void openCheatPreview(CheatOp op) {
+         if (page_ != Page::Cheats || !cheatTitle_ || worker_.busy() || reportPending_) return;
++        if (op == CheatOp::Online && !onlineAllowed()) return;
+         if (op == CheatOp::Online && download_.busy()) {
+             notice("Ein anderer Download läuft. Bitte danach erneut suchen.");
+             return;
+@@ -2000,6 +2011,36 @@ private:
+         if (!candidate.duplicate && !candidate.conflict) cheatMarked_[i] = !cheatMarked_[i];
+     }
+ 
++    void selectAllCheats() {
++        if (cheatWorkflowRequest_ || cheatMarked_.size() != cheatWorkflow_.candidates.size()) return;
++        const bool clear = std::ranges::any_of(cheatMarked_, [](bool marked) { return marked; }) &&
++            std::ranges::count(cheatMarked_, true) == std::ranges::count_if(cheatWorkflow_.candidates,
++                [](const auto& candidate) { return !candidate.duplicate && !candidate.conflict; });
++        for (std::size_t i = 0; i < cheatMarked_.size(); ++i) {
++            const auto& candidate = cheatWorkflow_.candidates[i];
++            cheatMarked_[i] = !clear && !candidate.duplicate && !candidate.conflict;
++        }
++    }
++
++    void prepareOnlineCheatInstallation() {
++        if (cheatWorkflowRequest_ || cheatWorkflow_.operation != CheatOp::Online ||
++            !cheatWorkflow_.process || !report_.cheatView || report_.cheatView->title != cheatTitle_ ||
++            report_.cheatView->build != cheatWorkflow_.build) return;
++        const auto selected = std::ranges::count(cheatMarked_, true);
++        if (selected == 0) return;
++        if (selected > 127) {
++            cheatWorkflowMessage_ = "Eine Build-TXT kann bis zu 127 Cheats enthalten. Auswahl verkleinern oder in der Datenbank speichern.";
++            return;
++        }
++        cheatWorkflow_.operation = CheatOp::Install;
++        cheatWorkflow_.mergeExisting = report_.cheatView->installedTxt;
++        cheatWorkflowMessage_ = cheatWorkflow_.mergeExisting
++            ? "Auswahl an vorhandene Atmosphère-TXT anhängen. Das Original wird gesichert."
++            : "Auswahl in neuer Atmosphère-TXT installieren. Die Startzustände folgen der Atmosphère-Einstellung.";
++        row_ = 7;
++        column_ = 3;
++    }
++
+     void openCheatCommit(CheatOp op) {
+         if (page_ != Page::Cheats || !cheatTitle_ || worker_.busy() || reportPending_ || cheatTab_ != 0) return;
+         const auto* entry = cheatState(cheatEntry_);
+@@ -2138,6 +2179,16 @@ private:
+         ui_.label(std::to_string(first + 1) + "–" + std::to_string(end) + " von " +
+                   std::to_string(candidates.size()), 631, 602, 16, Muted, 169);
+         const auto selected = std::ranges::count(cheatMarked_, true);
++        if (op == CheatOp::Online || op == CheatOp::Install) {
++            const auto eligible = std::ranges::count_if(candidates, [](const auto& item) {
++                return !item.duplicate && !item.conflict;
++            });
++            if (eligible)
++                refButton({101, 544, 510, 36}, selected == eligible ? "Auswahl aufheben" : "Alle auswählbaren markieren",
++                          Action::CheatSelectAll, 8, 0);
++            if (op == CheatOp::Online && selected)
++                refButton({815, 544, 360, 36}, "Installation vorbereiten", Action::CheatInstallOnline, 8, 1);
++        }
+         if (selected) {
+             const auto label = std::to_string(selected) + (op == CheatOp::Install ?
+                 (cheatWorkflow_.mergeExisting ? " an TXT anhängen" : " in neuer TXT installieren") : " speichern");
+@@ -2189,14 +2240,105 @@ private:
+         const char* hint = "Gespeicherte WLANs anzeigen und verbinden.";
+         if (state.canSetWifi && wifiEnabled && !*wifiEnabled) hint = "Schalte WLAN ein, um nach Netzwerken zu suchen.";
+         else if (!state.canSetWifi) hint = "Der WLAN-Schalter ist in diesem Systemkontext nicht verfügbar.";
+-        ui_.wrappedLabel(hint, {x, 532, 798, 58}, 18, Muted);
++        ui_.wrappedLabel(hint, {x, 512, 798, 28}, 18, Muted);
++        refButton({x, 560, 798, 54}, "Network Shield", Action::ShieldOpen, 5, 1);
+     }
+ 
+     bool networkSettingsOpen() const {
+         return page_ == Page::Design && settingsPane_ == 3 && overlay_ == Overlay::None;
+     }
+ 
++    bool onlineAllowed() {
++        if (network_shield::allowsOnline(shieldReport_)) return true;
++        notice("Network Shield: Online-Funktion gesperrt. DNS-Test in Einstellungen → Netzwerk wiederholen.");
++        return false;
++    }
++
++    void runShield(network_shield::Action action) {
++        if (shieldWorker_.busy()) return;
++        if (worker_.busy() || download_.busy()) {
++            shieldReport_.notice = "Eine andere NEBULØX-Netzwerkaufgabe läuft.";
++            return;
++        }
++        shieldAction_ = action;
++        if (action == network_shield::Action::Test) shieldReport_.checked = 0;
++        if (!shieldWorker_.start(action)) shieldReport_.notice = "Prüfung konnte nicht gestartet werden.";
++    }
++
++    void openShield() {
++        if (!networkSettingsOpen()) return;
++        showGlassDialog(Overlay::NetworkShield);
++        shieldRestoreConfirm_ = false;
++        shieldGateEnabled_ = network_shield::gateEnabled();
++        row_ = 0;
++        column_ = 0;
++        runShield(network_shield::Action::Inspect);
++    }
++
++    void pollShield() {
++        network_shield::Report next;
++        if (!shieldWorker_.take(next)) return;
++        const bool configChanged = !shieldReport_.config.fingerprint.empty() &&
++            shieldReport_.config.fingerprint != next.config.fingerprint;
++        const bool profileChanged = !shieldReport_.profile.key.empty() && shieldReport_.profile.key != next.profile.key;
++        next.changed |= configChanged;
++        if (!configChanged && !profileChanged && shieldAction_ != network_shield::Action::Test) {
++            next.checked = shieldReport_.checked;
++            next.legacy = shieldReport_.legacy;
++            next.cares = shieldReport_.cares;
++        }
++        if (profileChanged && next.notice.empty()) next.notice = "Netzwerkprofil geändert. DNS-Test erneut starten.";
++        shieldReport_ = std::move(next);
++    }
++
++    void shieldDialog() {
++        using network_shield::Mmc;
++        using network_shield::Resolver;
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 220});
++        ui_.panel({72, 55, 1136, 610});
++        ui_.label("Network Shield", 102, 80, 34, White, 1040);
++        ui_.line(102, 134, 1177, 134, paletteDivider());
++        if (shieldRestoreConfirm_) {
++            ui_.wrappedLabel("Letztes zum MMC-Typ passendes Backup verifizieren und als Wiederherstellungskopie ablegen? "
++                             "Die Dateien im aktiven Atmosphère-Ordner werden dabei nicht ersetzt.",
++                             {102, 166, 1040, 140}, 23, White);
++            refButton({102, 585, 252, 50}, "Abbrechen", Action::ShieldRestore, 0, 0, -1, 0);
++            refButton({795, 585, 381, 50}, "Kopie vorbereiten", Action::ShieldRestore, 0, 1, -1, 1);
++            return;
++        }
++        const auto& state = shieldReport_;
++        const char* current = state.config.mmc == Mmc::Emu ? "emuMMC" : state.config.mmc == Mmc::Sys ? "sysMMC" : "MMC unbekannt";
++        ui_.label(std::string(current) + "  ·  " + (state.profile.name.empty() ? "Kein bestätigtes Netzwerkprofil" : state.profile.name),
++                  102, 150, 21, White, 1044);
++        if (!state.profile.dns.empty()) ui_.label("Profil-DNS  ·  " + state.profile.dns, 102, 182, 18, Muted, 1040);
++        ui_.label("Hosts laut Startlog  ·  " + (state.config.selected.empty() ? std::string("Unbekannt") : state.config.selected),
++                  102, 218, 19, White, 1040);
++        ui_.label("Erwartet auf SD  ·  " + (state.config.expected.empty() ? std::string("Unbekannt") : state.config.expected),
++                  102, 245, 18, Muted, 1040);
++        ui_.wrappedLabel(state.config.notice, {102, 274, 1040, 44}, 19, state.config.ready ? Cyan : Muted);
++        if (state.changed) ui_.label("Änderung gegenüber einer vorherigen Prüfung oder Sicherung erkannt.", 102, 320, 17, Muted, 1040);
++        const auto summary = [](const Resolver& result) {
++            if (!(result.blocked || result.resolved || result.unknown)) return std::string("Noch nicht getestet");
++            return std::string(result.passed() ? "DNS-Test bestanden" : "DNS-Test unbestätigt") + "  ·  " +
++                   std::to_string(result.blocked) + " blockiert / " + std::to_string(result.resolved) +
++                   " aufgelöst / " + std::to_string(result.unknown) + " unklar";
++        };
++        ui_.label("Legacy  ·  " + summary(state.legacy), 102, 352, 19, White, 1040);
++        ui_.label("c-ares  ·  " + summary(state.cares), 102, 381, 19, White, 1040);
++        ui_.label("Systemweiter Schutz nicht vollständig nachgewiesen.", 102, 417, 19, Cyan, 1040);
++        ui_.wrappedLabel(shieldWorker_.busy() ? "Network Shield prüft …" : state.notice, {102, 454, 1040, 47}, 17, Muted);
++        if (!shieldWorker_.busy()) {
++            refButton({102, 511, 262, 49}, "DNS-Test starten", Action::ShieldRun, 0, 0);
++            refButton({379, 511, 245, 49}, "Backup erstellen", Action::ShieldBackup, 0, 1);
++            refButton({639, 511, 537, 49}, "Wiederherstellung vorbereiten", Action::ShieldRestore, 0, 2, -1, 2);
++            refButton({379, 585, 797, 50}, shieldGateEnabled_ ? "NEBULØX Online-Sperre · EIN" :
++                      "NEBULØX Online-Sperre · AUS", Action::ShieldGate, 1, 1);
++        }
++        refButton({102, 585, 262, 50}, shieldWorker_.busy() ? "Schließen" : "Zurück", Action::Cancel, 1, 0);
++    }
++
+     void updateNetworkSettings() {
++        pollShield();
+         if (overlay_ == Overlay::WifiProfiles) pollWifiProfile();
+         if (!networkSettingsOpen()) {
+             networkSampleReady_ = false;
+@@ -2211,6 +2353,7 @@ private:
+ 
+     void toggleWifi() {
+         if (!networkSettingsOpen() || !networkState_.wifiEnabled) return;
++        shieldReport_.checked = 0;
+         const bool enabled = !*networkState_.wifiEnabled;
+         if (!enabled) wifiConnection_.stop();
+         const auto result = network_settings::setWifiEnabled(enabled);
+@@ -2274,7 +2417,8 @@ private:
+         if (!connected && !expired && R_SUCCEEDED(rc)) return;
+         wifiConnectStart_.reset();
+         if (connected) {
+-            wifiProfileStatus_ = "WLAN verbunden.";
++            shieldReport_.checked = 0;
++            wifiProfileStatus_ = "WLAN verbunden. Network Shield bei Bedarf erneut prüfen.";
+         } else {
+             wifiConnection_.stop();
+             wifiProfileStatus_ = expired ? "Zeitüberschreitung beim Verbinden." : "WLAN-Verbindung fehlgeschlagen.";
+@@ -2325,6 +2469,7 @@ private:
+         wifiProfileStatus_.clear();
+         finishDashboardRecording();
+         native_home::logLifecycle("wifi-setup-begin");
++        shieldReport_.checked = 0;
+         const auto result = network_settings::openWifiSetup();
+         native_home::logLifecycle("wifi-setup-result", "rc=0x%08X", result);
+         reloadWifiProfiles();
+@@ -3254,7 +3399,7 @@ private:
+         return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+                overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset ||
+                pinSettingsOpen() || overlay_ == Overlay::GameUpdateRequired ||
+-               overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
++               overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::NetworkShield || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+                overlay_ == Overlay::SupportLinks ||
+                overlay_ == Overlay::SupportInstallConfirm || overlay_ == Overlay::CheatWorkflow || overlay_ == Overlay::ModManager;
+     }
+@@ -3545,7 +3690,7 @@ private:
+ 
+     void startSupportDownload(bool install) {
+         const auto expectedOverlay = install ? Overlay::SupportInstallConfirm : Overlay::SupportLinks;
+-        if (overlay_ != expectedOverlay || download_.busy() || moduleInstaller_.busy()) return;
++        if (overlay_ != expectedOverlay || download_.busy() || moduleInstaller_.busy() || !onlineAllowed()) return;
+         const auto& info = support_links::Topics[static_cast<std::size_t>(supportTopic_)];
+         if (!info.asset) return;
+         if (install) {
+@@ -3709,6 +3854,7 @@ private:
+         if (pinSettingsOpen()) { pinSettingsDialog(); return; }
+         if (overlay_ == Overlay::GameUpdateRequired) { launchUpdateDialog(); return; }
+         if (overlay_ == Overlay::WifiProfiles) { wifiProfilesDialog(); return; }
++        if (overlay_ == Overlay::NetworkShield) { shieldDialog(); return; }
+         if (overlay_ == Overlay::RemoveGameContent) { removalDialog(); return; }
+         if (overlay_ == Overlay::SaveTools) { saveToolsDialog(); return; }
+         if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
+@@ -4088,6 +4234,7 @@ private:
+     }
+ 
+     void closeOverlay() {
++        if (overlay_ == Overlay::NetworkShield && shieldAction_ == network_shield::Action::Test) shieldWorker_.cancel();
+         if (overlay_ == Overlay::ModManager) {
+             if (modBusyWriting_) return;
+             if (modRequest_) worker_.cancelCheatPreview();
+@@ -4187,6 +4334,8 @@ private:
+             case Action::CheatOnline: openCheatPreview(CheatOp::Online); break;
+             case Action::CheatSd: openCheatPreview(CheatOp::InspectSd); break;
+             case Action::CheatPreviewEntry: markCheatPreview(item.parameter); break;
++            case Action::CheatSelectAll: selectAllCheats(); break;
++            case Action::CheatInstallOnline: prepareOnlineCheatInstallation(); break;
+             case Action::CheatPreviewPage:
+                 cheatPreviewPage_ = item.parameter < 0 ? cheatPreviewPage_ - 1 : cheatPreviewPage_ + 1;
+                 cheatPreviewEntry_ = cheatPreviewPage_ * CheatPreviewPageSize;
+@@ -4346,6 +4495,20 @@ private:
+             case Action::FanAutomatic: stopFanBoost(); break;
+             case Action::WifiToggle: toggleWifi(); break;
+             case Action::WifiProfiles: showWifiProfiles(); break;
++            case Action::ShieldOpen: openShield(); break;
++            case Action::ShieldRun: runShield(network_shield::Action::Test); break;
++            case Action::ShieldBackup: runShield(network_shield::Action::Backup); break;
++            case Action::ShieldRestore:
++                shieldRestoreConfirm_ = item.parameter == 2;
++                if (item.parameter == 1) runShield(network_shield::Action::Restore);
++                row_ = column_ = 0;
++                break;
++            case Action::ShieldGate:
++                if (network_shield::setGate(!shieldGateEnabled_)) {
++                    shieldGateEnabled_ = !shieldGateEnabled_;
++                    shieldReport_.notice = "Online-Sperre für NEBULØX gespeichert.";
++                } else shieldReport_.notice = "Einstellung konnte nicht gespeichert werden.";
++                break;
+             case Action::WifiProfileSelect: connectWifiProfile(item.parameter); break;
+             case Action::WifiProfilePage:
+                 wifiProfilePage_ = std::clamp(wifiProfilePage_ + item.parameter, 0, wifiLastProfilePage());

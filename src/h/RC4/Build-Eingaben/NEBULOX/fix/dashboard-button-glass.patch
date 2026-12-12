@@ -1,0 +1,11 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -4522,7 +4522,7 @@
+     }
+ 
+     void drawMenuSweep(float seconds) {
+-        const bool enabled = preferences_.motion && preferences_.glassEffects &&
++        const bool enabled = preferences_.glassEffects &&
+             (page_ != Page::Detail || detailMotion_.ready()) &&
+             (overlay_ != Overlay::Quick || (quickOpening_ && quickProgress_ >= .88f));
+         const auto end = controls_.begin() + controlCount_;

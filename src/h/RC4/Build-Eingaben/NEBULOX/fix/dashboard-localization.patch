@@ -1,0 +1,676 @@
+diff --git a/source/graphics.cpp b/source/graphics.cpp
+index 9ab54aa..9ca65ab 100644
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics.hpp"
++#include "fallback_font.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -178,6 +179,9 @@ Graphics::~Graphics() {
+     for (auto* font : fonts_) {
+         if (font) TTF_CloseFont(font);
+     }
++    for (auto* font : fallbackFonts_) {
++        if (font) TTF_CloseFont(font);
++    }
+ }
+ 
+ bool Graphics::ready() const {
+@@ -185,8 +189,36 @@ bool Graphics::ready() const {
+         std::all_of(fonts_.begin(), fonts_.end(), [](auto* font) { return font != nullptr; });
+ }
+ 
+-void Graphics::centered(const std::string& value, SDL_Rect box, int size, SDL_Color color) {
+-    const Text* item = renderText(value, size, color, box.w);
++void Graphics::setLanguage(localization::Language language) {
++    if (language_ == language) return;
++    language_ = language;
++    const auto glyphs = localization::requiredGlyphs(language);
++    needsFallbackFont_ = fonts_[0] && std::any_of(glyphs.begin(), glyphs.end(), [this](char16_t point) {
++        return TTF_GlyphIsProvided(fonts_[0], point) == 0;
++    });
++    for (const auto& item : textCache_) SDL_DestroyTexture(item.texture);
++    textCache_.clear();
++    SDL_DestroyTexture(wrappedTexture_);
++    wrappedTexture_ = nullptr;
++    wrappedText_.clear();
++}
++
++std::string Graphics::localized(std::string_view text) const {
++    return localization::owned(text, language_);
++}
++
++TTF_Font* Graphics::uiFont(std::size_t index, Content content) {
++    if (content != Content::LanguageName && (!needsFallbackFont_ || content == Content::Verbatim)) return fonts_[index];
++    auto& fallback = fallbackFonts_[index];
++    if (!fallback) {
++        auto* bytes = SDL_RWFromConstMem(localization::fallbackFont, localization::fallbackFontSize);
++        if (bytes) fallback = TTF_OpenFontRW(bytes, 1, sizes_[index]);
++    }
++    return fallback ? fallback : fonts_[index];
++}
++
++void Graphics::centered(const std::string& value, SDL_Rect box, int size, SDL_Color color, Content content) {
++    const Text* item = renderText(value, size, color, box.w, content);
+     if (item) texture(item->texture, {box.x + (box.w - item->width) / 2,
+         box.y + (box.h - item->height) / 2, item->width, item->height});
+ }
+@@ -344,12 +376,12 @@ void Graphics::edgePulse(SDL_Rect box, polish::Light light, float strength) {
+ 
+ void Graphics::marquee(const std::string& value, SDL_Rect box, int size, SDL_Color color, float seconds) {
+     if (seconds < 0.65f) {
+-        centered(value, box, size, color);
++        centered(value, box, size, color, Content::Verbatim);
+         return;
+     }
+-    const auto* item = renderText(value, size, color, std::numeric_limits<int>::max());
++    const auto* item = renderText(value, size, color, std::numeric_limits<int>::max(), Content::Verbatim);
+     if (!item) {
+-        wrappedLabel(value, box, size, color);
++        wrappedLabel(value, box, size, color, Content::Verbatim);
+         return;
+     }
+     const int width = std::min(box.w, item->width);
+@@ -359,8 +391,8 @@ void Graphics::marquee(const std::string& value, SDL_Rect box, int size, SDL_Col
+                            width, item->height}, &clip);
+ }
+ 
+-void Graphics::wrappedLabel(const std::string& value, SDL_Rect box, int size, SDL_Color color) {
+-    const auto* item = renderText(value, size, color, box.w, true);
++void Graphics::wrappedLabel(const std::string& value, SDL_Rect box, int size, SDL_Color color, Content content) {
++    const auto* item = renderText(value, size, color, box.w, content, true);
+     if (!item) return;
+     const float scale = std::min({1.0f, box.w / static_cast<float>(item->width),
+                                 box.h / static_cast<float>(item->height)});
+@@ -368,10 +400,14 @@ void Graphics::wrappedLabel(const std::string& value, SDL_Rect box, int size, SD
+                            static_cast<int>(scale * item->height)});
+ }
+ 
+-Graphics::Text* Graphics::renderText(const std::string& value, int size, SDL_Color color, int maxWidth, bool wrapped) {
++Graphics::Text* Graphics::renderText(const std::string& original, int size, SDL_Color color, int maxWidth,
++                                    Content content, bool wrapped) {
++    std::string scratch;
++    const auto value = content == Content::Interface ? localization::translate(original, language_, scratch)
++                                                     : std::string_view(original);
+     if (value.empty()) return nullptr;
+     for (auto& item : textCache_) {
+-        if (item.value == value && item.size == size && item.maxWidth == maxWidth && item.wrapped == wrapped && item.color.r == color.r &&
++        if (item.value == value && item.size == size && item.maxWidth == maxWidth && item.wrapped == wrapped && item.content == content && item.color.r == color.r &&
+             item.color.g == color.g && item.color.b == color.b) {
+             item.frame = frame_;
+             return &item;
+@@ -380,8 +416,8 @@ Graphics::Text* Graphics::renderText(const std::string& value, int size, SDL_Col
+ 
+     const auto sizeIndex = std::find(sizes_.begin(), sizes_.end(), size) - sizes_.begin();
+     if (sizeIndex >= static_cast<ptrdiff_t>(fonts_.size()) || !fonts_[sizeIndex]) return nullptr;
+-    auto* font = fonts_[sizeIndex];
+-    std::string shortened = value;
++    auto* font = uiFont(static_cast<std::size_t>(sizeIndex), content);
++    std::string shortened(value);
+     int width = 0;
+     if (TTF_SizeUTF8(font, shortened.c_str(), &width, nullptr) < 0) return nullptr;
+     if (!wrapped && width > maxWidth) {
+@@ -390,16 +426,16 @@ Graphics::Text* Graphics::renderText(const std::string& value, int size, SDL_Col
+             // Replace complete UTF-8 code points until the ellipsis fits.
+             --end;
+             while (end > 0 && (static_cast<unsigned char>(value[end]) & 0xc0) == 0x80) --end;
+-            shortened = value.substr(0, end) + "…";
++            shortened = std::string(value.substr(0, end)) + "…";
+             if (TTF_SizeUTF8(font, shortened.c_str(), &width, nullptr) < 0) return nullptr;
+         } while (width > maxWidth && end > 0);
+     }
+     if (!wrapped && width > maxWidth) return nullptr;
+-    SDL_Surface* surface = wrapped ? TTF_RenderUTF8_Blended_Wrapped(font, value.c_str(), color, maxWidth)
++    SDL_Surface* surface = wrapped ? TTF_RenderUTF8_Blended_Wrapped(font, shortened.c_str(), color, maxWidth)
+                                    : TTF_RenderUTF8_Blended(font, shortened.c_str(), color);
+     if (!surface) return nullptr;
+-    Text item{value, size, maxWidth, color, SDL_CreateTextureFromSurface(renderer_, surface),
+-              surface->w, surface->h, frame_, wrapped};
++    Text item{std::string(value), size, maxWidth, color, SDL_CreateTextureFromSurface(renderer_, surface),
++              surface->w, surface->h, frame_, wrapped, content};
+     SDL_FreeSurface(surface);
+     if (!item.texture) return nullptr;
+ 
+@@ -415,11 +451,13 @@ Graphics::Text* Graphics::renderText(const std::string& value, int size, SDL_Col
+     return &textCache_.back();
+ }
+ 
+-void Graphics::wrappedTitle(const std::string& value, SDL_Rect box) {
+-    if (value != wrappedText_ || box.w != wrappedLimit_ || box.h != wrappedHeightLimit_) {
++void Graphics::wrappedTitle(const std::string& original, SDL_Rect box, Content content) {
++    const auto value = content == Content::Interface ? localized(original) : original;
++    if (value != wrappedText_ || content != wrappedContent_ || box.w != wrappedLimit_ || box.h != wrappedHeightLimit_) {
+         SDL_DestroyTexture(wrappedTexture_);
+         wrappedTexture_ = nullptr;
+         wrappedText_ = value;
++        wrappedContent_ = content;
+         wrappedLimit_ = box.w;
+         wrappedHeightLimit_ = box.h;
+         std::string text = value;
+@@ -428,7 +466,7 @@ void Graphics::wrappedTitle(const std::string& value, SDL_Rect box) {
+         SDL_Surface* surface = nullptr;
+         for (int sizeIndex = 4; sizeIndex >= 0; --sizeIndex) {
+             SDL_FreeSurface(surface);
+-            surface = TTF_RenderUTF8_Blended_Wrapped(fonts_[sizeIndex], text.c_str(), White, box.w);
++            surface = TTF_RenderUTF8_Blended_Wrapped(uiFont(static_cast<std::size_t>(sizeIndex), content), text.c_str(), White, box.w);
+             if (surface && surface->w <= box.w && surface->h <= box.h) break;
+         }
+         if (surface) {
+@@ -445,8 +483,9 @@ void Graphics::wrappedTitle(const std::string& value, SDL_Rect box) {
+                               static_cast<int>(scale * wrappedHeight_)});
+ }
+ 
+-void Graphics::label(const std::string& value, int x, int y, int size, SDL_Color color, int maxWidth) {
+-    const Text* item = renderText(value, size, color, maxWidth);
++void Graphics::label(const std::string& value, int x, int y, int size, SDL_Color color, int maxWidth,
++                     Content content) {
++    const Text* item = renderText(value, size, color, maxWidth, content);
+     if (item) texture(item->texture, {x, y, item->width, item->height});
+ }
+ 
+diff --git a/source/graphics.hpp b/source/graphics.hpp
+index 9fbe77c..b207d0a 100644
+--- a/source/graphics.hpp
++++ b/source/graphics.hpp
+@@ -3,6 +3,7 @@
+ #include "glass_style.hpp"
+ #include "polish_motion.hpp"
+ #include "theme_model.hpp"
++#include "localization.hpp"
+ 
+ #include <SDL.h>
+ #include <SDL_ttf.h>
+@@ -34,6 +35,9 @@ public:
+     void begin();
+     void end();
+     void setOpacity(float value);
++    void setLanguage(localization::Language language);
++    std::string localized(std::string_view text) const;
++    using Content = localization::Content;
+     bool setTheme(const themes::Spec& theme);
+     void useThemeBackdrop(float seconds, SDL_Texture* backdrop, SDL_Rect viewport);
+     void setGlassScene(float seconds, std::string_view image, SDL_Rect viewport);
+@@ -45,11 +49,14 @@ public:
+     void panelSweep(SDL_Rect box, polish::Light light, float strength);
+     void edgePulse(SDL_Rect box, polish::Light light, float strength);
+     void marquee(const std::string& text, SDL_Rect box, int size, SDL_Color color, float seconds);
+-    void wrappedLabel(const std::string& text, SDL_Rect box, int size, SDL_Color color);
+-    void wrappedTitle(const std::string& text, SDL_Rect box);
+-    void centered(const std::string& text, SDL_Rect box, int size, SDL_Color color);
++    void wrappedLabel(const std::string& text, SDL_Rect box, int size, SDL_Color color,
++                      Content content = Content::Interface);
++    void wrappedTitle(const std::string& text, SDL_Rect box, Content content = Content::Verbatim);
++    void centered(const std::string& text, SDL_Rect box, int size, SDL_Color color,
++                  Content content = Content::Interface);
+     void roundedImage(SDL_Texture* image, SDL_Rect box, int radius);
+-    void label(const std::string& text, int x, int y, int size, SDL_Color color, int maxWidth);
++    void label(const std::string& text, int x, int y, int size, SDL_Color color, int maxWidth,
++               Content content = Content::Interface);
+     void texture(SDL_Texture* image, SDL_Rect dest, const SDL_Rect* source = nullptr);
+     void cover(SDL_Texture* image, SDL_Rect dest);
+ 
+@@ -64,6 +71,7 @@ private:
+         int height;
+         unsigned frame;
+         bool wrapped;
++        Content content;
+     };
+ 
+     SDL_Renderer* renderer_;
+@@ -72,6 +80,9 @@ private:
+     bool glassEffects_ = true;
+     std::array<int, 6> sizes_{16, 18, 22, 26, 34, 46};
+     std::array<TTF_Font*, 6> fonts_{};
++    std::array<TTF_Font*, 6> fallbackFonts_{};
++    localization::Language language_ = localization::Language::German;
++    bool needsFallbackFont_ = false;
+     std::array<SDL_Texture*, 4> panels_{};
+     std::array<SDL_Texture*, 4> themePanels_{};
+     const themes::Palette* palette_ = nullptr;
+@@ -84,10 +95,13 @@ private:
+     unsigned frame_ = 0;
+     std::string wrappedText_;
+     SDL_Texture* wrappedTexture_ = nullptr;
++    Content wrappedContent_ = Content::Verbatim;
+     int wrappedLimit_ = 0;
+     int wrappedHeightLimit_ = 0;
+     int wrappedWidth_ = 0;
+     int wrappedHeight_ = 0;
+ 
+-    Text* renderText(const std::string& value, int size, SDL_Color color, int maxWidth, bool wrapped = false);
++    TTF_Font* uiFont(std::size_t index, Content content);
++    Text* renderText(const std::string& value, int size, SDL_Color color, int maxWidth, Content content,
++                     bool wrapped = false);
+ };
+diff --git a/source/main.cpp b/source/main.cpp
+index 01c8313..29c2d40 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -51,7 +51,7 @@ enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, Clock
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+-                    Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
++                    Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+                     WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline };
+@@ -654,7 +654,7 @@ private:
+             } else {
+                 ui_.wrappedTitle(title, {info.x + 17, info.y + 24, titleWidth, 128});
+                 ui_.line(info.x + 17, info.y + 162, info.x + info.w - 17, info.y + 162, paletteDivider());
+-                if (!game->publisher.empty()) ui_.label(game->publisher, info.x + 17, info.y + 178, 18, Muted, titleWidth);
++                if (!game->publisher.empty()) ui_.label(game->publisher, info.x + 17, info.y + 178, 18, Muted, titleWidth, Graphics::Content::Verbatim);
+                 if (!game->version.empty()) ui_.label("Version " + game->version, info.x + 17, info.y + 211, 16, Muted, titleWidth);
+             }
+         }
+@@ -704,8 +704,9 @@ private:
+         ui_.panel(shortcuts);
+         if (drawCovers) ui_.edgePulse(shortcuts, selectionLights_.pulse, polish::intensity(preferences_.effectLevel));
+         if (count > 0) {
+-            if (drawCovers) ui_.wrappedTitle(selected ? selected->name : "Wird geladen …", {42, 510, 323, 67});
+-            else ui_.label(selected ? selected->name : "Wird geladen …", 42, 515, 22, White, 323);
++            const auto content = selected ? Graphics::Content::Verbatim : Graphics::Content::Interface;
++            if (drawCovers) ui_.wrappedTitle(selected ? selected->name : "Wird geladen …", {42, 510, 323, 67}, content);
++            else ui_.label(selected ? selected->name : "Wird geladen …", 42, 515, 22, White, 323, content);
+             refButton(startButton, "A  Starten", Action::Launch, 2, 0, -1, 0, true);
+         } else {
+             refButton(startButton, "Schnellmenü", Action::Quick, 2, 0);
+@@ -791,9 +792,10 @@ private:
+     void detailOverview(const Title* title, int shift) {
+         const int x = 442 + shift;
+         ui_.panel({x - 23, 86, 460, 440});
+-        ui_.wrappedTitle(title ? title->name : "Wird geladen …", {x, 104, 415, 84});
++        ui_.wrappedTitle(title ? title->name : "Wird geladen …", {x, 104, 415, 84},
++                         title ? Graphics::Content::Verbatim : Graphics::Content::Interface);
+         if (title && !title->publisher.empty())
+-            ui_.wrappedLabel(title->publisher, {x, 193, 412, 39}, 18, Muted);
++            ui_.wrappedLabel(title->publisher, {x, 193, 412, 39}, 18, Muted, Graphics::Content::Verbatim);
+         ui_.line(x, 239, x + 411, 239, paletteDivider());
+         const bool loading = statsTitle_ != library_->idAt(selected_) || statsRequest_;
+         const char* unavailable = loading ? "Wird geprüft …" : "Nicht verfügbar";
+@@ -841,7 +843,7 @@ private:
+         const int inner = x + 24;
+         ui_.label(management::title(section_), inner, 143, 34, White, 720);
+         const bool mods = section_ == Section::Mods;
+-        if (title) ui_.label(title->name, inner, 191, 18, Muted, mods ? 340 : 720);
++        if (title) ui_.label(title->name, inner, 191, 18, Muted, mods ? 340 : 720, Graphics::Content::Verbatim);
+         if (mods && !reportPending_ && !worker_.busy()) {
+             refButton({inner+360,177,174,40},"Online suchen",Action::ModOnline,0,1);
+             refButton({inner+548,177,174,40},"SD-Import",Action::ModImport,0,2);
+@@ -999,7 +1001,7 @@ private:
+         ui_.label(removalBusy_ ? "Deinstallation läuft …" : removalTitle_ + " deinstallieren?",
+                   275, 196, 34, White, 730);
+         const auto* title = library_->cached(selected_);
+-        if (title) ui_.label(title->name, 275, 258, 24, White, 730);
++        if (title) ui_.label(title->name, 275, 258, 24, White, 730, Graphics::Content::Verbatim);
+         ui_.wrappedLabel(removalDetail_, {275, 306, 730, 60}, 20, Muted);
+         ui_.label("Spielstände bleiben erhalten.", 275, 380, 20, White, 730);
+         if (removalBusy_) return;
+@@ -1217,7 +1219,7 @@ private:
+             case Phase::Apply: status = "Mod-Änderung wird verarbeitet …"; break;
+         }
+         ui_.label(status,101,213,26,Cyan,1050);
+-        if (modItem_) ui_.label(modItem_->name,101,260,20,White,1050);
++        if (modItem_) ui_.label(modItem_->name,101,260,20,White,1050, Graphics::Content::Verbatim);
+ 
+         constexpr SDL_Rect bar{101,317,1074,8};
+         ui_.rect(bar,paletteDivider());
+@@ -1240,7 +1242,7 @@ private:
+         ui_.panel({72,56,1136,609});
+         ui_.label("Mod Manager",101,82,34,White,1050);
+         if (const auto* game = library_->cached(selected_))
+-            ui_.label(game->name + (game->version.empty() ? "" : " · " + game->version),101,131,22,White,1050);
++            ui_.label(game->name + (game->version.empty() ? "" : " · " + game->version),101,131,22,White,1050, Graphics::Content::Verbatim);
+         ui_.line(101,171,1175,171,paletteDivider());
+         if (modRequest_) {
+             drawModProgress();
+@@ -1254,7 +1256,7 @@ private:
+                 operation == ModOp::Purge ? "Verwaltete Dateien endgültig löschen?" :
+                 operation == ModOp::Restore ? "Mod wiederherstellen?" : "Mod umschalten?";
+             ui_.label(title,101,204,26,White,1050);
+-            if (modItem_) ui_.label(modItem_->name,101,250,22,Cyan,1050);
++            if (modItem_) ui_.label(modItem_->name,101,250,22,Cyan,1050, Graphics::Content::Verbatim);
+             std::string text;
+             if (operation == ModOp::Install) text = modPlan_ && modPlan_->package.experimental
+                 ? "Experimentell. Die Installation legt das Paket deaktiviert ab. Aktivieren ist ein eigener Schritt."
+@@ -1269,7 +1271,7 @@ private:
+             if (operation == ModOp::Install && modPlan_)
+                 ui_.wrappedLabel("Ziel beim Aktivieren  " + modPlan_->installTarget,{101,402,1020,85},16,Muted);
+             else if (modItem_ && !modItem_->path.empty())
+-                ui_.wrappedLabel(modItem_->path,{101,402,1020,85},16,Muted);
++                ui_.wrappedLabel(modItem_->path,{101,402,1020,85},16,Muted, Graphics::Content::Verbatim);
+             refButton({101,586,258,49},"Abbrechen",Action::ModBack,0,0);
+             refButton({814,586,361,49},operation == ModOp::Purge ? "Endgültig löschen" : "Bestätigen",Action::ModConfirm,0,1);
+             return;
+@@ -1282,7 +1284,7 @@ private:
+             const auto title = library_->idAt(selected_);
+             char titleId[17]{};
+             std::snprintf(titleId,sizeof(titleId),"%016llX",static_cast<unsigned long long>(title));
+-            ui_.label(item.modName.empty() ? item.name : item.modName,101,190,26,White,1050);
++            ui_.label(item.modName.empty() ? item.name : item.modName,101,190,26,White,1050, Graphics::Content::Verbatim);
+             ui_.label(std::string(modSource(item.source)) + (item.author.empty() ? "" : " · " + item.author) +
+                       " · " + plan.archiveFormat + " · " + std::to_string(plan.archiveSize) + " Bytes",
+                       101,225,18,Muted,1050);
+@@ -1299,7 +1301,7 @@ private:
+                           plan.build.empty() ? 101 : 800,301,16,Muted,374);
+             ui_.wrappedLabel("Ziel beim Aktivieren  " + plan.installTarget,{101,331,1050,50},18,White);
+             for (std::size_t i = 0; i < std::min<std::size_t>(4,plan.files.size()); ++i)
+-                ui_.label(plan.files[i].path,101,385+static_cast<int>(i)*23,16,Muted,1045);
++                ui_.label(plan.files[i].path,101,385+static_cast<int>(i)*23,16,Muted,1045, Graphics::Content::Verbatim);
+             if (plan.files.size() > 4)
+                 ui_.label("Weitere Dateien " + std::to_string(plan.files.size()-4),101,478,16,Muted,1045);
+             ui_.wrappedLabel(modNotice_,{101,513,1050,60},18,plan.conflict.empty() ? Muted : White);
+@@ -1307,12 +1309,12 @@ private:
+                 refButton({815,586,360,49},"Deaktiviert installieren",Action::ModChange,0,1,-1,static_cast<int>(ModOp::Install));
+         } else if (modItem_) {
+             const auto& item = *modItem_;
+-            ui_.label(item.name,101,204,26,White,1050);
++            ui_.label(item.name,101,204,26,White,1050, Graphics::Content::Verbatim);
+             ui_.label(std::string(modSource(item.source)) + (item.author.empty() ? "" : " · " + item.author),101,251,18,Cyan,1050);
+             ui_.wrappedLabel(item.detail,{101,281,1050,82},18,Muted);
+             int y = 373;
+             if (!item.path.empty()) {
+-                ui_.wrappedLabel(item.path,{101,y,1060,52},16,White);
++                ui_.wrappedLabel(item.path,{101,y,1060,52},16,White, Graphics::Content::Verbatim);
+                 y += 55;
+             }
+             if (item.kind) { ui_.label(mod_package::name(*item.kind),101,y,16,White,275); }
+@@ -1351,7 +1353,7 @@ private:
+                 const SDL_Rect box{101,244+(row-1)*53,1074,46};
+                 const bool active = focus(row,0);
+                 ui_.panel(box,active);
+-                ui_.label(item.name,115,box.y + 9,18,active ? Cyan : White,780);
++                ui_.label(item.name,115,box.y + 9,18,active ? Cyan : White,780, Graphics::Content::Verbatim);
+                 ui_.label(modSource(item.source),926,box.y + 12,16,Muted,222);
+                 add(box,Action::ModResult,row,0,static_cast<int>(i));
+             }
+@@ -1368,7 +1370,7 @@ private:
+         ui_.panel({235, 157, 810, 400});
+         ui_.label(restoreOperation_ ? "Spielstand wiederherstellen?" : "Spielstand sichern", 275, 183, 34, White, 730);
+         if (const auto* title = library_->cached(selected_))
+-            ui_.label(title->name, 275, 239, 22, White, 730);
++            ui_.label(title->name, 275, 239, 22, White, 730, Graphics::Content::Verbatim);
+         ui_.label(entry.title + " · " + entry.detail, 275, 275, 18, Muted, 730);
+         if (gameDataBusy_) {
+             ui_.label(restoreOperation_ ? "Wiederherstellung läuft …" : "Backup wird erstellt …", 275, 376, 22, Cyan, 730);
+@@ -1649,7 +1651,7 @@ private:
+                     appNameSince_ = now;
+                 }
+                 ui_.marquee(app.name, nameBox, 22, White, (now - appNameSince_) / 1000.0f);
+-            } else ui_.centered(app.name, nameBox, 22, White);
++            } else ui_.centered(app.name, nameBox, 22, White, Graphics::Content::Verbatim);
+             add(box, Action::AppInfo, row, column, static_cast<int>(id));
+         }
+         if (!focusedApp) appNameFocus_.reset();
+@@ -1682,7 +1684,7 @@ private:
+         ui_.label("Entwickler", 80, 310, 22, Muted, 274);
+         ui_.wrappedLabel(app.author.empty() ? "Unbekannt" : app.author, {367, 310, 819, 46}, 22, White);
+         infoLine("Version", app.version.empty() ? "Unbekannt" : app.version, 80, 365, 1106);
+-        ui_.wrappedLabel(app.path, {80, 425, 1090, 74}, 18, Muted);
++        ui_.wrappedLabel(app.path, {80, 425, 1090, 74}, 18, Muted, Graphics::Content::Verbatim);
+         button({80, 518, 245, 57}, "Zur Bibliothek", Action::Apps, 1, 0);
+         tile({340, 518, 286, 57}, "App starten", envHasNextLoad() ? "" : premium::Unavailable, Action::LaunchApp, 1, 1);
+     }
+@@ -1756,7 +1758,7 @@ private:
+             if (videoDetails_) {
+                 const auto& clip = files_[*videoDetails_];
+                 ui_.label("Videodatei", 774, 232, 22, White, 410);
+-                ui_.wrappedLabel(clip.path, {774, 271, 408, 101}, 18, Muted);
++                ui_.wrappedLabel(clip.path, {774, 271, 408, 101}, 18, Muted, Graphics::Content::Verbatim);
+             }
+             ui_.wrappedLabel("Spielclips bei kompatiblen Spielen speichern: Capture-Taste im Spiel halten. "
+                              "Im Switch-Album findest du die letzten bis zu 30 Sekunden.",
+@@ -1913,8 +1915,8 @@ private:
+         const auto* title = library_->cached(cheatGameIndex_);
+         if (title && title->cover) ui_.roundedImage(title->cover, {42, 81, 106, 106}, 12);
+         if (title) {
+-            ui_.label(title->name, 170, 99, 26, White, 570);
+-            if (!title->publisher.empty()) ui_.label(title->publisher, 170, 139, 18, Muted, 570);
++            ui_.label(title->name, 170, 99, 26, White, 570, Graphics::Content::Verbatim);
++            if (!title->publisher.empty()) ui_.label(title->publisher, 170, 139, 18, Muted, 570, Graphics::Content::Verbatim);
+         }
+         char tid[24]{};
+         std::snprintf(tid, sizeof(tid), "%016llX", static_cast<unsigned long long>(cheatTitle_));
+@@ -1982,7 +1984,7 @@ private:
+                     ui_.roundedRect({75, top + 4, 8, 8}, Cyan, 2);
+             }
+             const int inset = cheats ? 47 : 15;
+-            ui_.label(report_.entries[index].title, box.x + inset, box.y + 3, 18, White, box.w - inset - 11);
++            ui_.label(report_.entries[index].title, box.x + inset, box.y + 3, 18, White, box.w - inset - 11, Graphics::Content::Verbatim);
+             add(box, Action::CheatEntry, row, 0, index);
+         }
+         if (cheatPage_) button({56, 612, 156, 36}, "Vorherige", Action::Scroll, 10, 0, -1);
+@@ -2190,7 +2192,7 @@ private:
+                               op == CheatOp::Install ? (cheatWorkflow_.mergeExisting ? "Atmosphère-TXT ergänzen" : "Atmosphère-TXT erstellen")
+                                                       : "Startzustand speichern";
+         ui_.label(heading, 101, 82, 34, White, 1070);
+-        if (title) ui_.label(title->name, 101, 130, 22, White, 1074);
++        if (title) ui_.label(title->name, 101, 130, 22, White, 1074, Graphics::Content::Verbatim);
+         ui_.line(101, 171, 1175, 171, paletteDivider());
+         if (cheatWorkflowRequest_) {
+             ui_.label(cheatWorkflowWriting_ ? "Wird gespeichert und geprüft …" : "Quellen werden geprüft …",
+@@ -2202,7 +2204,7 @@ private:
+         if (op == CheatOp::Startup) {
+             if (!candidates.empty()) {
+                 const auto& entry = candidates.front().entry;
+-                ui_.label(entry.name, 101, 203, 28, White, 1050);
++                ui_.label(entry.name, 101, 203, 28, White, 1050, Graphics::Content::Verbatim);
+                 ui_.label("Build-ID " + entry.build, 101, 255, 20, Cyan, 1050);
+                 const std::string explanation = "Startzustand für diesen Code auf " +
+                     std::string(cheatWorkflow_.enabled ? "EIN" : "AUS") +
+@@ -2236,7 +2238,7 @@ private:
+             const auto state = candidate.conflict ? "Namenskonflikt" : candidate.duplicate ? "Vorhanden" :
+                                marked ? "Ausgewählt" : "";
+             ui_.label(candidate.entry.name, rowBox.x + 14, rowBox.y + 8, 18, focused ? Cyan : White,
+-                      state[0] ? rowBox.w - 156 : rowBox.w - 28);
++                      state[0] ? rowBox.w - 156 : rowBox.w - 28, Graphics::Content::Verbatim);
+             if (state[0]) ui_.centered(state, {rowBox.x + rowBox.w - 138, rowBox.y, 126, rowBox.h},
+                                        16, marked ? Cyan : Muted);
+             add(rowBox, Action::CheatPreviewEntry, row, 0, static_cast<int>(i));
+@@ -2245,7 +2247,7 @@ private:
+         const auto& candidate = candidates[cheatPreviewEntry_];
+         ui_.label(candidate.entry.source, 649, 250, 18, Cyan, 501);
+         ui_.label("Build-ID " + candidate.entry.build, 649, 278, 16, Muted, 501);
+-        ui_.label(candidate.entry.name, 649, 304, 22, White, 501);
++        ui_.label(candidate.entry.name, 649, 304, 22, White, 501, Graphics::Content::Verbatim);
+         std::string_view code(candidate.entry.code);
+         constexpr unsigned linesPerPage = 6;
+         auto advance = [&code](std::size_t newline) {
+@@ -2287,7 +2289,7 @@ private:
+         SwkbdConfig keyboard{};
+         if (R_FAILED(swkbdCreate(&keyboard, 0))) { notice("Tastatur nicht verfügbar."); return; }
+         swkbdConfigMakePresetDefault(&keyboard);
+-        swkbdConfigSetGuideText(&keyboard, "Cheats suchen…");
++        swkbdConfigSetGuideText(&keyboard, ui_.localized("Cheats suchen…").c_str());
+         swkbdConfigSetInitialText(&keyboard, cheatQuery_.c_str());
+         char query[96]{};
+         const Result result = swkbdShow(&keyboard, query, sizeof(query));
+@@ -2736,15 +2738,15 @@ private:
+         const Result created = swkbdCreate(&keyboard, 0);
+         if (R_FAILED(created)) { showActionFailure("Tastatur öffnen", created); return; }
+         swkbdConfigMakePresetDefault(&keyboard);
+-        swkbdConfigSetHeaderText(&keyboard, option.label);
++        swkbdConfigSetHeaderText(&keyboard, ui_.localized(option.label).c_str());
+         if (option.kind == ValueKind::Number) {
+             swkbdConfigSetType(&keyboard, SwkbdType_NumPad);
+             swkbdConfigSetStringLenMax(&keyboard, 3);
+             const std::string limits = "Gültiger Bereich " + std::to_string(option.min) + "–" + std::to_string(option.max);
+-            swkbdConfigSetGuideText(&keyboard, limits.c_str());
++            swkbdConfigSetGuideText(&keyboard, ui_.localized(limits).c_str());
+         } else if (option.kind == ValueKind::HostAddress) {
+             swkbdConfigSetStringLenMax(&keyboard, 17);
+-            swkbdConfigSetGuideText(&keyboard, "XX:XX:XX:XX:XX:XX oder leer");
++            swkbdConfigSetGuideText(&keyboard, ui_.localized("XX:XX:XX:XX:XX:XX oder leer").c_str());
+         } else {
+             swkbdConfigSetStringLenMax(&keyboard, 31);
+         }
+@@ -3004,7 +3006,7 @@ private:
+             const SDL_Rect screen{x + 10, 182, 782, 400};
+             ui_.panel(screen);
+             themes::drawPreview(renderer_, themes_.previews(), preview, {screen.x + 65, screen.y + 12, 652, 367});
+-            ui_.label(preview.name, x + 9, 608, 18, White, 190);
++            ui_.label(preview.name, x + 9, 608, 18, White, 190, Graphics::Content::Verbatim);
+             button({x + 240, 593, 238, 45}, "B  Abbrechen", Action::CancelTheme, 10, 1);
+             if (!themes_.busy()) refButton({x + 504, 593, 287, 45}, "A  Aktivieren", Action::ActivateTheme, 10, 2);
+             return;
+@@ -3016,7 +3018,7 @@ private:
+             ui_.panel(box, focus(1, column), themes_.active().id == theme.id);
+             themes::drawPreview(renderer_, themes_.previews(), theme, {box.x + 7, box.y + 7, 136, 74});
+             ui_.centered(theme.name, {box.x + 2, box.y + 82, box.w - 4, 27}, 18,
+-                         themes_.active().id == theme.id ? Cyan : White);
++                         themes_.active().id == theme.id ? Cyan : White, Graphics::Content::Verbatim);
+             add(box, Action::Theme, 1, column, static_cast<int>(theme.id));
+         }
+     }
+@@ -3108,8 +3110,7 @@ private:
+             button({x, 304, 365, 50}, "Systeminformationen", Action::System, 1, 1, SystemInformationPane);
+             button({x + 381, 304, 365, 50}, "Bootscreen ansehen", Action::Replay, 1, 2);
+         } else if (settingsPane_ == 5) {
+-            infoLine("Deutsch", "Aktiv", x, 246, 798);
+-            infoLine("Englisch / Sprachdateien", premium::Unavailable, x, 303, 798);
++            languageSettings(x);
+         } else if (settingsPane_ == 6) {
+             infoLine("Installierte Version", "0.1.12", x, 246, 798);
+             infoLine("Lokale Dashboard-Updates", premium::Unavailable, x, 303, 798);
+@@ -3122,6 +3123,30 @@ private:
+         }
+     }
+ 
++    void languageSettings(int x) {
++        for (int i = 0; i < static_cast<int>(std::size(localization::Languages)); ++i) {
++            const auto language = localization::Languages[i];
++            const SDL_Rect row{x, 166 + i * 72, 797, 57};
++            const bool chosen = preferences_.language == language;
++            const bool focused = focus(i + 1, 1);
++            ui_.panel(row, focused, chosen);
++            ui_.label(localization::name(language), x + 20, row.y + 16, 22,
++                      focused || chosen ? Cyan : White, 485, Graphics::Content::LanguageName);
++            if (chosen) ui_.label("Aktiv", x + 578, row.y + 17, 18, Cyan, 193);
++            add(row, Action::Language, i + 1, 1, i);
++        }
++        ui_.wrappedLabel("Änderungen gelten sofort für NEBULØX OS.", {x, 551, 797, 50}, 18, Muted);
++    }
++
++    void chooseLanguage(int value) {
++        const auto language = localization::fromPreference(value);
++        if (preferences_.language == language) return;
++        preferences_.language = language;
++        ui_.setLanguage(language);
++        if (!premium::savePreferences(preferences_))
++            notice("Sprache aktiv. Speichern auf microSD fehlgeschlagen.");
++    }
++
+     void notice(std::string message) {
+         notice_ = std::move(message);
+         noticeTick_ = SDL_GetTicks();
+@@ -3365,6 +3390,7 @@ private:
+     }
+ 
+     void applyPreferences() {
++        ui_.setLanguage(preferences_.language);
+         ui_.setGlass(preferences_.transparency, preferences_.glassEffects);
+         coverflow_.setStyle(preferences_.reflections, preferences_.rounding, preferences_.shadows, preferences_.intensity);
+     }
+@@ -3520,7 +3546,7 @@ private:
+         if (title && title->cover) ui_.roundedImage(title->cover, {135, 103, 68, 68}, 10);
+         const int textX = title && title->cover ? 224 : 135;
+         ui_.label("Benutzer auswählen", textX, 102, 34, White, 860);
+-        if (title) ui_.label(title->name, textX, 146, 20, Muted, 860);
++        if (title) ui_.label(title->name, textX, 146, 20, Muted, 860, Graphics::Content::Verbatim);
+         ui_.line(135, 190, 1145, 190, paletteDivider());
+ 
+         constexpr int perRow = 4;
+@@ -3540,7 +3566,7 @@ private:
+                 ui_.roundedRect(avatar, {21, 58, 79, 230});
+                 ui_.centered(std::to_string(i + 1), avatar, 37, selected ? Cyan : White);
+             }
+-            ui_.centered(profiles_[i].name, {card.x + 10, card.y + 101, 190, 31}, 20, selected ? Cyan : White);
++            ui_.centered(profiles_[i].name, {card.x + 10, card.y + 101, 190, 31}, 20, selected ? Cyan : White, Graphics::Content::Verbatim);
+             add(card, Action::SelectProfile, gridRow, gridColumn, i);
+         }
+         ui_.line(135, 545, 1145, 545, paletteDivider());
+@@ -3861,7 +3887,7 @@ private:
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 183});
+         ui_.panel({125, 90, 1030, 539});
+         ui_.label(clock ? "sys-clk installieren" : "MissionControl installieren", 167, 121, 33, White, 945);
+-        ui_.label(info.asset->fileName, 167, 178, 22, Cyan, 945);
++        ui_.label(info.asset->fileName, 167, 178, 22, Cyan, 945, Graphics::Content::Verbatim);
+         ui_.wrappedLabel("Gleiche Firmware und Atmosphère zuerst mit den offiziellen Release-Hinweisen ab. "
+                          "NEBULØX bestätigt die Kompatibilität deiner Kombination nicht.",
+                          {167, 225, 945, 86}, 21, White);
+@@ -3922,7 +3948,7 @@ private:
+             ui_.panel({left, 206, 485, 329});
+             ui_.centered(link.label, {left + 8, 213, 469, 37}, 21, White);
+             drawSupportQr(link.qr, left + 242, 253);
+-            ui_.centered(link.address, {left + 8, 499, 469, 30}, 16, Cyan);
++            ui_.centered(link.address, {left + 8, 499, 469, 30}, 16, Cyan, Graphics::Content::Verbatim);
+         }
+         if (info.asset) {
+             const auto installStatus = supportInstallationStatus();
+@@ -3977,7 +4003,7 @@ private:
+                 ui_.roundedImage(title->cover, {x + 247, 155, 253, 505}, 11);
+                 ui_.setOpacity(1);
+                 ui_.panel({x + 252, 543, 243, 103});
+-                ui_.centered(title->name, {x + 263, 573, 217, 55}, 18, White);
++                ui_.centered(title->name, {x + 263, 573, 217, 55}, 18, White, Graphics::Content::Verbatim);
+             }
+             constexpr const char* names[]{"Spiel fortsetzen", "Cheats", "Mods", "Speicherdaten",
+                                            "Screenshot", "Controller", "Leistung & Lüfter", "Beenden"};
+@@ -4551,6 +4577,7 @@ private:
+             case Action::ActivateTheme: activateTheme(); break;
+             case Action::CancelTheme: dismissThemePreview(); break;
+             case Action::Preference: editPreference(item.parameter); break;
++            case Action::Language: chooseLanguage(item.parameter); break;
+             case Action::Resume: {
+                 if (!native_home::suspendedTitle()) { notice("Kein pausiertes Spiel."); break; }
+                 launchAfterRecording([this] {
+diff --git a/source/premium_data.cpp b/source/premium_data.cpp
+index a4ba834..b1c93ec 100644
+--- a/source/premium_data.cpp
++++ b/source/premium_data.cpp
+@@ -106,6 +106,9 @@ Preferences loadPreferences() {
+         settings.coverSweep = sweep == 1;
+         settings.shortcutPulse = pulse == 1;
+         settings.effectLevel = std::clamp(level, 0, 2);
++        int savedLanguage = 0;
++        if (fscanf(file.get(), " LANG1 %3d", &savedLanguage) == 1)
++            settings.language = localization::fromPreference(savedLanguage);
+     }
+     return settings;
+ }
+@@ -115,9 +118,10 @@ bool savePreferences(const Preferences& s) {
+     mkdir("sdmc:/config/NEBULOX_HOME_TEST", 0777);
+     FILE* file = fopen(Pending, "w");
+     if (!file) return false;
+-    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\n",
++    const bool wrote = fprintf(file, "NBLX1 %d %d %d %d %d %d %d %d %d %d\n%s\nGLASS2 %d %d %d %d\nLANG1 %d\n",
+         s.theme, s.motion, s.reflections, s.analog, s.customBackground, s.transparency, s.intensity, s.rounding,
+-        s.shadows, s.quickKey, s.backgroundPath.c_str(), s.glassEffects, s.coverSweep, s.shortcutPulse, s.effectLevel) > 0;
++        s.shadows, s.quickKey, s.backgroundPath.c_str(), s.glassEffects, s.coverSweep, s.shortcutPulse, s.effectLevel,
++        static_cast<int>(s.language)) > 0;
+     const bool closed = fclose(file) == 0;
+     if (!wrote || !closed) return false;
+     if (rename(Pending, Settings) == 0) return true;
+diff --git a/source/premium_data.hpp b/source/premium_data.hpp
+index 134d736..1d54ae4 100644
+--- a/source/premium_data.hpp
++++ b/source/premium_data.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "localization.hpp"
++
+ #include <SDL.h>
+ #include <cstdint>
+ #include <string>
+@@ -25,6 +27,7 @@ struct Preferences {
+     bool coverSweep = true;
+     bool shortcutPulse = true;
+     int effectLevel = 1;
++    localization::Language language = localization::Language::German;
+ };
+ 
+ Preferences loadPreferences();

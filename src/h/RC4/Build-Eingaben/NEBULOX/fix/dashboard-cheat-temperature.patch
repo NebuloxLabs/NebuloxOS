@@ -1,0 +1,267 @@
+diff --git a/source/main.cpp b/source/main.cpp
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -148,7 +148,9 @@
+                 Result closeResult = 0;
+                 if (native_home::takeCloseResult(closeResult)) {
+                     native_home::logLifecycle("game-close-result", "rc=0x%08X", closeResult);
+-                    if (R_SUCCEEDED(closeResult)) {
++                    if (pendingCheatInstall_) {
++                        finishCheatInstallClose(closeResult);
++                    } else if (R_SUCCEEDED(closeResult)) {
+                         if (page_ == Page::Cheats && cheatTab_ == 0) chooseCheatTab(0);
+                         notice("Spiel geschlossen.");
+                     } else {
+@@ -178,6 +180,7 @@
+                         parentalPolicy_ = parental_.policy();
+                         shieldAwoke();
+                         memoryTick_.reset();
++                        monitorTemperatureTick_.reset();
+                         if (fanBoost_.active()) stopFanBoost();
+                         native_home::logMemory("wake");
+                         break;
+@@ -423,6 +426,7 @@
+     std::vector<bool> cheatMarked_;
+     std::string cheatWorkflowMessage_;
+     std::optional<unsigned> cheatWorkflowRequest_;
++    std::optional<shared_cheats::Workflow> pendingCheatInstall_;
+     std::size_t cheatPreviewPage_ = 0;
+     std::size_t cheatPreviewEntry_ = 0;
+     std::size_t cheatPreviewCodePage_ = 0;
+@@ -490,7 +494,8 @@
+     std::optional<performance::PendingClockOverride> clockPending_;
+     Uint32 clockPendingTick_ = 0;
+     system_memory::Sample memory_;
+-    std::optional<Uint32> memoryTick_;
++    std::optional<Uint32> memoryTick_, monitorTemperatureTick_;
++    performance::FanTemperatures monitorTemperatures_;
+     std::optional<performance::ClockState> clockResetExpected_;
+     Uint32 clockResetTick_ = 0;
+     u64 clockReferenceTitle_ = 0;
+@@ -2366,8 +2371,7 @@
+             else if (state && state->startupWritable && !reportPending_)
+                 refButton({688, 523, 515, 48}, state->startupEnabled.value_or(false) ? "Beim Start ausschalten" : "Beim Start einschalten",
+                           Action::CheatStartup, 11, 1);
+-            else if (state && liveView && liveView->installReady && state->build == liveView->build &&
+-                     state->source == "Datenbank" && !reportPending_)
++            else if (state && liveView && canInstallCheat(*liveView, *state))
+                 refButton({688, 523, 515, 48}, liveView->installedTxt ? "Atmosphère-TXT ergänzen" : "Atmosphère-TXT erstellen",
+                           Action::CheatInstall, 11, 1);
+             else ui_.wrappedLabel(reportPending_
+@@ -2493,16 +2497,25 @@
+         }
+     }
+
++    bool canPrepareCheatInstall(const shared_cheats::View& view) const {
++        return view.installReady || (view.installCloseProcess && native_home::suspendedTitle() == view.title);
++    }
++
++    bool canInstallCheat(const shared_cheats::View& view, const shared_cheats::Entry& entry) const {
++        return !reportPending_ && !worker_.busy() && canPrepareCheatInstall(view) &&
++            entry.build == view.build && entry.source == "Datenbank" && !entry.liveEnabled;
++    }
++
+     void prepareOnlineCheatInstallation() {
+         if (cheatWorkflowRequest_ || cheatWorkflow_.operation != CheatOp::Online ||
+             !report_.cheatView || report_.cheatView->title != cheatTitle_ ||
+             report_.cheatView->build != cheatWorkflow_.build) return;
+         const auto selected = std::ranges::count(cheatMarked_, true);
+         if (selected == 0) return;
+-        if (!report_.cheatView->installReady || cheatWorkflow_.process) {
+-            cheatWorkflowMessage_ = cheatWorkflow_.process
+-                ? "Spiel beenden und erneut suchen. Alternativ die Auswahl jetzt in der Datenbank speichern."
+-                : "Die Schalterdatei wird von mehreren Build-TXTs geteilt. Die Auswahl kann in der Datenbank gespeichert werden.";
++        const auto& view = *report_.cheatView;
++        if (!canPrepareCheatInstall(view) ||
++            (cheatWorkflow_.process && cheatWorkflow_.process != view.installCloseProcess)) {
++            cheatWorkflowMessage_ = "Build oder Zielordner der Atmosphère-TXT konnte nicht bestätigt werden. Bitte erneut prüfen.";
+             return;
+         }
+         if (selected > 127) {
+@@ -2510,10 +2523,9 @@
+             return;
+         }
+         cheatWorkflow_.operation = CheatOp::Install;
+-        cheatWorkflow_.mergeExisting = report_.cheatView->installedTxt;
+-        cheatWorkflowMessage_ = cheatWorkflow_.mergeExisting
+-            ? "Die vorhandene TXT wird gesichert. Neue Cheats starten ausgeschaltet."
+-            : "Auswahl installieren. Neue Cheats starten ausgeschaltet.";
++        cheatWorkflow_.process = view.installCloseProcess;
++        cheatWorkflow_.mergeExisting = view.installedTxt;
++        describeCheatInstall();
+         row_ = 7;
+         column_ = 3;
+     }
+@@ -2524,14 +2536,14 @@
+         if (!entry) return;
+         const auto& view = *report_.cheatView;
+         if ((op == CheatOp::Startup && !entry->startupWritable) ||
+-            (op == CheatOp::Install && (!view.installReady || entry->liveEnabled.has_value() ||
+-                                       entry->build != view.build || entry->source != "Datenbank"))) return;
++            (op == CheatOp::Install && !canInstallCheat(view, *entry))) return;
+         cheatWorkflowMessage_.clear();
+         cheatMarked_.clear();
+         cheatWorkflow_ = {};
+         cheatWorkflow_.operation = op;
+         cheatWorkflow_.title = cheatTitle_;
+         cheatWorkflow_.build = entry->build;
++        if (op == CheatOp::Install) cheatWorkflow_.process = view.installCloseProcess;
+         cheatWorkflow_.mergeExisting = view.installedTxt;
+         cheatPreviewEntry_ = 0;
+         if (op == CheatOp::Install) {
+@@ -2543,9 +2555,7 @@
+             }
+             cheatPreviewPage_ = cheatPreviewEntry_ / CheatPreviewPageSize;
+             cheatPreviewCodePage_ = 0;
+-            cheatWorkflowMessage_ = view.installedTxt
+-                ? "Die vorhandene TXT wird gesichert. Neue Cheats starten ausgeschaltet."
+-                : "Auswahl installieren. Neue Cheats starten ausgeschaltet.";
++            describeCheatInstall();
+         } else {
+             cheatWorkflow_.candidates.push_back({*entry, false});
+             cheatWorkflow_.enabled = !entry->startupEnabled.value_or(false);
+@@ -2554,8 +2564,33 @@
+         if (op == CheatOp::Install) row_ = static_cast<int>(cheatPreviewEntry_ % CheatPreviewPageSize);
+     }
+
++    void describeCheatInstall() {
++        if (cheatWorkflow_.process)
++            cheatWorkflowMessage_ = "Speichere zuerst deinen Spielstand. Beim Bestätigen wird das pausierte Spiel geschlossen und die TXT installiert.";
++        else
++            cheatWorkflowMessage_ = cheatWorkflow_.mergeExisting
++                ? "Die vorhandene TXT wird gesichert. Neue Cheats starten ausgeschaltet."
++                : "Auswahl installieren. Neue Cheats starten ausgeschaltet.";
++    }
++
++    void finishCheatInstallClose(Result result) {
++        auto request = std::move(*pendingCheatInstall_);
++        pendingCheatInstall_.reset();
++        if (overlay_ != Overlay::CheatWorkflow || page_ != Page::Cheats ||
++            request.title != cheatTitle_ || areaNeedsPin(ProtectedArea::Cheats)) return;
++        if (R_SUCCEEDED(result) && !worker_.busy() && !native_home::suspendedTitle()) {
++            startCheatWorkflow(std::move(request));
++        } else {
++            const auto code = static_cast<unsigned>(result);
++            char detail[20]{};
++            std::snprintf(detail, sizeof(detail), " (0x%08X)", code);
++            cheatWorkflowMessage_ = "Schließen oder Installationsfreigabe fehlgeschlagen." + std::string(detail);
++        }
++    }
++
+     void commitCheatWorkflow() {
+-        if (overlay_ != Overlay::CheatWorkflow || worker_.busy() || cheatWorkflow_.title != cheatTitle_) return;
++        if (overlay_ != Overlay::CheatWorkflow || worker_.busy() || pendingCheatInstall_ ||
++            cheatWorkflow_.title != cheatTitle_) return;
+         auto request = cheatWorkflow_;
+         if (request.operation == CheatOp::Online || request.operation == CheatOp::InspectSd ||
+             request.operation == CheatOp::Install) {
+@@ -2566,6 +2601,20 @@
+         }
+         if (request.candidates.empty()) return;
+         request.confirmed = true;
++        if (request.operation == CheatOp::Install && request.process && native_home::suspendedTitle()) {
++            if (native_home::suspendedTitle() != request.title) {
++                cheatWorkflowMessage_ = "Ein anderes Spiel ist pausiert. Die TXT-Installation wurde gestoppt.";
++                return;
++            }
++            const auto result = native_home::requestCloseGame();
++            if (R_FAILED(result)) {
++                showActionFailure("Spiel schließen", result);
++                return;
++            }
++            pendingCheatInstall_ = std::move(request);
++            controlCount_ = 0;
++            return;
++        }
+         startCheatWorkflow(std::move(request));
+     }
+
+@@ -2581,6 +2630,11 @@
+         ui_.label(heading, 101, 82, 34, White, 1070);
+         if (title) ui_.label(title->name, 101, 130, 22, White, 1074, Graphics::Content::Verbatim);
+         ui_.line(101, 171, 1175, 171, paletteDivider());
++        if (pendingCheatInstall_) {
++            ui_.label("Spiel wird geschlossen …", 101, 204, 22, Muted, 1050);
++            refButton({101, 586, 290, 50}, "TXT-Installation abbrechen", Action::Cancel, 0, 0);
++            return;
++        }
+         if (cheatWorkflowRequest_) {
+             ui_.label(cheatWorkflowWriting_ ? "Wird gespeichert und geprüft …" : "Quellen werden geprüft …",
+                       101, 204, 22, Muted, 1050);
+@@ -2671,8 +2725,11 @@
+                 refButton({815, 544, 360, 36}, "Installation vorbereiten", Action::CheatInstallOnline, 8, 1);
+         }
+         if (selected) {
+-            const auto label = std::to_string(selected) + (op == CheatOp::Install ?
+-                (cheatWorkflow_.mergeExisting ? " an TXT anhängen" : " in neuer TXT installieren") : (op == CheatOp::Online || op == CheatOp::InspectSd ? " in Datenbank speichern" : " speichern"));
++            const auto label = op == CheatOp::Install && cheatWorkflow_.process && native_home::suspendedTitle()
++                ? std::string("Spiel schließen und installieren")
++                : std::to_string(selected) + (op == CheatOp::Install
++                    ? (cheatWorkflow_.mergeExisting ? " an TXT anhängen" : " in neuer TXT installieren")
++                    : " in Datenbank speichern");
+             refButton({815, 586, 360, 50}, label.c_str(), Action::CheatCommit, 7, 3);
+         }
+     }
+@@ -3678,12 +3735,23 @@
+                 mark(symbol, x + 35, y + 25, Cyan);
+                 ui_.label(name, x + 107, y + 5, 18, Muted, 165);
+                 ui_.label(hz(rate), x + 107, y + 31, 26, White, 258);
+-                ui_.label("Einzeltemperatur", x + 474, y + 6, 16, Muted, 225);
+-                ui_.label("Nicht verfügbar", x + 474, y + 31, 18, White, 225);
+                 ui_.line(x + 102, y + 62, 1203, y + 62, {38, 75, 89, 156});
+             };
+             chip(105, 8, "CPU", metrics_.cpu);
+             chip(188, 13, "GPU", metrics_.gpu);
++
++            int sensorY = 108;
++            auto sensor = [&](const char* name, const std::optional<float>& celsius) {
++                if (!celsius) return;
++                ui_.label(name, x + 461, sensorY, 18, Muted, 174);
++                ui_.label(fanTemperature(celsius), x + 638, sensorY, 20, White, 98);
++                sensorY += 45;
++            };
++            sensor("SoC-Temperatur", monitorTemperatures_.socC);
++            sensor("PCB-Temperatur", monitorTemperatures_.boardC);
++            sensor("Gehäusetemperatur", monitorTemperatures_.skinC);
++            if (sensorY == 108)
++                ui_.label("Temperatur nicht verfügbar", x + 461, sensorY, 18, Muted, 275);
+             ui_.label("RAM", x + 14, 271, 18, White, 315);
+             if (memory_.total) {
+                 const auto used = premium::storageSize(memory_.used);
+@@ -4128,6 +4196,11 @@
+         const bool extended = page_ == Page::System;
+         const Uint32 now = SDL_GetTicks();
+         if (extended && systemPane_ == 0) {
++            if (!monitorTemperatureTick_ || now - *monitorTemperatureTick_ >= 5000) {
++                monitorTemperatures_ = performance::readFanTemperatures();
++                monitorTemperatureTick_ = now;
++                addTemperatureSample(monitorTemperatures_.socC, now);
++            }
+             if (!memoryTick_ || now - *memoryTick_ >= 1000) {
+                 const auto next = system_memory::read();
+                 if (R_FAILED(next.result) && (!memoryTick_ || next.result != memory_.result))
+@@ -4137,6 +4210,7 @@
+             }
+         } else {
+             memoryTick_.reset();
++            monitorTemperatureTick_.reset();
+         }
+         if (metricsReady_ && extended == sampledExtended_ && now - metricsTick_ < (extended ? 5000 : 2500)) return;
+         metrics_ = premium::sample(extended);
+@@ -4147,8 +4221,6 @@
+         metricsReady_ = true;
+         sampledExtended_ = extended;
+         metricsTick_ = now;
+-        if (extended && systemPane_ == 0)
+-            addTemperatureSample(performance::readFanTemperatures().socC, now);
+     }
+
+
+@@ -5294,6 +5366,7 @@
+             if (cheatWorkflowWriting_) return;
+             if (cheatWorkflowRequest_) worker_.cancelCheatPreview();
+             cheatWorkflowRequest_.reset();
++            pendingCheatInstall_.reset();
+             cheatWorkflow_ = {};
+             cheatMarked_.clear();
+         }

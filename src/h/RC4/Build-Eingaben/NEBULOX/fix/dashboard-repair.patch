@@ -1,0 +1,324 @@
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -36,7 +36,7 @@
+ enum class Overlay { None, Quick, Exit, Users, Controllers };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+-                    Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, Search, GameSection,
++                    Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers };
+ 
+@@ -748,6 +748,13 @@
+                 }
+                 report_ = std::move(done->report);
+                 reportPending_ = false;
++                if (report_.cheatView) {
++                    const auto& view = *report_.cheatView;
++                    native_home::logLifecycle("cheat-check", "title=%016llX build=%s local=%zu status=%s",
++                                              static_cast<unsigned long long>(view.title),
++                                              view.build.empty() ? "-" : view.build.c_str(), view.entries.size(),
++                                              view.message.c_str());
++                }
+                 if (!report_.cheatNotice.empty()) notice(report_.cheatNotice);
+             }
+         }
+@@ -1060,7 +1067,16 @@
+             return;
+         }
+         cheatReturn_ = page_ == Page::Detail ? Page::Detail : Page::Home;
++        const bool fromGameDetails = page_ == Page::Detail && overlay_ == Overlay::None;
+         cheatGameIndex_ = selected_;
++        if (!fromGameDetails) {
++            const u64 paused = native_home::suspendedTitle();
++            for (int i = 0; paused && i < library_->count(); ++i) {
++                if (library_->idAt(i) != paused) continue;
++                cheatGameIndex_ = i;
++                break;
++            }
++        }
+         cheatTitle_ = library_->idAt(cheatGameIndex_);
+         show(Page::Cheats);
+         cheatTab_ = 0;
+@@ -1078,13 +1094,13 @@
+     }
+ 
+     const shared_cheats::Entry* cheatState(int index) const {
+-        if (cheatTab_ != 0 || !report_.cheatView || report_.cheatView->title != cheatTitle_ ||
++        if ((cheatTab_ != 0 && cheatTab_ != 2) || !report_.cheatView || report_.cheatView->title != cheatTitle_ ||
+             index < 0 || static_cast<size_t>(index) >= report_.cheatView->entries.size()) return nullptr;
+         return &report_.cheatView->entries[index];
+     }
+ 
+     bool canApplyCheat(const shared_cheats::Entry* entry) const {
+-        return entry && entry->liveEnabled.has_value() && report_.cheatView->settingsWritable &&
++        return cheatTab_ == 0 && entry && entry->liveEnabled.has_value() && report_.cheatView->settingsWritable &&
+                !worker_.busy() && !reportPending_;
+     }
+ 
+@@ -1099,7 +1115,7 @@
+ 
+     void chooseCheatTab(int tab) {
+         cheatTab_ = tab;
+-        openManagement(tab == 1 ? Section::Mods : (tab == 0 ? Section::Cheats : Section::Overview));
++        openManagement(tab == 1 ? Section::Mods : (tab == 3 ? Section::Overview : Section::Cheats));
+         cheatPage_ = 0;
+         cheatEntry_ = -1;
+     }
+@@ -1123,50 +1139,66 @@
+         if (title && title->cover) ui_.roundedImage(title->cover, {42, 81, 106, 106}, 12);
+         if (title) {
+             ui_.label(title->name, 170, 99, 26, White, 570);
+-            if (!title->publisher.empty()) ui_.label(title->publisher, 170, 144, 18, Muted, 570);
+-        }
+-        ui_.panel({765, 81, 465, 108});
+-        ui_.label("Cheats aktivieren", 784, 98, 18, White, 246);
+-        ui_.label("Während des Spiels anwenden", 784, 144, 18, White, 246);
++            if (!title->publisher.empty()) ui_.label(title->publisher, 170, 139, 18, Muted, 570);
++        }
++        char tid[24]{};
++        std::snprintf(tid, sizeof(tid), "%016llX", static_cast<unsigned long long>(cheatTitle_));
++        ui_.label(std::string("Title-ID  ") + tid, 170, 169, 16, Muted, 574);
++
++        const bool cheats = cheatTab_ == 0;
++        const bool codes = cheatTab_ == 2;
+         const auto* liveView = report_.cheatView && report_.cheatView->title == cheatTitle_
+             ? &*report_.cheatView : nullptr;
+         const bool verified = liveView && !liveView->build.empty();
+-        ui_.label(verified ? "Build bestätigt" : "Build unbestätigt", 1042, 99, 16, verified ? Cyan : Muted, 170);
+-        ui_.label(verified ? "Wenn Code geladen" : "Lesemodus", 1042, 145, 16, Muted, 170);
+-        char tid[24]{};
+-        std::snprintf(tid, sizeof(tid), "%016llX", static_cast<unsigned long long>(cheatTitle_));
+-        const std::string identity = std::string(tid) + (verified ? "  ·  " + liveView->build : "");
+-        ui_.label(identity, 170, 168, 15, Muted, 574);
+-        ui_.line(784, 134, 1212, 134, {34, 81, 92, 146});
++        if (cheats || codes) {
++            ui_.panel({765, 81, 465, 108});
++            const bool fromLoader = verified && liveView->buildFromLoader;
++            ui_.label(fromLoader ? "Build-ID (Loader)" : "Build-ID", 784, 98, 18, White, 170);
++            ui_.label(verified ? liveView->build : "Unbestätigt", 968, 98, 18, verified && !fromLoader ? Cyan : Muted, 238);
++            ui_.line(784, 134, 1212, 134, paletteDivider());
++            ui_.label("Live-Zugriff", 784, 144, 18, White, 170);
++            const bool live = cheats && liveView && liveView->settingsWritable &&
++                std::ranges::any_of(liveView->entries, [](const auto& entry) { return entry.liveEnabled.has_value(); });
++            ui_.label(reportPending_ ? "Wird geprüft …" : (live ? "Für geladene Cheats" : "Lesemodus"),
++                      968, 144, 18, live ? Cyan : Muted, 238);
++        }
+ 
+         constexpr const char* tabs[]{"Cheats", "Mods", "Codes", "Favoriten"};
+         for (int i = 0; i < 4; ++i)
+             refButton({42 + 165 * i, 205, 152, 48}, tabs[i], Action::CheatTab, 1, i, -1, i, cheatTab_ == i);
+         if (cheatReturn_ == Page::Home && library_->count() > 1)
+-            ui_.label("L / R  Spiel wählen", 773, 222, 17, Muted, 440);
++            ui_.label("L / R  Spiel wählen", 773, 222, 18, Muted, 440);
+         ui_.panel({42, 271, 602, 385});
+         ui_.panel({662, 271, 568, 385});
+-        button({56, 283, 574, 41}, cheatQuery_.empty() ? "Cheats suchen…" : cheatQuery_, Action::Search, 2, 0);
++        if (cheatTab_ == 3) {
++            ui_.label("Favoriten sind in diesem Stand noch nicht verfügbar.", 70, 300, 18, Muted, 545);
++            return;
++        }
++
++        button({56, 283, 574, 41}, cheatQuery_.empty() ? "Einträge suchen …" : cheatQuery_, Action::Search, 2, 0);
+         const auto rows = filteredCheats();
+         const size_t first = cheatPage_ * 7;
+         const size_t end = std::min(rows.size(), first + 7);
+-        if (cheatTab_ >= 2) ui_.label(premium::Unavailable, 70, 350, 22, White, 550);
+-        else if (rows.empty()) ui_.label(reportPending_ ? "Wird gelesen…" :
+-            (cheatQuery_.empty() ? report_.message : "Keine Treffer"), 70, 350, 18, Muted, 550);
++        if (rows.empty()) {
++            const auto empty = reportPending_ ? "Wird gelesen …" : !cheatQuery_.empty() ? "Keine Treffer"
++                : !cheats && !codes ? report_.message : "Keine lokalen Einträge für diesen Titel.";
++            ui_.wrappedLabel(empty, {70, 350, 550, 100}, 18, Muted);
++        }
+         for (size_t i = first; i < end; ++i) {
+             const int index = rows[i];
+             const int row = 3 + static_cast<int>(i - first);
+             const SDL_Rect box{55, 332 + (row - 3) * 39, 576, 36};
+             const bool active = focus(row, 0) || cheatEntry_ == index;
+             ui_.panel(box, active);
+-            if (cheatTab_ == 0) {
++            if (cheats) {
+                 const int top = box.y + 10;
+                 ui_.roundedRect({71, top, 16, 16}, active ? Cyan : InactiveIcon, 4);
+                 ui_.roundedRect({72, top + 1, 14, 14}, {11, 23, 40, 255}, 3);
+                 if (const auto* state = cheatState(index); state && state->liveEnabled.value_or(false))
+                     ui_.roundedRect({75, top + 4, 8, 8}, Cyan, 2);
+             }
+-            ui_.label(report_.entries[index].title, box.x + 47, box.y + 3, 18, White, box.w - 58);
++            const int inset = cheats ? 47 : 15;
++            ui_.label(report_.entries[index].title, box.x + inset, box.y + 3, 18, White, box.w - inset - 11);
+             add(box, Action::CheatEntry, row, 0, index);
+         }
+         if (cheatPage_) button({56, 612, 156, 36}, "Vorherige", Action::Scroll, 10, 0, -1);
+@@ -1174,19 +1206,39 @@
+         const bool valid = cheatEntry_ >= 0 && cheatEntry_ < static_cast<int>(report_.entries.size());
+         if (valid) ui_.wrappedTitle(report_.entries[cheatEntry_].title, {688, 292, 515, 75});
+         else ui_.label("Eintrag auswählen", 688, 298, 26, White, 512);
+-        ui_.label("Beschreibung: nicht hinterlegt", 688, 379, 18, White, 512);
+-        if (valid) ui_.label(report_.entries[cheatEntry_].detail, 688, 418, 18, Cyan, 510);
+         const auto* state = cheatState(cheatEntry_);
+-        const char* liveStatus = state && state->liveEnabled ? (*state->liveEnabled ? "Live · EIN" : "Live · AUS")
+-            : verified ? "Live · Code nicht eindeutig geladen" : "Live · Build-ID unbestätigt";
+-        const char* savedStatus = state && state->savedEnabled
+-            ? (*state->savedEnabled ? "Gespeichert · EIN" : "Gespeichert · AUS") : "Gespeichert · kein Eintrag";
+-        ui_.label(liveStatus, 688, 455, 16, Muted, 515);
+-        ui_.label(savedStatus, 688, 484, 16, Muted, 515);
+-        if (canApplyCheat(state))
+-            refButton({688, 518, 515, 51}, *state->liveEnabled ? "Cheat ausschalten" : "Cheat einschalten", Action::ApplyCheat, 11, 1);
+-        else ui_.label(reportPending_ ? "Cheat-Zustand wird geprüft …" : report_.message, 688, 533, 16, Muted, 510);
+-        refButton({688, 579, 515, 51}, "Als Favorit speichern", Action::Unsupported, 12, 1);
++        if (cheats) {
++            if (valid) ui_.label(report_.entries[cheatEntry_].detail, 688, 373, 18, Cyan, 510);
++            if (state) {
++                const char* liveStatus = state->liveEnabled ? (*state->liveEnabled ? "Live · EIN" : "Live · AUS")
++                    : verified && liveView->process ? "Live · Code nicht eindeutig geladen" : "Live · Lesemodus";
++                const char* savedStatus = state->savedEnabled
++                    ? (*state->savedEnabled ? "Gespeichert · EIN" : "Gespeichert · AUS") : "Gespeichert · kein Eintrag";
++                ui_.label(liveStatus, 688, 414, 18, Muted, 510);
++                ui_.label(savedStatus, 688, 444, 18, Muted, 510);
++            }
++            if (canApplyCheat(state))
++                refButton({688, 523, 515, 48}, *state->liveEnabled ? "Cheat ausschalten" : "Cheat einschalten", Action::ApplyCheat, 11, 1);
++            else ui_.wrappedLabel(reportPending_ ? "Cheat-Status wird geprüft …" : report_.message,
++                                  {688, 475, 515, 93}, 18, Muted);
++        } else if (codes && state) {
++            ui_.label("Profil  " + state->build, 688, 372, 18, Cyan, 515);
++            std::string_view code(state->code);
++            int y = 407;
++            for (; !code.empty() && y < 545; y += 22) {
++                const auto lineEnd = code.find('\n');
++                ui_.label(std::string(code.substr(0, lineEnd)), 688, y, 16, White, 515);
++                code.remove_prefix(lineEnd == std::string_view::npos ? code.size() : lineEnd + 1);
++            }
++            if (!code.empty()) ui_.label("…", 688, 547, 16, Muted, 515);
++        } else if (valid) {
++            ui_.wrappedLabel(report_.entries[cheatEntry_].detail, {688, 382, 515, 144}, 18, Muted);
++        } else if (codes) {
++            ui_.wrappedLabel(reportPending_ ? "Lokale Profile werden gelesen …" : report_.message,
++                             {688, 475, 515, 93}, 18, Muted);
++        }
++        if (!reportPending_)
++            refButton({688, 584, 515, 46}, "Erneut prüfen", Action::RefreshCheats, 12, 1);
+     }
+ 
+     void cheatSearch() {
+@@ -1615,6 +1667,7 @@
+             tile({x + 410, 245, 390, 56}, "Quick-Menu-Taste", preferences_.quickKey ? "ZL + ZR" : "+", Action::Preference, 1, 2, 11);
+             infoLine("Controllerstatus", padIsConnected(&pad_) ? "Verbunden" : "Nicht verbunden", x, 321, 798);
+             infoLine("Empfindlichkeit / Vibration", premium::Unavailable, x, 381, 798);
++            refButton({x, 458, 392, 54}, "Controller verwalten", Action::PairController, 2, 1, 1);
+         } else if (settingsPane_ == 3) networkRows(x, 246);
+         else if (settingsPane_ == 4) {
+             infoLine("Version", "0.1.12", x, 246, 798);
+@@ -1693,6 +1746,11 @@
+     void pairController(bool systemMenu) {
+         HidLaControllerSupportArg args{};
+         hidLaCreateControllerSupportArg(&args);
++        if (!systemMenu) {
++            // The pairing applet supports tinting the player-box outlines.
++            args.hdr.enable_identification_color = 1;
++            for (auto& color : args.identification_color) color = {Cyan.r, Cyan.g, Cyan.b, 255};
++        }
+         native_home::logLifecycle("controller-pair-begin", "system-menu=%u", static_cast<unsigned>(systemMenu));
+         const Result rc = hidLaShowControllerSupportForSystem(nullptr, &args, systemMenu);
+         native_home::logLifecycle("controller-pair-result", "rc=0x%08X", rc);
+@@ -1881,11 +1939,12 @@
+ 
+     void controllerDialog() {
+         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 170});
+-        ui_.panel({138, 87, 1004, 550});
+-        mark(1, 172, 121, Cyan);
+-        ui_.label("Controller", 220, 111, 36, White, 846);
+-        ui_.label("Verbundene Eingabegeräte", 221, 155, 18, Muted, 820);
+-        ui_.line(171, 199, 1109, 199, paletteDivider());
++        ui_.panel({108, 72, 1064, 568});
++        ui_.panel({138, 101, 56, 54}, false, true);
++        mark(1, 156, 118, Cyan);
++        ui_.label("Controller", 211, 94, 34, White, 665);
++        ui_.label("Verbundene Eingabegeräte", 212, 137, 18, Muted, 661);
++        ui_.line(138, 180, 1140, 180, paletteDivider());
+ 
+         int connected = 0;
+         for (int i = 0; i < 9; ++i) {
+@@ -1915,29 +1974,37 @@
+             if (!readState || readState(id, &state, 1) == 0 || !(state.attributes & HidNpadAttribute_IsConnected))
+                 continue;
+ 
+-            const SDL_Rect card{171 + connected % 3 * 315, 219 + connected / 3 * 94, 302, 80};
++            const SDL_Rect card{138 + connected % 3 * 338, 204 + connected / 3 * 86, 326, 72};
+             ++connected;
+             ui_.panel(card);
+-            mark(1, card.x + 14, card.y + 23, Cyan);
+-            ui_.label(type, card.x + 54, card.y + 11, 18, White, 233);
++            mark(1, card.x + 17, card.y + 25, Cyan);
++            ui_.label(type, card.x + 52, card.y + 10, 18, White, card.w - 66);
+             const std::string slot = i == 0 ? "Handheld" : "Spieler " + std::to_string(i);
+-            ui_.label(slot, card.x + 54, card.y + 46, 17, Muted, 123);
++            ui_.label(slot, card.x + 52, card.y + 41, 16, Muted, 120);
+             HidPowerInfo power{};
+             hidGetNpadPowerInfoSingle(id, &power);
+             if (power.is_powered || power.is_charging) {
++                if (power.is_charging) ui_.label("Lädt", card.x + 206, card.y + 41, 16, Muted, 39);
+                 const auto level = std::min(power.battery_level, 4u);
+                 for (unsigned bar = 0; bar < 4; ++bar)
+-                    ui_.roundedRect({card.x + 213 + static_cast<int>(bar) * 15, card.y + 52, 10, 8},
++                    ui_.roundedRect({card.x + 249 + static_cast<int>(bar) * 15, card.y + 47, 10, 8},
+                                     bar < level ? Cyan : paletteDivider());
+             }
+         }
+-        if (!connected)
+-            ui_.label("Keine Eingabegeräte in dieser HOME-Sitzung erkannt.", 171, 274, 23, Muted, 938);
+-
+-        ui_.line(171, 512, 1109, 512, paletteDivider());
+-        refButton({171, 540, 332, 58}, "Koppeln / Reihenfolge", Action::GripOrder, 0, 0, 1);
+-        refButton({518, 540, 370, 58}, "Nintendo-Controlleroptionen", Action::SystemControllers, 0, 1);
+-        refButton({903, 540, 206, 58}, "Zurück", Action::Cancel, 0, 2);
++
++        const auto count = std::to_string(connected) + (connected == 1 ? " Gerät erkannt" : " Geräte erkannt");
++        ui_.centered(count, {894, 108, 246, 36}, 16, connected ? Cyan : Muted);
++        if (!connected) {
++            ui_.panel({138, 234, 1002, 137});
++            ui_.centered("Keine Eingabegeräte in dieser HOME-Sitzung erkannt.", {158, 264, 962, 45}, 22, Muted);
++        }
++
++        ui_.line(138, 468, 1140, 468, paletteDivider());
++        ui_.label("Für Kopplung und weitere Optionen öffnet sich das Nintendo-Systemfenster.",
++                  138, 485, 18, Muted, 1002);
++        refButton({138, 530, 320, 58}, "Koppeln / Reihenfolge", Action::GripOrder, 0, 0, 1);
++        refButton({474, 530, 410, 58}, "Nintendo-Controlleroptionen", Action::SystemControllers, 0, 1, 4);
++        refButton({900, 530, 240, 58}, "Zurück", Action::Cancel, 0, 2);
+     }
+ 
+     void modal() {
+@@ -1965,8 +2032,8 @@
+             constexpr const char* names[]{"Spiel fortsetzen", "Cheats", "Mods", "Speicherdaten",
+                                            "Screenshot", "Controller", "Leistung & Lüfter", "Beenden"};
+             constexpr Action actions[]{Action::Resume, Action::Cheats, Action::GameSection, Action::GameSection,
+-                                         Action::Gallery, Action::System, Action::System, Action::Quit};
+-            constexpr int params[]{0, 0, static_cast<int>(Section::Mods), static_cast<int>(Section::Saves), 0, 5, 1, 0};
++                                         Action::Gallery, Action::PairController, Action::System, Action::Quit};
++            constexpr int params[]{0, 0, static_cast<int>(Section::Mods), static_cast<int>(Section::Saves), 0, 0, 1, 0};
+             constexpr int icons[]{14, 9, 4, 6, 7, 1, 13, 5};
+             for (int i = 0; i < 8; ++i) {
+                 const SDL_Rect box{x + 13, 155 + i * 63, 227, 57};
+@@ -2189,6 +2256,7 @@
+             case Action::CheatTab: chooseCheatTab(item.parameter); break;
+             case Action::CheatEntry: cheatEntry_ = item.parameter; break;
+             case Action::ApplyCheat: applySelectedCheat(); break;
++            case Action::RefreshCheats: chooseCheatTab(cheatTab_); break;
+             case Action::Search: cheatSearch(); break;
+             case Action::GameSection:
+                 if (library_->count()) { show(Page::Detail); openManagement(static_cast<Section>(item.parameter)); }
+@@ -2253,7 +2321,10 @@
+             case Action::Restart: requestPower(native_home::PowerAction::Restart, "Neustart"); break;
+             case Action::Shutdown: requestPower(native_home::PowerAction::Shutdown, "Ausschalten"); break;
+             case Action::Hekate: openHekateTool(); break;
+-            case Action::PairController: showGlassDialog(Overlay::Controllers); break;
++            case Action::PairController:
++                if (overlay_ == Overlay::Quick) closeOverlay();
++                showGlassDialog(Overlay::Controllers);
++                break;
+             case Action::GripOrder: pairController(false); break;
+             case Action::SystemControllers: pairController(true); break;
+             case Action::SelectProfile: launchProfile(item.parameter); break;

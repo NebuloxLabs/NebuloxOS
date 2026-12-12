@@ -1,0 +1,575 @@
+diff --git a/source/main.cpp b/source/main.cpp
+index be754fb..c58a7f0 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -46,15 +46,17 @@ constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h};
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+-enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power };
+-enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield };
++enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage };
++enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, ClockPinSettings, HomebrewPinSettings, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval };
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
+                     Files, Gallery, TitleGallery, Video, SystemAlbum, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
+                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
+-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll };
++                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ClockPinConfigure, HomebrewPinConfigure, PinChange, PinRemove, RemoveContentSelect, RemoveGameSelect, RemoveConfirm, SaveSelect, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldRun, ShieldBackup, ShieldRestore, ShieldGate, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
++                    StorageOpen, StorageFilter, StorageSort, StorageScope, StorageSearch, StorageRefresh,
++                    StorageSelect, StoragePage, StorageRemove, StorageConfirm };
+ 
+ struct Control {
+     SDL_Rect box{};
+@@ -274,6 +276,21 @@ private:
+     bool titleAlbum_ = false;
+     std::vector<premium::File> titlePictures_;
+     std::vector<Texture> titleThumbnails_;
++    std::optional<storage_center::Snapshot> storageSnapshot_;
++    std::optional<storage_center::Request> storageRemoval_;
++    std::optional<unsigned> storageRequest_;
++    std::optional<size_t> storageSelection_;
++    storage_center::Totals storageSelectedTotals_;
++    std::vector<size_t> storageRows_;
++    storage_center::Filter storageFilter_ = storage_center::Filter::All;
++    storage_center::Sort storageSort_ = storage_center::Sort::Largest;
++    Texture storageCover_{nullptr, SDL_DestroyTexture};
++    std::string storageQuery_;
++    size_t storagePage_ = 0;
++    size_t storageScope_ = 0;
++    bool storageRefreshPending_ = false;
++    bool storageRemovalBusy_ = false;
++    bool storageLibraryDirty_ = false;
+     bool reportPending_ = false;
+     std::array<Control, 48> controls_{};
+     size_t controlCount_ = 0;
+@@ -1392,7 +1409,12 @@ private:
+     }
+ 
+     void pollManagement() {
++        pumpStorage();
+         if (auto done = worker_.poll()) {
++            if (storageRequest_ == done->request) {
++                completeStorage(*done);
++                return;
++            }
+             if (done->modReply) {
+                 if (overlay_ == Overlay::ModManager && modRequest_ == done->request)
+                     completeModTask(std::move(*done->modReply));
+@@ -2940,6 +2962,298 @@ private:
+                   static_cast<int>(support_links::Topic::Fan));
+     }
+ 
++
++    static constexpr size_t StoragePageSize = 6;
++
++    void storageBrowse() {
++        storageRows_ = storageSnapshot_ ? storage_center::browse(*storageSnapshot_, storageFilter_, storageSort_,
++            storageScope_ == 1 ? NcmStorageId_SdCard : storageScope_ == 2 ? NcmStorageId_BuiltInUser : 0, storageQuery_)
++            : std::vector<size_t>{};
++        storagePage_ = 0;
++        storageSelection_.reset();
++        storageCover_.reset();
++    }
++
++    void storageRefresh() {
++        if (page_ != Page::Storage || storageRemovalBusy_) return;
++        storageRefreshPending_ = true;
++        storageCover_.reset();
++    }
++
++    void pumpStorage() {
++        if (page_ == Page::Storage && storageRefreshPending_ && !storageRequest_ && !worker_.busy()) {
++            storageRequest_ = ++reportRequest_;
++            worker_.start(Section::Storage, 0, {}, *storageRequest_);
++        }
++    }
++
++    void storageSearch() {
++        SwkbdConfig keyboard{};
++        if (R_FAILED(swkbdCreate(&keyboard, 0))) { notice("Tastatur nicht verfügbar."); return; }
++        swkbdConfigMakePresetDefault(&keyboard);
++        swkbdConfigSetGuideText(&keyboard, ui_.localized("Name oder Title-ID suchen").c_str());
++        swkbdConfigSetInitialText(&keyboard, storageQuery_.c_str());
++        char query[96]{};
++        const Result result = swkbdShow(&keyboard, query, sizeof(query));
++        swkbdClose(&keyboard);
++        if (R_SUCCEEDED(result)) { storageQuery_ = query; storageBrowse(); }
++    }
++
++    const storage_center::Item* storageSelected() const {
++        return storageSnapshot_ && storageSelection_ && *storageSelection_ < storageSnapshot_->items.size()
++            ? &storageSnapshot_->items[*storageSelection_] : nullptr;
++    }
++
++    const char* storageFallback(const storage_center::Item& item) const {
++        switch (item.selection.type) {
++            case NcmContentMetaType_AddOnContent: return "Unbekannter DLC";
++            case NcmContentMetaType_Patch: return "Unbekanntes Update";
++            case NcmContentMetaType_Application: return "Unbekannte Anwendung";
++            default: return storage_center::typeName(item.selection.type);
++        }
++    }
++
++    void selectStorage(int index) {
++        if (!storageSnapshot_ || index < 0 || static_cast<size_t>(index) >= storageRows_.size()) return;
++        storageSelection_ = storageRows_[index];
++        const auto owner = storageSelected()->selection.owner;
++        storageSelectedTotals_ = owner ? storage_center::summarize(storageSnapshot_->items, owner) :
++            storage_center::Totals{};
++        storageCover_.reset();
++        const auto& art = storageSnapshot_->artwork;
++        const auto found = std::ranges::find(art, owner, &storage_center::Artwork::owner);
++        if (found != art.end()) {
++            auto* image = SDL_RWFromConstMem(found->jpeg.data(), static_cast<int>(found->jpeg.size()));
++            if (image) storageCover_.reset(IMG_LoadTexture_RW(renderer_, image, 1));
++        }
++    }
++
++    const char* storageType(const storage_center::Item& item) const {
++        if (item.demo && item.selection.type == NcmContentMetaType_Application) return "Demo";
++        return storage_center::typeName(item.selection.type);
++    }
++
++    std::string storageItemSize(const storage_center::Item& item) const {
++        if (!item.measured) return ui_.localized("Nicht verfügbar");
++        return (item.status == storage_center::Status::Unverified ? "≥ " : "") +
++            premium::storageSize(item.bytes);
++    }
++
++    void storageCapacity(const storage_center::Volume& volume, int x, int width) {
++        ui_.panel({x, 76, width, 90});
++        ui_.label(storage_center::volumeName(volume.id), x + 14, 83, 19, White, width - 28);
++        if (!volume.total) {
++            ui_.label("Kapazität nicht verfügbar", x + 14, 117, 17, Muted, width - 28);
++            return;
++        }
++        const auto used = volume.total - volume.free;
++        const auto percent = static_cast<unsigned>(100.0 * used / volume.total);
++        ui_.label(premium::storageSize(used) + " / " + premium::storageSize(volume.total) +
++                   " · " + std::to_string(percent) + "%", x + 14, 110, 17, White, width - 28);
++        ui_.label(ui_.localized("Frei") + " " + premium::storageSize(volume.free), x + 14, 134, 17, Muted, width - 28);
++    }
++
++    void storageView() {
++        using namespace storage_center;
++        constexpr const char* filters[]{"Alle Inhalte", "Spiele", "Updates", "DLCs", "Anwendungen", "Nicht zugeordnete Inhalte"};
++        constexpr const char* sorting[]{"Größte zuerst", "Kleinste zuerst", "Name A–Z", "Name Z–A",
++                                        "Basisspiel-Größe", "Update-Größe", "DLC-Größe"};
++        constexpr const char* scopes[]{"Alle Speicherorte", "microSD", "Interner Speicher"};
++        viewTitle("Speicherverwaltung");
++        const Volume sd{NcmStorageId_SdCard}, internal{NcmStorageId_BuiltInUser};
++        storageCapacity(storageSnapshot_ ? storageSnapshot_->volumes[0] : sd, 42, 316);
++        storageCapacity(storageSnapshot_ ? storageSnapshot_->volumes[1] : internal, 366, 329);
++        ui_.panel({703, 76, 525, 90});
++        ui_.label("Erfasste Anwendersoftware", 717, 83, 19, White, 497);
++        if (storageSnapshot_) {
++            const auto& t = storageSnapshot_->totals;
++            auto total = std::to_string(t.titles) + " " + ui_.localized("Titel") + " · " + premium::storageSize(t.all);
++            if (t.shared) total += " · " + ui_.localized("Geteilt") + " " + premium::storageSize(t.shared);
++            ui_.label(total,
++                      717, 110, 17, White, 497);
++            ui_.label(ui_.localized("Basis") + " " + premium::storageSize(t.base) + "  ·  " +
++                      ui_.localized("Updates") + " " + premium::storageSize(t.update) + "  ·  DLC " +
++                      premium::storageSize(t.dlc), 717, 134, 16, Muted, 497);
++        }
++
++        constexpr int widths[]{165, 118, 126, 104, 163, 299};
++        int fx = 42;
++        for (int i = 0; i < 6; ++i) {
++            refButton({fx, 176, widths[i], 37}, filters[i], Action::StorageFilter, 0, i,
++                      -1, i, static_cast<int>(storageFilter_) == i);
++            fx += widths[i] + 7;
++        }
++        refButton({fx, 176, 1228 - fx, 37}, "Aktualisieren", Action::StorageRefresh, 0, 6);
++        refButton({42, 220, 253, 39}, sorting[static_cast<size_t>(storageSort_)], Action::StorageSort, 1, 0);
++        refButton({303, 220, 255, 39}, scopes[storageScope_], Action::StorageScope, 1, 1);
++        const char* queryLabel = storageQuery_.empty() ? "Name oder Title-ID suchen" : storageQuery_.c_str();
++        refButton({566, 220, 662, 39}, queryLabel, Action::StorageSearch, 1, 2);
++
++        ui_.panel({42, 268, 705, 381});
++        ui_.panel({755, 268, 473, 381});
++        if (storageRefreshPending_) {
++            ui_.label("Installierte Inhalte werden geprüft …", 57, 285, 18, Muted, 675);
++            return;
++        }
++        if (!storageSnapshot_) return;
++        if (!storageSnapshot_->complete) {
++            char error[16]{};
++            std::snprintf(error, sizeof(error), "0x%08X", storageSnapshot_->error);
++            ui_.label(ui_.localized("Inventar unvollständig") + " · " + error, 57, 285, 17, Muted, 675);
++        }
++        if (storageRows_.empty()) {
++            ui_.label("Keine passenden Inhalte", 57, 320, 19, Muted, 675);
++            return;
++        }
++        const size_t first = storagePage_ * StoragePageSize;
++        const size_t end = std::min(first + StoragePageSize, storageRows_.size());
++        for (size_t i = first; i < end; ++i) {
++            const auto index = storageRows_[i];
++            const auto& item = storageSnapshot_->items[index];
++            const auto& key = item.selection;
++            const int row = static_cast<int>(i - first) + 2;
++            const int y = 311 + (row - 2) * 45;
++            const bool selected = storageSelection_ == index;
++            const bool active = focus(row, 0);
++            ui_.panel({54, y, 681, 42}, active, selected);
++            ui_.label(item.name.empty() ? ui_.localized(storageFallback(item)) : item.name,
++                      65, y + 2, 17, active || selected ? Cyan : White, 455, Graphics::Content::Verbatim);
++            const auto info = ui_.localized(storageType(item)) + " · " + hexId(key.id) + " · " +
++                              ui_.localized(volumeName(key.storage));
++            ui_.label(info, 65, y + 22, 13, Muted, 475);
++            ui_.label(storageItemSize(item), 555, y + 10, 17, White, 160);
++            add({54, y, 681, 42}, Action::StorageSelect, row, 0, static_cast<int>(i));
++        }
++        if (first) refButton({54, 594, 153, 39}, "Vorherige", Action::StoragePage, 8, 0, -1, -1);
++        if (end < storageRows_.size())
++            refButton({215, 594, 153, 39}, "Nächste", Action::StoragePage, 8, 1, -1, 1);
++        ui_.label(std::to_string(first + 1) + "–" + std::to_string(end) + " / " + std::to_string(storageRows_.size()),
++                  388, 603, 17, Muted, 320);
++
++        const auto* item = storageSelected();
++        if (!item) { ui_.label("Inhalt auswählen", 770, 285, 23, White, 440); return; }
++        const auto& key = item->selection;
++        if (storageCover_) ui_.texture(storageCover_.get(), {770, 285, 74, 74});
++        else {
++            ui_.panel({770, 285, 74, 74});
++            mark(6, 797, 312, Cyan);
++        }
++        const auto name = item->name.empty() ? ui_.localized(storageFallback(*item)) : item->name;
++        ui_.wrappedLabel(name, {855, 284, 350, 49}, 20, White, Graphics::Content::Verbatim);
++        ui_.label(ui_.localized(storageType(*item)) + " · " + ui_.localized(stateName(item->status)),
++                  855, 335, 16, Muted, 350);
++        ui_.label("Title-ID " + hexId(key.id), 770, 367, 16, White, 440);
++        auto owner = ui_.localized("Zugehöriges Spiel") + " · ";
++        if (!key.owner) owner += ui_.localized("Unbekannt");
++        else {
++            owner += hexId(key.owner);
++            if (!item->ownerInstalled) owner += " · " + ui_.localized("Basis fehlt");
++        }
++        ui_.label(owner, 770, 391, 16, Muted, 440);
++        std::string version = ui_.localized("Inhaltsversion") + " " + std::to_string(key.version);
++        if (!item->displayVersion.empty()) version += " · " + ui_.localized("Software") + " " + item->displayVersion;
++        ui_.label(version, 770, 415, 16, Muted, 440);
++        ui_.label(ui_.localized(volumeName(key.storage)) + " · " + storageItemSize(*item), 770, 439, 18, Cyan, 440);
++        if (key.owner) {
++            const auto& stats = storageSelectedTotals_;
++            ui_.label(ui_.localized("Basis") + " " + premium::storageSize(stats.base) + " · " +
++                      ui_.localized("Updates") + " " + premium::storageSize(stats.update), 770, 469, 16, Muted, 440);
++            ui_.label("DLC " + premium::storageSize(stats.dlc) + " (" + std::to_string(stats.addons) +
++                      ") · " + ui_.localized("Gesamt") + " " + premium::storageSize(stats.all), 770, 492, 16, Muted, 440);
++        }
++        if (item->canRemove && !worker_.busy()) {
++            refButton({770, 534, 439, 42}, "Deinstallieren", Action::StorageRemove, 6, 1, -1, 0);
++            if (item->ownerInstalled && storageSnapshot_->complete)
++                refButton({770, 584, 439, 42}, "Gesamte Software deinstallieren", Action::StorageRemove, 7, 1, -1, 1);
++        } else if (!item->canRemove) {
++            ui_.wrappedLabel("Für diesen Eintrag ist keine sichere Deinstallation verfügbar.",
++                             {770, 534, 439, 75}, 16, Muted);
++        }
++    }
++
++    void prepareStorageRemoval(bool whole) {
++        const auto* item = storageSelected();
++        if (page_ != Page::Storage || overlay_ != Overlay::None || worker_.busy() || storageRefreshPending_ ||
++            !item || !item->canRemove) return;
++        storage_center::Request request;
++        request.whole = whole;
++        if (whole) {
++            if (!item->ownerInstalled || !storageSnapshot_->complete) return;
++            for (const auto& piece : storageSnapshot_->items) {
++                if (piece.selection.owner != item->selection.owner) continue;
++                if (!piece.canRemove) { notice("Die Software enthält nicht eindeutig entfernbare Bestandteile."); return; }
++                request.selection.push_back(piece.selection);
++            }
++        } else request.selection.push_back(item->selection);
++        storageRemoval_ = std::move(request);
++        showGlassDialog(Overlay::StorageRemoval);
++    }
++
++    void storageRemovalDialog() {
++        ui_.rect({0, 0, Width, Height}, {0, 5, 12, 205});
++        ui_.panel({236, 155, 808, 414});
++        if (!storageRemoval_) return;
++        const auto* item = storageSelected();
++        if (!item) return;
++        const auto& key = item->selection;
++        ui_.label(storageRemovalBusy_ ? "Deinstallation läuft …" :
++            storageRemoval_->whole ? "Gesamte Software deinstallieren?" : "Diesen Inhalt deinstallieren?",
++            268, 183, 30, White, 744);
++        ui_.label(item->name.empty() ? ui_.localized(storageFallback(*item)) : item->name,
++                  268, 247, 24, White, 744, Graphics::Content::Verbatim);
++        ui_.label(storage_center::hexId(storageRemoval_->whole ? key.owner : key.id) + " · " +
++                  (storageRemoval_->whole ? std::to_string(storageRemoval_->selection.size()) + " " + ui_.localized("Bestandteile")
++                    : ui_.localized(storage_center::volumeName(key.storage)) + " · " + storageItemSize(*item)),
++                  268, 286, 19, Muted, 744);
++        if (storageRemoval_->whole) {
++            const auto& stats = storageSelectedTotals_;
++            ui_.label(ui_.localized("Basis") + " " + premium::storageSize(stats.base) + " · " +
++                      ui_.localized("Updates") + " " + premium::storageSize(stats.update) + " · DLC " +
++                      premium::storageSize(stats.dlc) + " · " + ui_.localized("Gesamt") + " " + premium::storageSize(stats.all),
++                      268, 324, 18, Muted, 744);
++        }
++        ui_.label("Freigegeben wird nur exklusiv belegter Speicher.", 268, 373, 17, Muted, 744);
++        ui_.label("Spielstände bleiben erhalten.", 268, 412, 21, White, 744);
++        if (storageRemovalBusy_) return;
++        refButton({268, 483, 348, 52}, "Abbrechen", Action::Cancel, 0, 0);
++        refButton({644, 483, 368, 52}, "Deinstallieren", Action::StorageConfirm, 0, 1);
++    }
++
++    void confirmStorageRemoval() {
++        if (overlay_ != Overlay::StorageRemoval || !storageRemoval_ || worker_.busy() || storageRemovalBusy_) return;
++        if (native_home::suspendedTitle()) {
++            closeOverlay();
++            notice("Beende zuerst das laufende Spiel.");
++            return;
++        }
++        storageRemovalBusy_ = true;
++        storageRequest_ = ++reportRequest_;
++        worker_.start(Section::Storage, 0, {}, *storageRequest_, {}, {}, {}, {}, {}, storageRemoval_);
++    }
++
++    void completeStorage(management::Worker::Completion& done) {
++        storageRequest_.reset();
++        if (storageRemovalBusy_) {
++            storageRemovalBusy_ = false;
++            if (overlay_ == Overlay::StorageRemoval) closeOverlay();
++            if (done.removal) {
++                char suffix[18]{};
++                if (R_FAILED(done.removal->result))
++                    std::snprintf(suffix, sizeof(suffix), " (0x%08X)", done.removal->result);
++                notice(ui_.localized(done.removal->message) + suffix);
++                if (done.removal->changed) storageLibraryDirty_ = true;
++            }
++            storageRefreshPending_ = true;
++            return;
++        }
++        storageRefreshPending_ = false;
++        if (done.report.storage) {
++            storageSnapshot_ = std::move(done.report.storage);
++            storageBrowse();
++        } else if (!done.report.message.empty()) notice(done.report.message);
++    }
++
++
+     void systemView() {
+         constexpr const char* panes[]{"Systemüberwachung", "Overclock / Performance", "Lüftersteuerung", "Speicherverwaltung",
+             "Controller Center", "Akku-Informationen", "Homebrew", "Systeminformationen"};
+@@ -2998,7 +3312,8 @@ private:
+             infoLine("Belegt", metrics_.sdTotal ? premium::storageSize(used) : premium::Unavailable, x, 233, 747);
+             infoLine("Frei", metrics_.sdTotal ? premium::storageSize(metrics_.sdFree) : premium::Unavailable, x, 296, 747);
+             track({x, 370, 747, 12}, metrics_.sdTotal ? std::optional<float>(static_cast<float>(used) / metrics_.sdTotal) : std::nullopt);
+-            refButton({x, 430, 249, 55}, "Dateimanager", Action::Files, 1, 1, 6);
++            refButton({x, 430, 339, 55}, "Alle Inhalte", Action::StorageOpen, 1, 1, 6);
++            refButton({x + 360, 430, 249, 55}, "Dateimanager", Action::Files, 1, 2, 6);
+         } else if (systemPane_ == HomebrewToolsPane) {
+             homebrewProtectionView(x);
+         } else if (systemPane_ == 5) {
+@@ -3558,7 +3873,7 @@ private:
+     }
+ 
+     bool glassDialogOpen() const {
+-        return overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
++        return overlay_ == Overlay::StorageRemoval || overlay_ == Overlay::Users || overlay_ == Overlay::Controllers ||
+                overlay_ == Overlay::ClockOverride || overlay_ == Overlay::ClockReset ||
+                pinSettingsOpen() || overlay_ == Overlay::GameUpdateRequired ||
+                overlay_ == Overlay::WifiProfiles || overlay_ == Overlay::NetworkShield || overlay_ == Overlay::RemoveGameContent || overlay_ == Overlay::SaveTools ||
+@@ -4018,6 +4333,7 @@ private:
+         if (overlay_ == Overlay::WifiProfiles) { wifiProfilesDialog(); return; }
+         if (overlay_ == Overlay::NetworkShield) { shieldDialog(); return; }
+         if (overlay_ == Overlay::RemoveGameContent) { removalDialog(); return; }
++        if (overlay_ == Overlay::StorageRemoval) { storageRemovalDialog(); return; }
+         if (overlay_ == Overlay::SaveTools) { saveToolsDialog(); return; }
+         if (overlay_ == Overlay::SupportLinks) { supportLinksDialog(); return; }
+         if (overlay_ == Overlay::SupportInstallConfirm) { supportInstallConfirmDialog(); return; }
+@@ -4175,6 +4491,7 @@ private:
+             case Page::Home: home(); break;
+             case Page::Detail: detail(); break;
+             case Page::System: systemView(); break;
++            case Page::Storage: storageView(); break;
+             case Page::Design: settingsView(); break;
+             case Page::Apps: appView(); break;
+             case Page::AppInfo: appInfo(); break;
+@@ -4362,6 +4679,15 @@ private:
+     }
+ 
+     void setPage(Page page) {
++        if (page_ == Page::Storage && storageRemovalBusy_) return;
++        if (page == Page::Home && storageLibraryDirty_) {
++            auto refreshed = std::make_unique<Library>(renderer_);
++            if (R_SUCCEEDED(refreshed->error())) {
++                library_ = std::move(refreshed);
++                selected_ = std::clamp(selected_, 0, std::max(0, library_->count() - 1));
++                storageLibraryDirty_ = false;
++            }
++        }
+         controlCount_ = 0;
+         restoredCheatFocus_.reset();
+         if (page != Page::Files) choosingBackground_ = false;
+@@ -4405,6 +4731,10 @@ private:
+     }
+ 
+     void closeOverlay() {
++        if (overlay_ == Overlay::StorageRemoval) {
++            if (storageRemovalBusy_) return;
++            storageRemoval_.reset();
++        }
+         if (overlay_ == Overlay::NetworkShield && shieldAction_ == network_shield::Action::Test) shieldWorker_.cancel();
+         if (overlay_ == Overlay::ModManager) {
+             if (modBusyWriting_) return;
+@@ -4732,6 +5062,24 @@ private:
+             case Action::RemoveContentSelect: selectRemoval(item.parameter); break;
+             case Action::RemoveGameSelect: selectRemoval(-1); break;
+             case Action::RemoveConfirm: confirmRemoval(); break;
++            case Action::StorageOpen: show(Page::Storage); storageRefresh(); break;
++            case Action::StorageFilter: storageFilter_ = static_cast<storage_center::Filter>(item.parameter); storageBrowse(); break;
++            case Action::StorageSort:
++                storageSort_ = static_cast<storage_center::Sort>((static_cast<int>(storageSort_) + 1) % 7);
++                storageBrowse();
++                break;
++            case Action::StorageScope: storageScope_ = (storageScope_ + 1) % 3; storageBrowse(); break;
++            case Action::StorageSearch: storageSearch(); break;
++            case Action::StorageRefresh: storageRefresh(); break;
++            case Action::StorageSelect: selectStorage(item.parameter); break;
++            case Action::StoragePage:
++                if (item.parameter < 0 && storagePage_) --storagePage_;
++                else if (item.parameter > 0 && (storagePage_ + 1) * StoragePageSize < storageRows_.size()) ++storagePage_;
++                row_ = 2;
++                column_ = 0;
++                break;
++            case Action::StorageRemove: prepareStorageRemoval(item.parameter != 0); break;
++            case Action::StorageConfirm: confirmStorageRemoval(); break;
+             case Action::SupportHelp: openSupportLinks(item.parameter); break;
+             case Action::SupportDownload: startSupportDownload(false); break;
+             case Action::SupportInstallPreview: openSupportInstallPreview(); break;
+diff --git a/source/management.cpp b/source/management.cpp
+index 24fc649..3db2a28 100644
+--- a/source/management.cpp
++++ b/source/management.cpp
+@@ -133,6 +133,7 @@ const char* title(Section section) {
+         case Section::Saves: return "Speicherdaten";
+         case Section::Contents: return "Deinstallieren";
+         case Section::Mods: return "Mods";
++        case Section::Storage: return "Speicherverwaltung";
+     }
+     return "";
+ }
+@@ -144,7 +145,8 @@ const char* unavailable(Section section) {
+         case Section::Saves: return "Sicherung auf microSD";
+         case Section::Contents: return "Installierte Inhalte";
+         case Section::Mods: return "LayeredFS · ExeFS · IPS";
+-        case Section::Overview: return "";
++        case Section::Overview:
++        case Section::Storage: return "";
+     }
+     return "";
+ }
+diff --git a/source/management.hpp b/source/management.hpp
+index e3ed912..a1bdd50 100644
+--- a/source/management.hpp
++++ b/source/management.hpp
+@@ -3,6 +3,7 @@
+ #include "game_data.hpp"
+ #include "mod_manager.hpp"
+ #include "shared_cheats.hpp"
++#include "storage_center.hpp"
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -13,7 +14,7 @@
+ 
+ namespace management {
+ inline constexpr std::size_t MaxInstalledContents = 2048;
+-enum class Section { Overview, Cheats, Updates, Saves, Contents, Mods };
++enum class Section { Overview, Cheats, Updates, Saves, Contents, Mods, Storage };
+ 
+ struct InstalledContent {
+     std::uint64_t id;
+@@ -63,6 +64,7 @@ struct Report {
+     std::optional<shared_cheats::View> cheatView;
+     std::string cheatNotice;
+     std::optional<StartStatus> startStatus;
++    std::optional<storage_center::Snapshot> storage;
+ };
+ 
+ const char* title(Section section);
+@@ -74,5 +76,6 @@ Report contents(std::uint64_t application);
+ Report overview(std::uint64_t application);
+ bool removable(const InstalledContent& content);
+ RemovalResult removeInstalledContent(const RemovalRequest& request);
++RemovalResult removeStorageContents(const storage_center::Request& request);
+ Report mods(std::uint64_t application, std::string_view sdRoot = "sdmc:");
+ } // namespace management
+diff --git a/source/management_worker.cpp b/source/management_worker.cpp
+index f14f2fc..e33d5c4 100644
+--- a/source/management_worker.cpp
++++ b/source/management_worker.cpp
+@@ -16,7 +16,7 @@ void Worker::join() {
+ void Worker::start(Section section, std::uint64_t application, std::string installedVersion, unsigned request,
+                    std::optional<shared_cheats::Change> change, std::optional<RemovalRequest> removal,
+                    std::optional<DataRequest> data, std::optional<shared_cheats::Workflow> workflow,
+-                   std::optional<mod_manager::Request> mod) {
++                   std::optional<mod_manager::Request> mod, std::optional<storage_center::Request> storage) {
+     if (active_) return;
+     active_ = true;
+     done_.store(false, std::memory_order_relaxed);
+@@ -28,6 +28,7 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     data_ = std::move(data);
+     workflow_ = std::move(workflow);
+     mod_ = std::move(mod);
++    storage_ = std::move(storage);
+     if (mod_) modProgress_.resetFor(*mod_);
+     cancelPreview_.store(false, std::memory_order_relaxed);
+     result_ = {request, {}};
+@@ -43,7 +44,7 @@ void Worker::start(Section section, std::uint64_t application, std::string insta
+     }
+     char message[96]{};
+     std::snprintf(message, sizeof(message), "Lesedienst konnte nicht gestartet werden (0x%08X)", rc);
+-    if (removal_) result_.removal = RemovalResult{"Deinstallation konnte nicht gestartet werden", rc};
++    if (removal_ || storage_) result_.removal = RemovalResult{"Deinstallation konnte nicht gestartet werden", rc};
+     else if (data_) result_.dataNotice = message;
+     else if (workflow_) result_.cheatWorkflow = shared_cheats::WorkflowResult{{}, message};
+     else if (mod_) result_.modReply = mod_manager::Reply{{},{},message,false};
+@@ -65,6 +66,11 @@ void Worker::run(void* context) {
+         worker.done_.store(true, std::memory_order_release);
+         return;
+     }
++    if (worker.storage_) {
++        worker.result_.removal = removeStorageContents(*worker.storage_);
++        worker.done_.store(true, std::memory_order_release);
++        return;
++    }
+     if (worker.removal_) {
+         worker.result_.removal = removeInstalledContent(*worker.removal_);
+         worker.done_.store(true, std::memory_order_release);
+@@ -84,6 +90,7 @@ void Worker::run(void* context) {
+         case Section::Contents: worker.result_.report = contents(worker.application_); break;
+         case Section::Mods: worker.result_.report = mods(worker.application_); break;
+         case Section::Overview: worker.result_.report = overview(worker.application_); break;
++        case Section::Storage: worker.result_.report.storage = storage_center::scan(); break;
+     }
+     worker.done_.store(true, std::memory_order_release);
+ }
+diff --git a/source/management_worker.hpp b/source/management_worker.hpp
+index 9c476d0..022d128 100644
+--- a/source/management_worker.hpp
++++ b/source/management_worker.hpp
+@@ -29,7 +29,7 @@ public:
+                std::optional<shared_cheats::Change> change = {},
+                std::optional<RemovalRequest> removal = {}, std::optional<DataRequest> data = {},
+                std::optional<shared_cheats::Workflow> workflow = {},
+-               std::optional<mod_manager::Request> mod = {});
++               std::optional<mod_manager::Request> mod = {}, std::optional<storage_center::Request> storage = {});
+     void cancelCheatPreview() { cancelPreview_.store(true, std::memory_order_relaxed); }
+     std::optional<Completion> poll();
+ 
+@@ -46,6 +46,7 @@ private:
+     std::optional<DataRequest> data_;
+     std::optional<shared_cheats::Workflow> workflow_;
+     std::optional<mod_manager::Request> mod_;
++    std::optional<storage_center::Request> storage_;
+     mod_manager::Progress modProgress_;
+     std::atomic_bool cancelPreview_{false};
+     Completion result_;

@@ -1,0 +1,975 @@
+--- a/source/flow_motion.hpp
++++ b/source/flow_motion.hpp
+@@ -29,6 +29,11 @@
+ 
+ using Quad = std::array<Point, 4>;
+ 
++struct Camera {
++    float centerX = CenterX, centerY = CenterY, floorY = FloorY, lens = FocalLength;
++    float spread = 146, gap = 84, depth = 158, angle = .79f, zoom = 1, rise = 0;
++};
++
+ class CasePose {
+ public:
+     explicit CasePose(float offset, float lift = 0, float dock = 0, float slide = 0)
+@@ -41,9 +46,23 @@
+         cosine_ = std::cos(angle);
+     }
+ 
++    CasePose(const Camera& camera, float offset, float lift = 0, float dock = 0, float slide = 0)
++        : x_(std::lerp(camera.centerX - CenterX + offset * camera.spread + camera.gap * std::tanh(2.2f * offset),
++                       -412.0f, dock) + slide),
++          depth_(camera.depth * std::abs(offset) * (1.0f - lift)),
++          centerY_(std::lerp(camera.centerY - camera.rise * (1 - std::exp(-std::abs(offset))), CenterY - 16, dock)),
++          zoom_(std::lerp(camera.zoom, 1.0f, dock) + 0.28f * lift + 0.13f * dock),
++          focalLength_(std::lerp(camera.lens, FocalLength, dock)), floorY_(camera.floorY) {
++        const float angle = -camera.angle * std::tanh(2.0f * offset) * (1.0f - lift);
++        sine_ = std::sin(angle);
++        cosine_ = std::cos(angle);
++    }
++
++    float floor() const { return floorY_; }
++
+     Point project(float x, float y, float z) const {
+         const float depth = depth_ - x * sine_ + z * cosine_;
+-        const float scale = zoom_ * FocalLength / (FocalLength + depth);
++        const float scale = zoom_ * focalLength_ / (focalLength_ + depth);
+         return {CenterX + x_ + (x * cosine_ + z * sine_) * scale,
+                 centerY_ + (y + depth_ * 0.035f) * scale};
+     }
+@@ -62,6 +81,8 @@
+     float zoom_;
+     float sine_;
+     float cosine_;
++    float focalLength_ = FocalLength;
++    float floorY_ = FloorY;
+ };
+ 
+ inline bool contains(const Quad& quad, Point point) {
+--- a/source/polish_motion.hpp
++++ b/source/polish_motion.hpp
+@@ -30,9 +30,10 @@
+ 
+ class SelectionLights {
+ public:
+-    void update(std::uint64_t title, bool focused, float seconds, bool sweepOn, bool pulseOn) {
++    void update(std::uint64_t title, bool focused, float seconds, bool sweepOn, bool pulseOn,
++                float sweepSeconds = 0.78f) {
+         const bool changed = title && previous_ && title != previous_;
+-        sweep = sweep_.update(seconds, 0.78f, changed || !focused_, sweepOn && focused && title && previous_);
++        sweep = sweep_.update(seconds, sweepSeconds, changed || !focused_, sweepOn && focused && title && previous_);
+         pulse = pulse_.update(seconds, 0.64f, changed, pulseOn && title);
+         previous_ = title;
+         focused_ = focused;
+--- a/source/coverflow.hpp
++++ b/source/coverflow.hpp
+@@ -4,6 +4,7 @@
+ #include "polish_motion.hpp"
+ #include "detail_motion.hpp"
+ #include "library.hpp"
++#include "theme_model.hpp"
+ 
+ #include <array>
+ 
+@@ -21,6 +22,9 @@
+ public:
+     explicit Coverflow(SDL_Renderer* renderer);
+ 
++    void setTheme(const themes::Spec& value) { theme_ = &value; }
++    SDL_Rect stage() const;
++    bool reduced() const { return budget_.reduced(); }
+     void setStyle(bool reflections, int rounding, int shadows, int pace);
+     void update(Library& library, int selected, float seconds);
+     void background(const Title* selected, float seconds);
+@@ -39,6 +43,8 @@
+     cover::Outline artOutline_{};
+     cover::Outline shell_{};
+ 
++    const themes::Spec* theme_ = &themes::Catalog.front();
++    flow::CasePose pose(float offset, float lift = 0, float dock = 0, float slide = 0) const;
+     void updateShape();
+     std::array<float, 3> ambient_{24, 102, 137};
+ 
+--- a/source/coverflow.cpp
++++ b/source/coverflow.cpp
+@@ -62,7 +62,8 @@
+     SDL_RenderGeometry(renderer, nullptr, vertices.data(), vertices.size(), indices.data(), indices.size());
+ }
+ 
+-void shell(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::Outline& outline, float opacity) {
++void shell(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::Outline& outline, float opacity,
++           const themes::Palette* palette) {
+     constexpr size_t perimeter = std::tuple_size_v<cover::Outline>;
+     std::array<flow::Point, perimeter> near{}, far{};
+     for (size_t i = 0; i < perimeter; ++i) {
+@@ -80,6 +81,11 @@
+         const int v = 4 * faces;
+         const auto light = [&](size_t k, bool edge) {
+             const float height = (outline[k].y + HalfHeight) / (2 * HalfHeight);
++            if (palette) {
++                const auto top = edge ? palette->metal : palette->smoke;
++                const float f = 1 - height * .74f;
++                return rgba({glass::byte(top.r * f), glass::byte(top.g * f), glass::byte(top.b * f), 255}, opacity);
++            }
+             return rgba({glass::byte(std::lerp(edge ? 55 : 29, 7, height)),
+                          glass::byte(std::lerp(edge ? 81 : 49, 16, height)),
+                          glass::byte(std::lerp(edge ? 105 : 70, 29, height)), 255}, opacity);
+@@ -109,8 +115,8 @@
+         auto topTint = tint;
+         auto bottomTint = tint;
+         if (surface == Surface::Floor) {
+-            top.y = flow::FloorY + (bottom.y - top.y) * 0.24f;
+-            bottom.y = flow::FloorY + 4;
++            top.y = pose.floor() + (bottom.y - top.y) * 0.24f;
++            bottom.y = pose.floor() + 4;
+             topTint.a = 0;
+             bottomTint = rgba(tint, 0.25f);
+         } else if (surface == Surface::Glaze) {
+@@ -128,7 +134,7 @@
+ }
+ 
+ void sweepCover(SDL_Renderer* renderer, const flow::CasePose& pose, const cover::Outline& outline,
+-                polish::Light light, float opacity) {
++                polish::Light light, float opacity, const themes::Palette* palette) {
+     constexpr size_t capacity = cover::Polygon{}.points.size();
+     std::array<SDL_Vertex, 3 * capacity> vertices{};
+     std::array<int, 9 * (capacity - 2)> indices{};
+@@ -143,7 +149,9 @@
+             const auto p = polygon.points[i];
+             const float t = (cover::diagonal(p) - edges[band]) / (edges[band + 1] - edges[band]);
+             const auto a = glass::byte(116 * light.opacity * opacity * std::lerp(alpha[band], alpha[band + 1], t));
+-            vertices[vertexCount + i] = vertex(pose.project(p.x, p.y, Front), {221, 249, 255, a});
++            auto hue = palette ? uiColor(band == 0 ? palette->secondary : palette->shimmer) : SDL_Color{221, 249, 255, 255};
++            hue.a = a;
++            vertices[vertexCount + i] = vertex(pose.project(p.x, p.y, Front), hue);
+         }
+         for (int i = 1; i + 1 < polygon.count; ++i) {
+             indices[indexCount++] = vertexCount;
+@@ -173,9 +181,19 @@
+     shell_ = cover::outline(HalfWidth, HalfHeight, 0, rounding_);
+ }
+ 
++SDL_Rect Coverflow::stage() const {
++    const auto box = theme_->layout.stage;
++    return {box.x, box.y, box.w, box.h};
++}
++
++flow::CasePose Coverflow::pose(float offset, float lift, float dock, float slide) const {
++    if (theme_->original()) return flow::CasePose(offset, lift, dock, slide);
++    return flow::CasePose(theme_->layout.camera, offset, lift, dock, slide);
++}
++
+ void Coverflow::update(Library& library, int selected, float seconds) {
+     budget_.observe(seconds);
+-    position_ = flow::advance(position_, selected, seconds * pace_);
++    position_ = flow::advance(position_, selected, seconds * pace_ * theme_->layout.pace);
+     const int center = static_cast<int>(std::lround(position_));
+     library.updateVisible(center, selected);
+ }
+@@ -205,6 +223,15 @@
+     const float blend = -std::expm1(-5.5f * std::clamp(seconds, 0.0f, 0.1f));
+     for (size_t channel = 0; channel < ambient_.size(); ++channel)
+         ambient_[channel] += (target[channel] - ambient_[channel]) * blend;
++    if (!theme_->original()) {
++        const auto& camera = theme_->layout.camera;
++        const auto tint = uiColor(theme_->palette.secondary);
++        shade(camera.centerX, camera.centerY, 545, 350,
++              {glass::byte(.63f * tint.r + .37f * ambient_[0]), glass::byte(.63f * tint.g + .37f * ambient_[1]),
++               glass::byte(.63f * tint.b + .37f * ambient_[2]), 43});
++        if (!budget_.reduced()) shade(camera.centerX, camera.floorY, 465, 75, rgba(tint, .16f));
++        return;
++    }
+     shade(640, 308, 645, 410, {static_cast<Uint8>(ambient_[0]), static_cast<Uint8>(ambient_[1]),
+                                static_cast<Uint8>(ambient_[2]), 36});
+     shade(640, flow::FloorY, 620, 96, {24, 63, 85, 28});
+@@ -212,42 +239,48 @@
+ 
+ void Coverflow::drawCase(const flow::CasePose& pose, SDL_Texture* cover, float front,
+                          float opacity, bool focused, float floor, polish::Light sweep, float strength) const {
++    const auto* palette = theme_->original() ? nullptr : &theme_->palette;
++    const auto tone = [&](glass::Color themed, SDL_Color original) {
++        if (!palette) return original;
++        return SDL_Color{themed.r, themed.g, themed.b, original.a};
++    };
++    const auto& colors = theme_->palette;
+     const auto outer = pose.face(-HalfWidth, -HalfHeight, HalfWidth, HalfHeight, Front);
+     const auto bottom = pose.project(0, HalfHeight, Front);
+     shade(bottom.x, bottom.y + 15, (outer[2].x - outer[3].x) * 0.75f, 34,
+           rgba({1, 4, 12, 157}, opacity * shadows_));
+     if (cover && reflections_ && floor > 0 && !budget_.reduced() && front > 0.10f)
+-        artwork(renderer_, pose, cover, rgba({159, 193, 216, 97}, opacity * front * floor), artSlices_[1], Surface::Floor);
++        artwork(renderer_, pose, cover, rgba(tone(colors.shine, {159, 193, 216, 97}), opacity * front * floor), artSlices_[1], Surface::Floor);
+     if (focused)
+-        shade(bottom.x, bottom.y - 48, 177, 143, rgba({40, 163, 202, 65}, front * opacity));
+-
+-    shell(renderer_, pose, shell_, opacity);
+-    const auto rim = focused ? Cyan : SDL_Color{89, 116, 146, 201};
++        shade(bottom.x, bottom.y - 48, 177, 143, rgba(tone(colors.secondary, {40, 163, 202, 65}), front * opacity));
++
++    shell(renderer_, pose, shell_, opacity, palette);
++    const auto rim = focused ? Cyan : tone(colors.icon, {89, 116, 146, 201});
+     plate(renderer_, pose, HalfWidth, HalfHeight, rounding_,
+-          rgba(rim, opacity * (focused ? 0.63f : 0.45f)), rgba({23, 40, 57, 255}, opacity));
++          rgba(rim, opacity * (focused ? 0.63f : 0.45f)), rgba(tone(colors.metal, {23, 40, 57, 255}), opacity));
+     plate(renderer_, pose, HalfWidth - 1, HalfHeight - 1, std::max(0, rounding_ - 1),
+-          rgba({18, 37, 54, 255}, opacity), rgba({3, 14, 24, 255}, opacity));
++          rgba(tone(colors.metal, {18, 37, 54, 255}), opacity), rgba(tone(colors.smoke, {3, 14, 24, 255}), opacity));
+ 
+     const auto light = static_cast<Uint8>(151 + front * 104);
+     if (cover) {
+         artwork(renderer_, pose, cover, rgba({light, light, light, 255}, opacity),
+                 artSlices_[budget_.reduced()], Surface::Art);
+         if (reflections_ && front > 0.45f && (!budget_.reduced() || focused)) {
+-            artwork(renderer_, pose, nullptr, rgba({223, 242, 255, 36}, opacity * front),
++            artwork(renderer_, pose, nullptr, rgba(tone(colors.shine, {223, 242, 255, 36}), opacity * front),
+                     artSlices_[1], Surface::Glaze);
+         }
+         if (sweep.opacity > 0)
+-            sweepCover(renderer_, pose, artOutline_, sweep, opacity * strength);
++            sweepCover(renderer_, pose, artOutline_, sweep, opacity * strength * theme_->layout.shimmerStrength, palette);
+     } else {
+-        artwork(renderer_, pose, nullptr, rgba({20, 39, 60, 255}, opacity),
++        artwork(renderer_, pose, nullptr, rgba(tone(colors.metal, {20, 39, 60, 255}), opacity),
+                 artSlices_[1], Surface::Art);
+         const flow::Quad diamond{pose.project(0, -46, Front), pose.project(31, -15, Front),
+                                  pose.project(0, 16, Front), pose.project(-31, -15, Front)};
+-        fill(renderer_, diamond, rgba({72, 115, 143, 255}, opacity), rgba({11, 70, 103, 255}, opacity));
+-    }
+-
+-    fill(renderer_, pose.face(-115, 107, 115, 109, Front), rgba({108, 146, 177, 103}, opacity),
+-         rgba({69, 102, 132, 69}, opacity));
++        fill(renderer_, diamond, rgba(tone(colors.icon, {72, 115, 143, 255}), opacity), rgba(tone(colors.secondary, {11, 70, 103, 255}), opacity));
++    }
++
++    fill(renderer_, pose.face(-115, 107, 115, 109, Front), rgba(tone(colors.icon, {108, 146, 177, 103}), opacity),
++         rgba(tone(colors.metal, {69, 102, 132, 69}), opacity));
+     fill(renderer_, pose.face(-34, 126, 34, 129, Front), rgba(rim, opacity * (0.35f + front * 0.65f)),
+          rgba(rim, opacity * (0.35f + front * 0.65f)));
+ }
+@@ -255,19 +288,19 @@
+ CoverHits Coverflow::draw(const Library& library, bool focused, int selected, polish::Light sweep, float strength) const {
+     const float range = budget_.reduced() ? flow::ReducedRange : flow::FullRange;
+     CoverHits hits;
+-    const SDL_Rect stage{52, 174, 1176, 368};
+-    SDL_RenderSetClipRect(renderer_, &stage);
++    const auto frame = stage();
++    SDL_RenderSetClipRect(renderer_, &frame);
+     const auto center = static_cast<int>(std::lround(position_));
+     // Farther cases draw first so the centered case occludes overlapping neighbors.
+     flow::forVisible(position_, library.count(), range, [&](int index, float offset) {
+         const auto* title = library.cached(index);
+-        const flow::CasePose pose(offset);
++        const auto casePose = pose(offset);
+         const float opacity = std::clamp((range - std::abs(offset)) / 0.46f, 0.0f, 1.0f);
+         const float front = 0.28f + 0.72f * std::exp(-1.7f * std::abs(offset));
+-        drawCase(pose, title ? title->cover : nullptr, front, opacity, focused && index == center,
++        drawCase(casePose, title ? title->cover : nullptr, front, opacity, focused && index == center,
+                  1.0f, index == selected ? sweep : polish::Light{}, strength);
+         if (opacity > 0.32f)
+-            hits.items[hits.count++] = {index, pose.face(-HalfWidth, -HalfHeight, HalfWidth, HalfHeight, Front)};
++            hits.items[hits.count++] = {index, casePose.face(-HalfWidth, -HalfHeight, HalfWidth, HalfHeight, Front)};
+     });
+     SDL_RenderSetClipRect(renderer_, nullptr);
+     return hits;
+@@ -276,15 +309,15 @@
+ void Coverflow::drawDetail(const Library& library, int selected, const flow::DetailPose& detail) const {
+     const float range = budget_.reduced() ? flow::ReducedRange : flow::FullRange;
+     if (detail.remainingCases > 0) {
+-        const SDL_Rect stage{52, 174, 1176, 368};
+-        SDL_RenderSetClipRect(renderer_, &stage);
++        const auto frame = stage();
++        SDL_RenderSetClipRect(renderer_, &frame);
+         flow::forVisible(position_, library.count(), range, [&](int index, float offset) {
+             if (index == selected) return;
+             const auto* title = library.cached(index);
+             const float slide = (index < selected ? -155 : 155) * (1.0f - detail.remainingCases);
+             const float opacity = std::clamp((range - std::abs(offset)) / 0.46f, 0.0f, 1.0f);
+             const float focus = 0.28f + 0.72f * std::exp(-1.7f * std::abs(offset));
+-            drawCase(flow::CasePose(offset, 0, 0, slide), title ? title->cover : nullptr,
++            drawCase(pose(offset, 0, 0, slide), title ? title->cover : nullptr,
+                      focus, opacity * detail.remainingCases, false, detail.remainingCases);
+         });
+         SDL_RenderSetClipRect(renderer_, nullptr);
+@@ -293,6 +326,6 @@
+     const auto* title = library.cached(selected);
+     const float offset = selected - position_;
+     const float focus = 0.28f + 0.72f * std::exp(-1.7f * std::abs(offset));
+-    drawCase(flow::CasePose(offset, detail.lift, detail.dock), title ? title->cover : nullptr,
++    drawCase(pose(offset, detail.lift, detail.dock), title ? title->cover : nullptr,
+              std::lerp(focus, 1.0f, detail.lift), 1, true, detail.remainingCases);
+ }
+--- a/source/graphics.hpp
++++ b/source/graphics.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "glass_style.hpp"
+ #include "polish_motion.hpp"
++#include "theme_model.hpp"
+ 
+ #include <SDL.h>
+ #include <SDL_ttf.h>
+@@ -14,9 +15,12 @@
+ inline constexpr int Height = 720;
+ constexpr SDL_Color uiColor(glass::Color c) { return {c.r, c.g, c.b, c.a}; }
+ inline SDL_Color Cyan = uiColor(glass::Accent);
+-inline constexpr SDL_Color White = uiColor(glass::Text);
+-inline constexpr SDL_Color Muted = uiColor(glass::Muted);
+-inline constexpr SDL_Color InactiveIcon = uiColor(glass::InactiveIcon);
++inline SDL_Color White = uiColor(glass::Text);
++inline SDL_Color Muted = uiColor(glass::Muted);
++inline SDL_Color InactiveIcon = uiColor(glass::InactiveIcon);
++
++// Software-only blur preparation is also used by the theme loader worker.
++SDL_Surface* makeGlassBackdrop(SDL_Surface* source);
+ 
+ class Graphics {
+ public:
+@@ -30,6 +34,8 @@
+     void begin();
+     void end();
+     void setOpacity(float value);
++    bool setTheme(const themes::Spec& theme);
++    void useThemeBackdrop(float seconds, SDL_Texture* backdrop, SDL_Rect viewport);
+     void setGlassScene(float seconds, std::string_view image, SDL_Rect viewport);
+     void setGlass(int value, bool effects) { glass_ = value; glassEffects_ = effects; }
+     void rect(SDL_Rect box, SDL_Color color);
+@@ -66,6 +72,9 @@
+     std::array<int, 6> sizes_{16, 18, 22, 26, 34, 46};
+     std::array<TTF_Font*, 6> fonts_{};
+     std::array<SDL_Texture*, 4> panels_{};
++    std::array<SDL_Texture*, 4> themePanels_{};
++    const themes::Palette* palette_ = nullptr;
++    SDL_Texture* themeBackdrop_ = nullptr;
+     glass::FocusMotion focus_;
+     SDL_Texture* backdrop_ = nullptr;
+     std::string backdropPath_;
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -9,14 +9,24 @@
+ #include <SDL_image.h>
+ 
+ namespace {
+-SDL_Texture* makePanelSkin(SDL_Renderer* renderer, bool focus, bool polished, bool header = false) {
++SDL_Texture* makePanelSkin(SDL_Renderer* renderer, bool focus, bool polished, bool header = false,
++                           const themes::Palette* palette = nullptr) {
+     auto* surface = SDL_CreateRGBSurfaceWithFormat(0, glass::SkinWidth, glass::SkinHeight, 32,
+                                                    SDL_PIXELFORMAT_RGBA32);
+     if (!surface) return nullptr;
+     for (int y = 0; y < glass::SkinHeight; ++y) {
+         auto* pixels = reinterpret_cast<Uint32*>(static_cast<Uint8*>(surface->pixels) + y * surface->pitch);
+         for (int x = 0; x < glass::SkinWidth; ++x) {
+-            const auto c = glass::sample(x, y, focus, polished, header);
++            auto c = glass::sample(x, y, focus, polished, header);
++            if (palette) {
++                const auto& target = focus ? palette->accent : palette->metal;
++                const float weight = c.b / (focus ? 217.0f : 114.0f);
++                const auto channel = [&](Uint8 dark, Uint8 light) {
++                    return glass::byte(dark * .2f + light * weight);
++                };
++                c = {channel(palette->smoke.r, target.r), channel(palette->smoke.g, target.g),
++                     channel(palette->smoke.b, target.b), c.a};
++            }
+             pixels[x] = SDL_MapRGBA(surface->format, c.r, c.g, c.b, c.a);
+         }
+     }
+@@ -73,19 +83,28 @@
+             }
+ }
+ 
+-SDL_Texture* loadBackdrop(SDL_Renderer* renderer, const char* path) {
++} // namespace
++
++SDL_Surface* makeGlassBackdrop(SDL_Surface* source) {
+     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)>;
+-    Surface source(IMG_Load(path), SDL_FreeSurface);
+     if (!source) return nullptr;
+     Surface small(SDL_CreateRGBSurfaceWithFormat(0, BlurW, BlurH, 32, SDL_PIXELFORMAT_RGBA32), SDL_FreeSurface);
+     if (!small) return nullptr;
+-    SDL_SetSurfaceBlendMode(source.get(), SDL_BLENDMODE_NONE);
+-    if (SDL_BlitScaled(source.get(), nullptr, small.get(), nullptr) != 0) return nullptr;
+-    source.reset();
++    SDL_SetSurfaceBlendMode(source, SDL_BLENDMODE_NONE);
++    if (SDL_BlitScaled(source, nullptr, small.get(), nullptr) != 0) return nullptr;
+     std::vector<Uint8> intermediate(BlurW * BlurH * 4);
+     auto* pixels = static_cast<Uint8*>(small->pixels);
+     blurPass(pixels, small->pitch, intermediate.data(), BlurW * 4, true);
+     blurPass(intermediate.data(), BlurW * 4, pixels, small->pitch, false);
++    return small.release();
++}
++
++namespace {
++SDL_Texture* loadBackdrop(SDL_Renderer* renderer, const char* path) {
++    using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)>;
++    Surface source(IMG_Load(path), SDL_FreeSurface);
++    Surface small(makeGlassBackdrop(source.get()), SDL_FreeSurface);
++    if (!small) return nullptr;
+     auto* result = SDL_CreateTextureFromSurface(renderer, small.get());
+     if (result) SDL_SetTextureBlendMode(result, SDL_BLENDMODE_BLEND);
+     return result;
+@@ -119,17 +138,20 @@
+     SDL_RenderGeometry(renderer, image, vertices.data(), vertices.size(), indices.data(), indices.size());
+ }
+ 
+-void drawReflection(SDL_Renderer* renderer, SDL_Rect box, float amount, Uint8 opacity) {
++void drawReflection(SDL_Renderer* renderer, SDL_Rect box, float amount, Uint8 opacity, SDL_Color hue) {
+     const int width = std::min(108, box.w - 2 * glass::Radius - 8);
+     if (width < 12 || amount < 0.1f) return;
+     const float x = box.x + glass::Radius + 4 + amount * std::min(17, box.w - width - 2 * glass::Radius - 8);
+     const float y = box.y + 1;
+     const Uint8 glow = glass::byte(52 * amount * opacity / 255);
++    auto clear = hue;
++    clear.a = 0;
++    hue.a = glow;
+     const SDL_Vertex shine[]{
+-        {{x, y}, {149, 234, 255, 0}, {}},
+-        {{x + width / 2.0f, y}, {149, 234, 255, glow}, {}},
+-        {{x + width, y}, {149, 234, 255, 0}, {}},
+-        {{x + width / 2.0f, y + 5}, {149, 234, 255, 0}, {}}
++        {{x, y}, clear, {}},
++        {{x + width / 2.0f, y}, hue, {}},
++        {{x + width, y}, clear, {}},
++        {{x + width / 2.0f, y + 5}, clear, {}}
+     };
+     constexpr int indices[]{0, 1, 3, 1, 2, 3};
+     SDL_RenderGeometry(renderer, nullptr, shine, 4, indices, 6);
+@@ -151,6 +173,7 @@
+     SDL_DestroyTexture(backdrop_);
+     SDL_DestroyTexture(wrappedTexture_);
+     for (auto* skin : panels_) SDL_DestroyTexture(skin);
++    for (auto* skin : themePanels_) SDL_DestroyTexture(skin);
+     for (auto& item : textCache_) SDL_DestroyTexture(item.texture);
+     for (auto* font : fonts_) {
+         if (font) TTF_CloseFont(font);
+@@ -191,14 +214,44 @@
+     drawRounded(renderer_, nullptr, box, radius, color);
+ }
+ 
++bool Graphics::setTheme(const themes::Spec& theme) {
++    const auto* palette = theme.original() ? nullptr : &theme.palette;
++    if (palette == palette_) return true;
++    std::array<SDL_Texture*, 4> prepared{};
++    if (palette) {
++        prepared = {makePanelSkin(renderer_, false, true, false, palette),
++                    makePanelSkin(renderer_, true, true, false, palette),
++                    makePanelSkin(renderer_, false, false, false, palette),
++                    makePanelSkin(renderer_, false, true, true, palette)};
++        if (std::ranges::any_of(prepared, [](const auto* panel) { return !panel; })) {
++            for (auto* panel : prepared) SDL_DestroyTexture(panel);
++            return false;
++        }
++    }
++    for (auto* panel : themePanels_) SDL_DestroyTexture(panel);
++    themePanels_ = prepared;
++    palette_ = palette;
++    themeBackdrop_ = nullptr;
++    return true;
++}
++
++void Graphics::useThemeBackdrop(float seconds, SDL_Texture* backdrop, SDL_Rect viewport) {
++    focus_.begin(seconds);
++    backdropBox_ = viewport;
++    themeBackdrop_ = backdrop;
++}
++
+ void Graphics::setGlassScene(float seconds, std::string_view image, SDL_Rect viewport) {
++    themeBackdrop_ = nullptr;
+     focus_.begin(seconds);
+     backdropBox_ = viewport;
+     if (!glassEffects_) image = {};
+-    if (backdropPath_ == image) return;
+-    backdropPath_ = image;
+-    SDL_DestroyTexture(backdrop_);
+-    backdrop_ = image.empty() ? nullptr : loadBackdrop(renderer_, backdropPath_.c_str());
++    if (backdropPath_ != image) {
++        backdropPath_ = image;
++        SDL_DestroyTexture(backdrop_);
++        backdrop_ = image.empty() ? nullptr : loadBackdrop(renderer_, backdropPath_.c_str());
++    }
++    themeBackdrop_ = backdrop_;
+ }
+ 
+ void Graphics::begin() {
+@@ -229,22 +282,25 @@
+     const float motion = focus_.amount({box.x, box.y, box.w, box.h}, focused);
+     box.y -= static_cast<int>(std::lround(2 * motion));
+ 
+-    if (!header && glassEffects_ && backdrop_ && box.w >= 320 && box.h >= 130 && backdropBox_.w > 0 && backdropBox_.h > 0) {
++    auto* backdrop = themeBackdrop_;
++    if (!header && glassEffects_ && backdrop && box.w >= 320 && box.h >= 130 && backdropBox_.w > 0 && backdropBox_.h > 0) {
+         const float x = static_cast<float>(box.x - backdropBox_.x) / backdropBox_.w;
+         const float y = static_cast<float>(box.y - backdropBox_.y) / backdropBox_.h;
+-        drawRounded(renderer_, backdrop_, box, glass::Radius, {255, 255, 255, glass::byte(opacity_ * 0.24f)},
++        drawRounded(renderer_, backdrop, box, glass::Radius, {255, 255, 255, glass::byte(opacity_ * 0.24f)},
+                     {x, y, x + static_cast<float>(box.w) / backdropBox_.w,
+                            y + static_cast<float>(box.h) / backdropBox_.h});
+     }
+ 
+-    auto* skin = panels_[!glassEffects_ && panels_[2] ? 2 : 0];
+-    if (header && panels_[3]) skin = panels_[3];
++    const auto& panels = palette_ ? themePanels_ : panels_;
++    auto* skin = panels[!glassEffects_ && panels[2] ? 2 : 0];
++    if (header && panels[3]) skin = panels[3];
+     drawSkin(renderer_, skin, box, header ? opacity_ : opacity_ * glass_ / 100);
+     const float highlight = selected ? std::max(0.35f, motion) : motion;
+     if (highlight > 0) {
+-        drawSkin(renderer_, panels_[1], box, glass::byte(opacity_ * highlight * (glassEffects_ ? 1.0f : 0.55f)));
+-    }
+-    if (glassEffects_) drawReflection(renderer_, box, motion, opacity_);
++        drawSkin(renderer_, panels[1], box, glass::byte(opacity_ * highlight * (glassEffects_ ? 1.0f : 0.55f)));
++    }
++    if (glassEffects_) drawReflection(renderer_, box, motion, opacity_,
++        palette_ ? uiColor(palette_->shine) : SDL_Color{149, 234, 255, 255});
+ }
+ 
+ void Graphics::edgePulse(SDL_Rect box, polish::Light light, float strength) {
+@@ -252,7 +308,8 @@
+     const float x = box.x + box.w / 2.0f;
+     const float y = box.y + 1.5f;
+     const float radius = std::lerp(36.0f, box.w / 2.0f - glass::Radius, polish::ease(light.phase));
+-    const SDL_Color glow{94, 224, 245, glass::byte(96 * light.opacity * strength * opacity_ / 255)};
++    auto glow = palette_ ? uiColor(palette_->shimmer) : SDL_Color{94, 224, 245, 255};
++    glow.a = glass::byte(96 * light.opacity * strength * opacity_ / 255);
+     const SDL_Color clear{glow.r, glow.g, glow.b, 0};
+     const SDL_Vertex edge[]{
+         {{x - radius, y}, clear, {}}, {{x, y}, glow, {}}, {{x + radius, y}, clear, {}},
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -7,6 +7,8 @@
+ #include "home_session.hpp"
+ #include "mission_config.hpp"
+ #include "mission_status.hpp"
++#include "theme_engine.hpp"
++#include "theme_preview.hpp"
+ #include <span>
+ #include <utility>
+ 
+@@ -26,6 +28,7 @@
+ constexpr const char* BackgroundPath = "romfs:/dashboard.jpg";
+ constexpr const char* LogoPath = "romfs:/neboluxlogo_small.png";
+ constexpr int Margin = 42;
++constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h}; }
+ // Keep the wordmark and omit the subtitle beginning at source row 73.
+ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
+ 
+@@ -34,7 +37,7 @@
+ enum class ControllerTab { Status, Config, Help, Models, Credits };
+ enum class Action { Home, System, Design, Quick, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, Search, GameSection,
+-                    Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
++                    Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
+                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers };
+ 
+ struct Control {
+@@ -64,10 +67,11 @@
+         : renderer_(renderer), ui_(graphics), background_(nullptr, SDL_DestroyTexture),
+           boot_(native_home::returningFromGame() ? nullptr : IMG_LoadTexture(renderer, BootPath),
+                 SDL_DestroyTexture),
+-          logo_(nullptr, SDL_DestroyTexture), coverflow_(renderer) {
++          logo_(nullptr, SDL_DestroyTexture), coverflow_(renderer), themes_(renderer) {
+         padInitializeDefault(&pad_);
+         preferences_ = premium::loadPreferences();
+         applyPreferences();
++        syncTheme();
+     }
+ 
+     bool run() {
+@@ -162,7 +166,15 @@
+     bool prepareHome() {
+         if (!background_) {
+             native_home::logLifecycle("background-begin");
+-            background_.reset(IMG_LoadTexture(renderer_, BackgroundPath));
++            std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)> source(IMG_Load(BackgroundPath), SDL_FreeSurface);
++            if (source) {
++                background_.reset(SDL_CreateTextureFromSurface(renderer_, source.get()));
++                source.reset(makeGlassBackdrop(source.get()));
++                if (source) {
++                    blueBackdrop_.reset(SDL_CreateTextureFromSurface(renderer_, source.get()));
++                    if (blueBackdrop_) SDL_SetTextureBlendMode(blueBackdrop_.get(), SDL_BLENDMODE_BLEND);
++                }
++            }
+             native_home::logLifecycle("background-result", "ready=%u", static_cast<unsigned>(!!background_));
+         }
+         if (!background_) return false;
+@@ -182,6 +194,7 @@
+             library_ = std::make_unique<Library>(renderer_);
+             native_home::logLifecycle("library-result", "games=%d rc=0x%08X", library_->count(), library_->error());
+             show(Page::Home);
++            themes_.restore();
+             native_home::logLifecycle("dashboard-ready");
+             char libraryState[80]{};
+             std::snprintf(libraryState, sizeof(libraryState), "dashboard-ready games=%d library-rc=0x%08X",
+@@ -194,10 +207,14 @@
+     SDL_Renderer* renderer_;
+     Graphics& ui_;
+     Texture background_;
++    Texture blueBackdrop_{nullptr, SDL_DestroyTexture};
+     Texture boot_;
+     Texture logo_;
+     std::unique_ptr<Library> library_;
+     Coverflow coverflow_;
++    themes::Engine themes_;
++    std::optional<themes::Id> previewTheme_;
++    float themeTime_ = 0;
+     video::DashboardRecorder recorder_;
+     CoverHits coverHits_;
+     polish::SelectionLights selectionLights_;
+@@ -472,7 +489,61 @@
+         status(1038, 29);
+     }
+ 
++    void themedHome(bool drawCovers) {
++        const auto& theme = themes_.active();
++        const auto& layout = theme.layout;
++        const bool any = library_->count() > 0;
++        const auto* game = library_->cached(selected_);
++        if (any && drawCovers) {
++            coverHits_ = coverflow_.draw(*library_, coverFocused(), selected_, selectionLights_.sweep,
++                                        polish::intensity(preferences_.effectLevel));
++        } else if (!any) {
++            const auto box = rect(layout.stage);
++            ui_.panel({box.x + 13, box.y + 64, box.w - 26, 198});
++            const bool failed = R_FAILED(library_->error());
++            ui_.label(failed ? "Bibliothek nicht verfügbar" : "Keine Spiele gefunden", box.x + 32, box.y + 113,
++                      26, White, box.w - 65);
++            if (failed) {
++                char code[32]{};
++                std::snprintf(code, sizeof(code), "Result 0x%08X", library_->error());
++                ui_.label(code, box.x + 32, box.y + 160, 18, Muted, box.w - 65);
++            }
++        }
++
++        const auto info = rect(layout.information);
++        ui_.panel(info);
++        const bool tall = info.h > 155;
++        const auto start = rect(layout.start);
++        const bool startInInfo = SDL_HasIntersection(&info, &start);
++        const int titleWidth = (startInInfo && !tall ? layout.start.x - info.x - 36 : info.w - 34);
++        if (any) {
++            const std::string title = game ? game->name : "Wird geladen …";
++            if (!tall || !game) {
++                ui_.wrappedLabel(title, {info.x + 17, info.y + 14, titleWidth, info.h - 26}, 26, White);
++            } else {
++                ui_.wrappedTitle(title, {info.x + 17, info.y + 24, titleWidth, 128});
++                ui_.line(info.x + 17, info.y + 162, info.x + info.w - 17, info.y + 162, paletteDivider());
++                if (!game->publisher.empty()) ui_.label(game->publisher, info.x + 17, info.y + 178, 18, Muted, titleWidth);
++                if (!game->version.empty()) ui_.label("Version " + game->version, info.x + 17, info.y + 211, 16, Muted, titleWidth);
++            }
++        }
++        refButton(rect(layout.start), any ? "A  Starten" : "Schnellmenü", any ? Action::Launch : Action::Quick,
++                  2, 0, -1, 0, any);
++        const auto shortcuts = rect(layout.shortcuts);
++        if (!layout.floatingShortcuts) ui_.panel(shortcuts);
++        if (drawCovers) ui_.edgePulse(shortcuts, selectionLights_.pulse, polish::intensity(preferences_.effectLevel));
++        constexpr const char* labels[]{"Cheats", "Homebrew", "Dateimanager", "Screenshots", "Systemtools", "Einstellungen"};
++        constexpr Action actions[]{Action::Cheats, Action::Apps, Action::Files, Action::Gallery, Action::System, Action::Design};
++        constexpr int icons[]{9, 2, 6, 7, 13, 4};
++        for (int i = 0; i < 6; ++i) {
++            const auto button = rect(layout.shortcut(i));
++            if (layout.rail == themes::Rail::Bottom) iconButton(button, labels[i], actions[i], 3, i, icons[i]);
++            else refButton(button, labels[i], actions[i], 3, i, icons[i]);
++        }
++    }
++
+     void home(bool drawCovers = true) {
++        if (!themes_.active().original()) { themedHome(drawCovers); return; }
+         const int count = library_->count();
+         const Title* selected = library_->cached(selected_);
+ 
+@@ -589,7 +660,7 @@
+         ui_.wrappedTitle(title ? title->name : "Wird geladen …", {x, 104, 415, 84});
+         if (title && !title->publisher.empty())
+             ui_.wrappedLabel(title->publisher, {x, 193, 412, 39}, 18, Muted);
+-        ui_.line(x, 239, x + 411, 239, uiColor(glass::Divider));
++        ui_.line(x, 239, x + 411, 239, paletteDivider());
+         const bool hasStats = stats_ && statsTitle_ == library_->idAt(selected_);
+         const std::string update = !hasStats ? "Nicht verfügbar" :
+             (stats_->update ? "Intern v" + std::to_string(*stats_->update) : "Keines installiert");
+@@ -1383,7 +1454,7 @@
+             for (int i = 0; i <= 4; ++i) {
+                 const int gridY = 487 + 28 * i;
+                 ui_.label(std::to_string(100 - 25 * i), x + 11, gridY - 11, 16, Muted, 47);
+-                ui_.line(chartX, gridY, chartRight, gridY, uiColor(glass::Divider));
++                ui_.line(chartX, gridY, chartRight, gridY, paletteDivider());
+             }
+             const auto y = [](float v) { return 599 - static_cast<int>(std::clamp(v, 0.0f, 100.0f) * 1.12f); };
+             const auto now = SDL_GetTicks();
+@@ -1439,6 +1510,44 @@
+         }
+     }
+ 
++    void themeGallery(int x) {
++        themes_.preparePreviews();
++        ui_.label("Theme Center", x, 148, 18, White, 220);
++        if (themes_.busy()) ui_.label("Theme wird geladen …", x + 440, 148, 16, Muted, 320);
++        if (previewTheme_) {
++            const auto& preview = themes::get(*previewTheme_);
++            const SDL_Rect screen{x + 10, 182, 782, 400};
++            ui_.panel(screen);
++            themes::drawPreview(renderer_, themes_.previews(), preview, {screen.x + 65, screen.y + 12, 652, 367});
++            ui_.label(preview.name, x + 9, 608, 18, White, 190);
++            button({x + 240, 593, 238, 45}, "B  Abbrechen", Action::CancelTheme, 10, 1);
++            if (!themes_.busy()) refButton({x + 504, 593, 287, 45}, "A  Aktivieren", Action::ActivateTheme, 10, 2);
++            return;
++        }
++        for (size_t i = 0; i < themes::Catalog.size(); ++i) {
++            const auto& theme = themes::Catalog[i];
++            const int column = static_cast<int>(i) + 1;
++            const SDL_Rect box{x + (column - 1) * 162, 181, 150, 113};
++            ui_.panel(box, focus(1, column), themes_.active().id == theme.id);
++            themes::drawPreview(renderer_, themes_.previews(), theme, {box.x + 7, box.y + 7, 136, 74});
++            ui_.centered(theme.name, {box.x + 2, box.y + 82, box.w - 4, 27}, 18,
++                         themes_.active().id == theme.id ? Cyan : White);
++            add(box, Action::Theme, 1, column, static_cast<int>(theme.id));
++        }
++    }
++
++    void dismissThemePreview() {
++        if (!previewTheme_) return;
++        row_ = 1;
++        column_ = static_cast<int>(*previewTheme_) + 1;
++        previewTheme_.reset();
++        controlCount_ = 0;
++    }
++
++    void activateTheme() {
++        if (previewTheme_ && themes_.select(*previewTheme_)) dismissThemePreview();
++    }
++
+     void settingsView() {
+         constexpr const char* panes[]{"Design & Darstellung", "Audio", "Controller", "Netzwerk", "System",
+                                      "Sprache", "Updates", "Über NEBULØX OS"};
+@@ -1448,18 +1557,8 @@
+         const int x = 386;
+         ui_.label(panes[settingsPane_], x, 104, 26, White, 791);
+         if (settingsPane_ == 0) {
+-            ui_.label("Theme", x, 148, 18, Muted, 400);
+-            constexpr SDL_Color filters[]{{0, 26, 34, 25}, {0, 0, 0, 171}, {196, 234, 244, 105},
+-                                           {57, 16, 114, 116}, {137, 12, 34, 115}};
+-            for (int i = 0; i < 5; ++i) {
+-                const SDL_Rect box{x + i * 162, 181, 150, 113};
+-                ui_.panel(box, focus(1, i + 1) || preferences_.theme == i);
+-                ui_.roundedImage(background_.get(), {box.x + 7, box.y + 7, 136, 74}, 8);
+-                ui_.rect({box.x + 10, box.y + 10, 130, 68}, filters[i]);
+-                ui_.centered(i == 0 ? "Standard" : premium::ThemeNames[i],
+-                             {box.x + 2, box.y + 82, box.w - 4, 27}, 18, White);
+-                add(box, Action::Theme, 1, i + 1, i);
+-            }
++            themeGallery(x);
++            if (previewTheme_) return;
+             const auto row = [&](int i, const char* text, const std::string& value, int control, bool effects = false) {
+                 const int column = effects ? 4 : 1;
+                 const SDL_Rect area{x + (effects ? 426 : 0), 310 + i * 39,
+@@ -1632,8 +1731,23 @@
+     }
+ 
+ 
++    SDL_Color paletteDivider() const {
++        if (themes_.active().original()) return uiColor(glass::Divider);
++        const auto c = themes_.active().palette.icon;
++        return {c.r, c.g, c.b, glass::Divider.a};
++    }
++
++    void syncTheme() {
++        const auto& spec = themes_.active();
++        Cyan = uiColor(spec.palette.accent);
++        White = uiColor(spec.palette.text);
++        Muted = uiColor(spec.palette.muted);
++        InactiveIcon = uiColor(spec.palette.icon);
++        coverflow_.setTheme(spec);
++        themeTime_ = 0;
++    }
++
+     void applyPreferences() {
+-        Cyan = premium::accent(preferences_.theme);
+         ui_.setGlass(preferences_.transparency, preferences_.glassEffects);
+         coverflow_.setStyle(preferences_.reflections, preferences_.rounding, preferences_.shadows, preferences_.intensity);
+     }
+@@ -1738,7 +1852,7 @@
+         const int textX = title && title->cover ? 224 : 135;
+         ui_.label("Benutzer auswählen", textX, 102, 34, White, 860);
+         if (title) ui_.label(title->name, textX, 146, 20, Muted, 860);
+-        ui_.line(135, 190, 1145, 190, uiColor(glass::Divider));
++        ui_.line(135, 190, 1145, 190, paletteDivider());
+ 
+         constexpr int perRow = 4;
+         constexpr int pitch = 224;
+@@ -1760,7 +1874,7 @@
+             ui_.centered(profiles_[i].name, {card.x + 10, card.y + 101, 190, 31}, 20, selected ? Cyan : White);
+             add(card, Action::SelectProfile, gridRow, gridColumn, i);
+         }
+-        ui_.line(135, 545, 1145, 545, uiColor(glass::Divider));
++        ui_.line(135, 545, 1145, 545, paletteDivider());
+         ui_.label("A  Auswählen     B  Zurück", 135, 574, 18, Muted, 487);
+         refButton({753, 566, 392, 55}, "Nintendo-Benutzerauswahl öffnen", Action::SystemProfiles, 2, 0);
+     }
+@@ -1771,7 +1885,7 @@
+         mark(1, 172, 121, Cyan);
+         ui_.label("Controller", 220, 111, 36, White, 846);
+         ui_.label("Verbundene Eingabegeräte", 221, 155, 18, Muted, 820);
+-        ui_.line(171, 199, 1109, 199, uiColor(glass::Divider));
++        ui_.line(171, 199, 1109, 199, paletteDivider());
+ 
+         int connected = 0;
+         for (int i = 0; i < 9; ++i) {
+@@ -1814,13 +1928,13 @@
+                 const auto level = std::min(power.battery_level, 4u);
+                 for (unsigned bar = 0; bar < 4; ++bar)
+                     ui_.roundedRect({card.x + 213 + static_cast<int>(bar) * 15, card.y + 52, 10, 8},
+-                                    bar < level ? Cyan : uiColor(glass::Divider));
++                                    bar < level ? Cyan : paletteDivider());
+             }
+         }
+         if (!connected)
+             ui_.label("Keine Eingabegeräte in dieser HOME-Sitzung erkannt.", 171, 274, 23, Muted, 938);
+ 
+-        ui_.line(171, 512, 1109, 512, uiColor(glass::Divider));
++        ui_.line(171, 512, 1109, 512, paletteDivider());
+         refButton({171, 540, 332, 58}, "Koppeln / Reihenfolge", Action::GripOrder, 0, 0, 1);
+         refButton({518, 540, 370, 58}, "Nintendo-Controlleroptionen", Action::SystemControllers, 0, 1);
+         refButton({903, 540, 206, 58}, "Zurück", Action::Cancel, 0, 2);
+@@ -1839,7 +1953,7 @@
+             ui_.setOpacity(1);
+             ui_.texture(logo_.get(), {x + 23, 106, 174, 31}, &Wordmark);
+             status(x + 280, 106);
+-            ui_.line(x + 10, 149, x + 499, 149, uiColor(glass::Divider));
++            ui_.line(x + 10, 149, x + 499, 149, paletteDivider());
+             const auto* title = library_->count() ? library_->cached(selected_) : nullptr;
+             if (title && title->cover) {
+                 ui_.setOpacity(0.85f);
+@@ -1871,6 +1985,18 @@
+     }
+ 
+     void drawDashboard(float seconds) {
++        switch (themes_.poll(ui_)) {
++            case themes::Engine::Result::Applied: syncTheme(); break;
++            case themes::Engine::Result::Fallback:
++                syncTheme();
++                notice("Theme konnte nicht geladen werden. Blue Original ist aktiv.");
++                break;
++            case themes::Engine::Result::SaveFailed:
++                syncTheme();
++                notice("Theme aktiv. Speichern auf microSD fehlgeschlagen.");
++                break;
++            default: break;
++        }
+         pollVideo();
+         updateMetrics();
+         if (overlay_ == Overlay::Quick) {
+@@ -1879,7 +2005,7 @@
+             if (!quickOpening_ && quickProgress_ == 0) closeOverlay();
+         }
+         if (page_ == Page::Detail) {
+-            detailMotion_.advance(seconds);
++            detailMotion_.advance(seconds * themes_.active().layout.detailPace);
+             const float blend = -std::expm1(-18.0f * std::clamp(seconds, 0.0f, 0.066f));
+             for (size_t i = 0; i < tileHighlight_.size(); ++i) {
+                 const bool highlighted = overlay_ == Overlay::None && section_ == Section::Overview &&
+@@ -1893,16 +2019,21 @@
+         ui_.begin();
+         const int drift = preferences_.motion ? static_cast<int>(5.0f * std::sin(SDL_GetTicks() * 0.00045f)) : 0;
+         const bool usingCustom = preferences_.customBackground && customBackground_;
+-        auto* image = usingCustom ? customBackground_.get() : background_.get();
+         const SDL_Rect backgroundBox{-5 + drift, 0, Width + 10, Height};
+-        const std::string_view path = !image ? std::string_view{} :
+-            (usingCustom ? std::string_view(preferences_.backgroundPath) : std::string_view(BackgroundPath));
+-        ui_.setGlassScene(seconds, path, backgroundBox);
+-        ui_.texture(image, backgroundBox);
+-        if (preferences_.theme == 1) ui_.rect({0, 102, Width, 555}, {0, 4, 7, 115});
+-        if (preferences_.theme == 2) ui_.rect({0, 102, Width, 555}, {178, 215, 224, 56});
+-        if (preferences_.theme == 3) ui_.rect({0, 102, Width, 555}, {52, 14, 99, 74});
+-        if (preferences_.theme == 4) ui_.rect({0, 102, Width, 555}, {106, 16, 39, 78});
++        if (!usingCustom && !themes_.active().original()) {
++            ui_.useThemeBackdrop(seconds, themes_.backdrop(), backgroundBox);
++            ui_.texture(themes_.image(), backgroundBox);
++            if (themes_.active().id == themes::Id::Aurora && preferences_.motion && !coverflow_.reduced()) {
++                themeTime_ = std::fmod(themeTime_ + std::clamp(seconds, 0.0f, 0.1f), 628.0f);
++                themes::drawAuroraLight(renderer_, themeTime_);
++            }
++        } else if (usingCustom) {
++            ui_.setGlassScene(seconds, preferences_.backgroundPath, backgroundBox);
++            ui_.texture(customBackground_.get(), backgroundBox);
++        } else {
++            ui_.useThemeBackdrop(seconds, blueBackdrop_.get(), backgroundBox);
++            ui_.texture(background_.get(), backgroundBox);
++        }
+         auto veil = uiColor(glass::Background);
+         veil.a = page_ == Page::Power ? 25 : 44;
+         ui_.rect({0, 0, Width, Height}, veil);
+@@ -1920,7 +2051,7 @@
+         const bool homeActive = page_ == Page::Home && overlay_ == Overlay::None;
+         const bool homeHasSelection = homeActive && selected_ >= 0 && selected_ < library_->count();
+         selectionLights_.update(homeHasSelection ? library_->idAt(selected_) : 0, homeHasSelection && coverFocused(),
+-                                seconds, preferences_.coverSweep, preferences_.shortcutPulse);
++                                seconds, preferences_.coverSweep, preferences_.shortcutPulse, themes_.active().layout.sweepSeconds);
+         if (page_ != Page::Apps || overlay_ != Overlay::None) appNameFocus_.reset();
+         if (page_ == Page::Detail) viewTitle("Spieldetails");
+         switch (page_) {
+@@ -1935,7 +2066,7 @@
+             case Page::Gallery: fileView(true); break;
+             case Page::Power: power(); break;
+         }
+-        ui_.line(Margin, 659, 1228, 659, uiColor(glass::Divider));
++        ui_.line(Margin, 659, 1228, 659, paletteDivider());
+         ui_.label("Steuerkreuz / Stick  Navigieren     A  Auswählen     B  Zurück",
+                   Margin, 674, 18, Muted, 800);
+         if (quickMenuAvailable())
+@@ -1972,6 +2103,7 @@
+     }
+ 
+     void show(Page page) {
++        if (page != Page::Design) previewTheme_.reset();
+         if (glassDialogOpen()) closeOverlay();
+         if (page == Page::Detail) {
+             if (page_ != Page::Detail) openManagement(Section::Overview);
+@@ -2092,11 +2224,19 @@
+                 auto& activePane = page_ == Page::System ? systemPane_ : settingsPane_;
+                 if (activePane != item.parameter) {
+                     activePane = item.parameter;
++                    if (page_ == Page::Design) previewTheme_.reset();
+                     controlCount_ = 0;
+                 }
+                 break;
+             }
+-            case Action::Theme: preferences_.theme = item.parameter; savePreferences(); break;
++            case Action::Theme:
++                previewTheme_ = static_cast<themes::Id>(item.parameter);
++                row_ = 10;
++                column_ = 2;
++                controlCount_ = 0;
++                break;
++            case Action::ActivateTheme: activateTheme(); break;
++            case Action::CancelTheme: dismissThemePreview(); break;
+             case Action::Preference: editPreference(item.parameter); break;
+             case Action::Resume: {
+                 if (!native_home::suspendedTitle()) { notice("Kein pausiertes Spiel."); break; }
+@@ -2190,6 +2330,11 @@
+     void move(int dx, int dy) {
+         if (spatialPage() || glassDialogOpen()) { moveSpatial(dx, dy); return; }
+         const bool home = page_ == Page::Home && overlay_ == Overlay::None;
++        if (home) {
++            const auto next = themes::railMove(themes_.active().layout.rail, {row_, column_}, dx, dy,
++                                               selected_, library_->count() > 0);
++            if (next) { row_ = next->row; column_ = next->column; return; }
++        }
+         if (home && row_ == 1 && dy > 0) {
+             row_ = 3;
+             column_ = 0;
+@@ -2238,7 +2383,8 @@
+             return;
+         }
+         if (pressed & HidNpadButton_B) {
+-            if (overlay_ == Overlay::Quick) quickOpening_ = false;
++            if (previewTheme_ && overlay_ == Overlay::None) dismissThemePreview();
++            else if (overlay_ == Overlay::Quick) quickOpening_ = false;
+             else if (overlay_ != Overlay::None) closeOverlay();
+             else if (page_ == Page::Detail) backFromDetail();
+             else if (page_ == Page::Gallery && titleAlbum_) show(Page::Detail);
+@@ -2284,7 +2430,7 @@
+         if ((page_ == Page::Detail && !detailMotion_.ready()) ||
+             (overlay_ == Overlay::Quick && (quickProgress_ < 0.88f || !quickOpening_))) return;
+         const SDL_Point point{static_cast<int>(Width * x), static_cast<int>(Height * y)};
+-        const SDL_Rect stage{52, 174, 1176, 368};
++        const auto stage = coverflow_.stage();
+         if (page_ == Page::Home && overlay_ == Overlay::None && SDL_PointInRect(&point, &stage)) {
+             for (size_t i = coverHits_.count; i > 0; --i) {
+                 const auto& hit = coverHits_.items[i - 1];
