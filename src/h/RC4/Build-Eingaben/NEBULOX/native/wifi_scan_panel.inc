@@ -41,7 +41,12 @@
 
     void pollWifiScan() {
         if (!wifiScanStart_) return;
-        if (overlay_ != Overlay::WifiProfiles || shieldMode_ == ShieldMode::Offline) {
+        if (overlay_ != Overlay::WifiProfiles) {
+            stopWifiScan();
+            return;
+        }
+        if (shieldMode_ == ShieldMode::Offline || shieldWriting()) {
+            wifiScanStatus_ = "WLAN-Suche wegen eines Netzwerkschutz-Wechsels beendet.";
             stopWifiScan();
             return;
         }
@@ -49,25 +54,30 @@
         if (now - wifiScanPoll_ < 180) return;
         wifiScanPoll_ = now;
         bool complete = false;
-        const auto rc = wifiScan_.poll(wifiAccessPoints_, complete);
+        std::vector<network_settings::AccessPoint> found;
+        const auto rc = wifiScan_.poll(found, complete);
         const bool expired = now - *wifiScanStart_ >= 15000;
         if (R_SUCCEEDED(rc) && !complete && !expired) return;
 
         stopWifiScan();
         const auto stats = wifiScan_.stats();
         if (complete) {
-            wifiScanStatus_ = wifiAccessPoints_.empty() ?
-                (stats.unnamed ? "Keine lesbaren Netznamen. WLAN einrichten · Nintendo." :
-                    "Keine sichtbaren WLAN-Netzwerke. WLAN einrichten · Nintendo.") :
-                std::to_string(wifiAccessPoints_.size()) + " sichtbare WLAN-Netzwerke gefunden.";
+            wifiAccessPoints_ = std::move(found);
             reloadWifiProfiles();
+            const auto named = std::ranges::count_if(wifiRows_, &network_settings::WifiRow::found);
+            wifiScanStatus_ = std::to_string(named) + " sichtbare WLANs gefunden";
+            if (stats.hidden) wifiScanStatus_ += " · Verstecktes WLAN vorhanden";
+            if (stats.unreadable) wifiScanStatus_ += " · Unlesbare Namen übersprungen";
         } else {
             wifiScanStatus_ = expired ? "WLAN-Suche abgelaufen. Erneut suchen oder Nintendo-Dialog öffnen." :
-                "WLAN-Suche fehlgeschlagen. Nintendo-Dialog öffnen.";
+                (stats.invalid() ? "WLAN-Suchdaten konnten nicht gelesen werden. Nintendo-Dialog öffnen." :
+                    "WLAN-Suche fehlgeschlagen. Nintendo-Dialog öffnen.");
         }
-        native_home::logLifecycle("wifi-scan-result", "rc=0x%08X complete=%u timeout=%u records=%u unnamed=%u invalid=%u",
+        native_home::logLifecycle("wifi-scan-result", "rc=0x%08X complete=%u timeout=%u cmd=35 stride=52 profiles=%zu records=%u named=%u hidden=%u empty=%u unreadable=%u",
             rc, static_cast<unsigned>(complete), static_cast<unsigned>(!complete && expired),
-            stats.records, stats.unnamed, stats.invalid);
+            wifiProfiles_.size(), stats.records, stats.named, stats.hidden, stats.empty, stats.unreadable);
+        native_home::logLifecycle("wifi-scan-layout", "length-min=%u length-max=%u bad-length=%u bad-signal=%u unknown-flags=%u unknown-security=%u",
+            stats.records ? stats.shortest : 0, stats.longest, stats.badLength, stats.badSignal, stats.unknownFlags, stats.unknownSecurity);
     }
 
     void returnFromWifiSetup(const std::vector<network_settings::Profile>& before, bool compareProfiles) {
@@ -101,15 +111,18 @@
         const auto color = focused ? Cyan : White;
         ui_.panel(box, focused, network.connected);
         mark(10, box.x + 17, box.y + 16, focused ? Cyan : InactiveIcon);
-        ui_.label(network.name, box.x + 49, box.y + 13, 20, color, 474);
-        ui_.label(network.connected ? "Verbunden" : network.profile ? "Gespeichert" : "Neu",
-            box.x + 562, box.y + 15, 17, network.connected ? Cyan : Muted, 142);
+        ui_.label(network.name, box.x + 49, box.y + 13, 22, color, 474, Graphics::Content::Verbatim);
+        ui_.label(network.connected ? "Verbunden" : network.profile ? "Gespeichert" : network.hidden ? "Manuell" : "Gefunden",
+            box.x + 562, box.y + 15, 16, network.connected ? Cyan : Muted, 142);
         if (network.secured == true) {
             const int x = box.x + 733, y = box.y + 23;
             ui_.line(x + 2, y, x + 2, y - 5, Muted);
             ui_.line(x + 2, y - 5, x + 11, y - 5, Muted);
             ui_.line(x + 11, y - 5, x + 11, y, Muted);
             ui_.roundedRect({x, y, 14, 11}, Muted);
+        } else {
+            ui_.label(network.secured == false ? "Offen" : "?",
+                      box.x + 725, box.y + 15, 16, Muted, 52);
         }
         if (network.strength) {
             for (int bar = 0; bar < 3; ++bar) {
@@ -117,6 +130,6 @@
                 ui_.rect({box.x + 794 + bar * 8, box.y + 34 - height, 5, height},
                     bar < *network.strength ? color : InactiveIcon);
             }
-        } else ui_.label("—", box.x + 794, box.y + 14, 17, Muted, 32);
+        } else ui_.label("—", box.x + 794, box.y + 14, 16, Muted, 32);
         add(box, Action::WifiProfileSelect, row, 1, index);
     }

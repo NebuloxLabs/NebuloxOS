@@ -1,5 +1,8 @@
     std::array<std::optional<Control>, 16> settingsFocus_{}, systemFocus_{};
 
+    struct RenderedFocus { Page page; Overlay overlay; int pane; Control control; };
+    std::optional<RenderedFocus> renderedFocus_, explicitFocus_;
+
     struct PendingListFocus { Page page; Overlay overlay; Action entry; int direction, column; };
     std::optional<PendingListFocus> pendingListFocus_;
 
@@ -19,6 +22,7 @@
     void focusControl(const Control& item) {
         row_ = item.row;
         column_ = item.column;
+        explicitFocus_ = RenderedFocus{page_, overlay_, splitNavigation() ? activeSidebarRow() : 0, item};
     }
 
     bool restoreContentFocus() {
@@ -35,10 +39,69 @@
         return false;
     }
 
+    const Control* focusedControl() const {
+        const int pane = splitNavigation() ? activeSidebarRow() : 0;
+        const auto* preferred = explicitFocus_ && explicitFocus_->page == page_ &&
+            explicitFocus_->overlay == overlay_ && explicitFocus_->pane == pane &&
+            focus(explicitFocus_->control.row, explicitFocus_->control.column) ? &explicitFocus_->control : nullptr;
+        return home_nav::focused(std::span(controls_.data(), controlCount_), row_, column_, preferred);
+    }
+
+    int activeSidebarRow() const {
+        return (page_ == Page::Design ? settingsPane_ : systemPane_) + 1;
+    }
+
+    void focusActiveSidebar() {
+        const auto end = controls_.begin() + controlCount_;
+        const auto found = std::find_if(controls_.begin(), end, [&](const Control& item) {
+            return sidebarControl(item) && item.row == activeSidebarRow();
+        });
+        if (found != end) focusControl(*found);
+    }
+
     void focusSidebar(const Control& leaving) {
         contentFocus() = leaving;
-        row_ = (page_ == Page::Design ? settingsPane_ : systemPane_) + 1;
-        column_ = 0;
+        focusActiveSidebar();
+    }
+
+    void rememberRenderedFocus() {
+        if (const auto* item = focusedControl())
+            renderedFocus_ = RenderedFocus{page_, overlay_, splitNavigation() ? activeSidebarRow() : 0, *item};
+    }
+
+    void settleRenderedFocus() {
+        if (!spatialPage() || !controlCount_ || focusedControl()) return;
+        const bool split = splitNavigation();
+        if (split && column_ == 0) {
+            focusActiveSidebar();
+            if (focusedControl()) return;
+        }
+        const int pane = split ? activeSidebarRow() : 0;
+        const bool sameView = renderedFocus_ && renderedFocus_->page == page_ &&
+            renderedFocus_->overlay == overlay_ && renderedFocus_->pane == pane &&
+            focus(renderedFocus_->control.row, renderedFocus_->control.column);
+        const Control* nearest = nullptr;
+        int distance = 0;
+        if (sameView) {
+            const auto& previous = renderedFocus_->control;
+            for (const auto& item : std::span(controls_.data(), controlCount_)) {
+                if (split && sidebarControl(item) != sidebarControl(previous)) continue;
+                if (item.action == previous.action && item.parameter == previous.parameter) {
+                    focusControl(item);
+                    return;
+                }
+                const int gap = home_nav::distance(previous.box, item.box);
+                if (!nearest || gap < distance) {
+                    nearest = &item;
+                    distance = gap;
+                }
+            }
+        }
+        if (nearest) focusControl(*nearest);
+        else if (split) {
+            focusActiveSidebar();
+            if (!focusedControl()) focusControl(controls_[0]);
+        } else focusControl(controls_[0]);
     }
 
     static bool listRow(const Control& item, Action entry) {
@@ -116,11 +179,5 @@
 
     void rememberContentFocus() {
         if (!splitNavigation()) return;
-        for (std::size_t i = 0; i < controlCount_; ++i) {
-            const auto& item = controls_[i];
-            if (focus(item.row, item.column) && !sidebarControl(item)) {
-                contentFocus() = item;
-                return;
-            }
-        }
+        if (const auto* item = focusedControl(); item && !sidebarControl(*item)) contentFocus() = *item;
     }

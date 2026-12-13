@@ -1,6 +1,7 @@
 #include "sd_paths.hpp"
 #include "support_install_files.hpp"
 #include "home_session.hpp"
+#include "home_recovery_horizon.hpp"
 #include "home_update_format.hpp"
 #include "pyro_release_manifest.hpp"
 
@@ -8,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string_view>
 #include <switch.h>
 #include <utility>
@@ -393,14 +395,38 @@ struct Transaction {
     }
 };
 
+std::mutex homeRecoveryMutex;
+
+template<class Operation>
+home_recovery::Report homeStorage(Operation run) {
+    std::lock_guard lock(homeRecoveryMutex);
+    auto* sd = fsdevGetDeviceFileSystem("sdmc");
+    if (!sd) return {home_recovery::Status::Manual, "sd-not-mounted"};
+    home_recovery::HorizonStorage storage(*sd);
+    auto result = run(storage);
+    native_home::logLifecycle("home-recovery", "state=%u reason=%s transaction=%s",
+                              static_cast<unsigned>(result.status), result.reason, result.transaction.c_str());
+    return result;
+}
+
 } // namespace
+
+home_recovery::Report installHome(std::span<const std::uint8_t> home, std::span<const std::uint8_t> signedHeader,
+                                  std::string_view basis, std::string_view target,
+                                  const home_recovery::Digest& npdm, const home_recovery::Digest& romfs) {
+    return homeStorage([&](auto& storage) { return home_recovery::install(storage, home, signedHeader, basis, target, npdm, romfs); });
+}
+home_recovery::Report inspectHomeRecovery() { return homeStorage(home_recovery::inspect); }
+home_recovery::Report startHomeRecovery() { return homeStorage(home_recovery::startup); }
+home_recovery::Report confirmHomeRecovery(std::string_view trial) {
+    return homeStorage([&](auto& storage) { return home_recovery::confirm(storage, trial); });
+}
 
 CommitResult installFiles(Module module, const std::vector<Entry>& entries, std::atomic_uint* progress) {
     const char* slug = nullptr;
     std::string expectedActivation;
-    const bool homeBinary = module == Module::HomeUpdate;
     const bool resources = module == Module::PyroResources;
-    const bool homeUpdate = homeBinary || resources;
+    const bool homeUpdate = resources;
     const auto advance = [&](unsigned percent) {
         if (progress) progress->store(percent, std::memory_order_relaxed);
     };
@@ -418,9 +444,7 @@ CommitResult installFiles(Module module, const std::vector<Entry>& entries, std:
             expectedActivation = pyro_assets::PreviewTarget;
             break;
         case Module::HomeUpdate:
-            slug = "home-update";
-            expectedActivation = home_update::Target;
-            break;
+            return {}; // Native HOME must use installHome and its persistent journal.
     }
 
     CommitResult result;
@@ -429,13 +453,7 @@ CommitResult installFiles(Module module, const std::vector<Entry>& entries, std:
         diag.fail("validate-plan", {}, "NBX_INVALID_PLAN");
         return result;
     }
-    if (homeBinary && ((entries.size() != 1 && entries.size() != 3) ||
-            entries.back().relative != expectedActivation || entries.back().data.size() < 4 ||
-            std::memcmp(entries.back().data.data(), "NSO0", 4) != 0)) {
-        diag.fail("validate-home-update-plan", {}, "NBX_INVALID_PLAN");
-        return result;
-    }
-    if (resources || (homeBinary && entries.size() == 3)) {
+    if (resources) {
         const auto isAsset = [](const Entry& entry, const char* path, bool activate) {
             return entry.relative == path && !entry.directory && entry.activation == activate && !entry.preserveExisting &&
                    entry.data.size() <= pyro_assets::MaxImage && home_update::jpeg(entry.data);
@@ -527,10 +545,6 @@ CommitResult installFiles(Module module, const std::vector<Entry>& entries, std:
         if (!makeParents(diag, *sd, target, false)) return result;
         const auto original = fingerprint(diag, *sd, target);
         if (original.kind == Kind::Error) return result;
-        if (homeBinary && isActivation && original.kind != Kind::File) {
-            diag.fail("verify-existing-home", target, "NBX_HOME_MISSING");
-            return result;
-        }
         const auto installed = fingerprint(entry.data);
         Step step{&entry, original, installed};
         const bool same = original == installed;

@@ -8,10 +8,11 @@
 
 namespace home_update {
 
+inline constexpr bool OnlineInstallEnabled = false;
 inline constexpr char Repository[] = "NebuloxLabs/NebuloxOS";
 inline constexpr char LocalFile[] = "sdmc:/NEBULOX/updates/NEBULOX-UPDATE.nbxu";
 
-enum class Status { Ready, Installed, Current, Network, Untrusted, Environment, NoPublicRelease, Missing, Incompatible, Storage, RolledBack, Recovery };
+enum class Status { Ready, Installed, Current, Network, Untrusted, Environment, NoPublicRelease, Missing, Incompatible, Storage, RolledBack, Recovery, RecoveryBackend, SignatureInvalid, PayloadInvalid, VersionOnly, OnlineDisabled };
 struct Report {
     Status status;
     std::optional<Offer> offer{};
@@ -35,5 +36,9 @@ Report download(const Report& offer, std::atomic_uint& percent);
 Report check(const std::string& file);
 Report install(const Report& approved, std::atomic_uint& percent);
 bool deleteDownload(const Report& approved);
+const home_recovery::Report& recoveryAtStartup();
+const home_recovery::Report& currentBootRecovery();
+bool canConfirmRecoveryBoot();
+bool confirmRecoveryBoot();
 
 } // namespace home_update

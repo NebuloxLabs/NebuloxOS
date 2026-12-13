@@ -1,0 +1,9 @@
+{
+  "libnx": "b156b4774fb2df7b93402169509266da7547fc4c",
+  "control": "6e0e1de633eec601fb527aadb602abe3bc817541",
+  "control/arc": "ca625b36db7ebc69aad861d0f6d440a3af5d4423",
+  "control/libs/Atmosphere-libs": "75c688910baf76c0f5e62a3a7fe90bc0dc7f70a1",
+  "control/libs/json": "55f93686c01528224f448c19128836e7df245f72",
+  "control/libs/libnx-ext": "ddd3977033f81af583fe05d34a8feacb09c0c3e9",
+  "control/libs/zip": "1682607f8a6b748587f7bba354553f1af3849e84"
+}

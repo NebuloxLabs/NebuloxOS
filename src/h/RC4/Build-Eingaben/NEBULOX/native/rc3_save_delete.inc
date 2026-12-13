@@ -65,7 +65,7 @@
         saveDeletion_.reset();
         navigation_.blockHeld();
         row_ = 2;
-        column_ = 0;
+        column_ = 1;
         controlCount_ = 0;
     }
 
@@ -111,6 +111,10 @@
             return;
         }
         closeOverlay();
+        const int previousRow = row_;
+        const auto previousPage = reportPage_;
         openManagement(Section::Saves);
+        reportPage_ = previousPage;
+        saveReloadFocusRow_ = previousRow;
         notice("Ausgewählter Spielstand gelöscht.");
     }

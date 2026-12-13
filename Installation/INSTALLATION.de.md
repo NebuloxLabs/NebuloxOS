@@ -1,25 +1,9 @@
-# NEBULØX OS 1.0.6 · Genesis Edition · Overlay B installieren
+# NEBULØX OS 1.0.7 · Genesis Edition · Installation
 
-### Wichtiger Hinweis zur Firmware-Kompatibilität
+Dieses manuelle Overlay setzt eine funktionierende Hekate-/Atmosphère-Installation mit emuMMC voraus. Prüfstand sind Hekate 6.5.5 / Nyx 1.9.5, Atmosphère 1.12.2, uLaunch 1.2.6 und Switch-Firmware 23.0.0. Für die vollständige Network-Shield-Funktion einschließlich c-ares ist mindestens Firmware 23.0.0 erforderlich. Vor Netzwerk- und Downloadtests Datum, Uhrzeit und Zeitzone in Hekate und im System prüfen.
 
-Für den vollständigen Funktionsumfang von NEBULØX Network Shield 2.0 wird Nintendo Switch Systemsoftware 23.0.0 oder neuer benötigt. Auf älterer Firmware fehlt die asynchrone c-ares-DNS-Prüfung. Bei einem Hardwaretest mit Firmware 19.0.0 startete HOME, die Legacy-DNS-Prüfung blockierte 35/35 und c-ares wurde korrekt als „Nicht unterstützt“ angezeigt. Unter Firmware 23.0.0 blockierten beide DNS-Prüfverfahren auf echter Hardware jeweils 35/35 der getesteten Nintendo-Domains. Wir empfehlen mindestens Firmware 23.0.0. Für zukünftige Firmware-Versionen liegt keine pauschale Funktionsbestätigung vor.
-
-### Wichtig: Datum, Uhrzeit und Netzwerkschutz
-
-Prüfe Datum und Uhrzeit sowohl in Hekate als auch in den Nintendo-Switch-Systemeinstellungen. Stelle dort auch die korrekte Zeitzone ein. Falsche Werte können HTTPS-Verbindungen und Zertifikatsprüfungen, Downloads für MissionControl und Overclocking, DNS-Schutzprüfungen, Network-Shield-Statusmeldungen und Update-Abfragen beeinträchtigen.
-
-Auf echter Hardware funktionierten die beanstandeten Netzwerkfunktionen wieder, nachdem die Konsole von Firmware 21.2.0 auf 23.0.0 aktualisiert und das auf 2019 stehende Systemdatum korrigiert worden war. Die genaue interne Ursache der Network-Shield-Statusmeldung wurde nicht abschließend nachgewiesen. Prüfe bei Netzwerk- oder Downloadproblemen zuerst Firmware-Version, Datum, Uhrzeit und Zeitzone.
-
-Das 11-Dateien-Overlay und der zugehörige HOME-Quellsatz gehören zum selben Release-Kandidaten. Vor der Installation den SHA-256 des ZIPs und anschließend die 11 Einträge gegen das Dateimanifest prüfen.
-
-## CLEAN auf einer funktionierenden Testkarte
-
-1. Bestehende Karte und emuMMC sichern. Für die Neuinstallation eine separate Testkarte mit funktionsfähiger Test-emuMMC verwenden.
-2. Hekate 6.5.5 / Nyx 1.9.5, Atmosphère 1.12.2 mit hbloader 2.4.5, hbmenu 3.6.1 und Haze sowie uLaunch 1.2.6 direkt von Upstream beziehen. Archiv-Hashes und Speicherorte stehen in [UPSTREAM-BEZUG.tsv](UPSTREAM-BEZUG.tsv). Das optionale separate hbmenu-Archiv wird bei vorhandenem Atmosphère-Paket nicht benötigt.
-3. Die versionsgenauen Upstream-Dateien installieren. Das originale Hekate-Payload unter `payload.bin` und `atmosphere/reboot_payload.bin` verwenden. `bootloader/update.bin` kommt unverändert aus dem Hekate-ZIP.
-4. Vorhandene Startprofile und die emuMMC-Hostsdatei sichern. Die 11 Overlay-Dateien in das Wurzelverzeichnis der Karte kopieren. `main`, `main.npdm` und `romfs.bin` stammen dabei aus demselben Overlay.
-5. Test-emuMMC starten. HOME muss den SHA-256 `bfcbeb02092bd6f08581abc42740d05c3e5d6d62a2209bda04aea042721fa17a` haben.
-
-## UPGRADE und Rücksicherung
-
-Auf einer Sicherung des vorgesehenen Ausgangsstands arbeiten. Profile, Avatare, Einstellungen und Spielstände vor und nach dem Upgrade prüfen. Für ein bereits passendes Upstream-Setup das Overlay wie in Schritt 4 anwenden. Bei einem Fehler vollständig ausschalten und den gesicherten Kartenstand wiederherstellen. Der im Komplettpaket optionale USB-Begleiter ist in dieser Overlay-Variante nicht enthalten.
+1. Switch vollständig ausschalten. SD-Dateien und emuMMC vor der Installation sichern. Ein bestehendes HOME-Update-Journal vorher mit dem zugehörigen Verfahren abschließen. Eigene Hekate-Bootprofile und Hosts-Regeln separat sichern.
+2. Auf einer bereits vorbereiteten Testkarte bei Bedarf Hekate/Nyx, Atmosphère mit hbmenu und uLaunch aus den angegebenen Originalquellen bereitstellen. Archivversionen, Prüfsummen und Zielpfade stehen in [UPSTREAM-BEZUG.tsv](UPSTREAM-BEZUG.tsv). Das vorhandene emuMMC-Profil weiterverwenden.
+3. Das Overlay gegen `SHA256SUMS.txt` prüfen und in einen Arbeitsordner entpacken. Beim Upgrade von Genesis 1.0.6 B zuerst das enthaltene Recovery-uSystem unter `atmosphere/contents/0100000000001000/exefs.nsp` übernehmen, den Hash prüfen und einmal mit dem bisherigen HOME booten. Für eine direkte Installation auf einer vorbereiteten Karte sind Recovery-uSystem und die drei HOME-Dateien gemeinsam bereitzustellen.
+4. Switch vollständig ausschalten. Die Overlay-Dateien aus dem Arbeitsordner mit ihren Pfaden auf die SD übernehmen. Vor dem Überschreiben prüfen, ob `bootloader/hekate_ipl.ini` oder `atmosphere/hosts/emummc.txt` persönliche Einstellungen enthält. Eigene Einträge bei Bedarf gezielt übernehmen. `ulaunch/bin/uMenu/main`, `main.npdm` und `romfs.bin` gehören zusammen.
+5. Die vorgesehene emuMMC starten, Version 1.0.7 kontrollieren und den HOME-Hash mit `2224cb9bb8a2f22dc83df992e9073f2661b5ce51b3d54cc77d5f9c8d0fef5ace` vergleichen. Bei Bedarf bei ausgeschalteter Konsole die gesicherten SD-Dateien im Zusammenhang wiederherstellen. Der manuelle Dateitausch legt kein signiertes Übergangsjournal an.

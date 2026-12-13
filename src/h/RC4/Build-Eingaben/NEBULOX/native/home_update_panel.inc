@@ -1,4 +1,4 @@
-    enum class UpdateDialog { Offer, Notes, Confirm, Clean, Restart };
+    enum class UpdateDialog { Offer, Notes, Confirm, Clean, Restart, SecurityError };
     enum class UpdateWork { Resources, Check, Read, Fetch, Install, Erase };
     std::optional<home_update::ResourceState> installedResources_;
     std::string lastGitHubVersion_;
@@ -10,6 +10,7 @@
     home_update::Report updateVerified_{home_update::Status::Missing};
     home_update::Report updateInstalled_{home_update::Status::Missing};
     std::optional<UpdateWork> updateWork_;
+    std::optional<Control> updateCheckFocus_;
     std::atomic_uint updatePercent_{0};
     std::string updateStatus_;
     Uint64 nextUpdateCheck_ = 0;
@@ -27,10 +28,15 @@
         switch (status) {
             case Status::Current: return "Kein neueres kompatibles HOME-Update verfügbar.";
             case Status::Network: return "GitHub-Abruf fehlgeschlagen. Verbindung und Datum prüfen.";
+            case Status::SignatureInvalid: return "Die Signatur des Update-Pakets ist ungültig.";
+            case Status::PayloadInvalid: return "Die HOME-Nutzlast stimmt nicht mit der signierten Prüfsumme überein.";
+            case Status::VersionOnly: return "Öffentliche GitHub-Version gelesen. Keine Paketfreigabe geprüft.";
+            case Status::OnlineDisabled: return "Online-Updates sind bis zur Übergangsabnahme deaktiviert.";
             case Status::Untrusted: return "Paket abgelehnt. Signatur, Metadaten oder Prüfsumme sind ungültig.";
             case Status::NoPublicRelease: return "In der offiziellen Quelle ist kein öffentlicher Release abrufbar.";
             case Status::Missing: return "Kein signiertes Update-Paket gefunden. Für lokale Updates NEBULOX/updates prüfen.";
             case Status::Incompatible: return "Das Update passt nicht zu dieser HOME-Version oder SD-Installation.";
+            case Status::RecoveryBackend: return "Der geprüfte Recovery-Startpfad fehlt. Das HOME-Update wurde nicht installiert.";
             case Status::Environment: return "Für diese Installation muss emuMMC bestätigt sein.";
             case Status::Storage: return "SD-Zugriff fehlgeschlagen. Freien Speicher und SD-Karte prüfen.";
             case Status::RolledBack: return "Installation fehlgeschlagen. Der vorherige Stand wurde wiederhergestellt.";
@@ -48,7 +54,7 @@
 
     void queueUpdateDialog(UpdateDialog dialog) {
         if (overlay_ == Overlay::HomeUpdate ||
-            (overlay_ == Overlay::None && page_ == Page::Design && settingsPane_ == 5)) openUpdateDialog(dialog);
+            (overlay_ == Overlay::None && page_ == Page::Design && settingsPane_ == UpdatesSettingsPane)) openUpdateDialog(dialog);
         else updatePendingDialog_ = dialog;
     }
 
@@ -76,12 +82,21 @@
         }
         if (work == UpdateWork::Install && (updateInstalled_.offer || updateRecovery_ ||
                 updateVerified_.status != home_update::Status::Ready)) return;
+        if (work == UpdateWork::Fetch && !home_update::OnlineInstallEnabled) {
+            if (!automatic) updateStatus_ = updateError(home_update::Status::OnlineDisabled);
+            return;
+        }
         if (work == UpdateWork::Check) {
             verifiedUpdateScope_.reset();
             updateStatus_.clear();
         }
         if (work == UpdateWork::Check || work == UpdateWork::Fetch) {
             if (!onlineAllowed([this, work, automatic] { startUpdateWork(work, automatic); }, automatic)) return;
+        }
+        if (!automatic && (work == UpdateWork::Check || work == UpdateWork::Read) &&
+            page_ == Page::Design && settingsPane_ == UpdatesSettingsPane && overlay_ == Overlay::None) {
+            const auto* item = focusedControl();
+            if (item && item->action == Action::ReleaseCheck) updateCheckFocus_ = *item;
         }
         updatePercent_.store(0, std::memory_order_relaxed);
         updateWork_ = work;
@@ -107,6 +122,11 @@
                     resources = std::move(resources), cachedVersion = std::move(cachedVersion)]() mutable {
                 updatesBusy_ = false;
                 updateWork_.reset();
+                const auto focusBeforeCheck = std::exchange(updateCheckFocus_, std::nullopt);
+                if (focusBeforeCheck && page_ == Page::Design && settingsPane_ == UpdatesSettingsPane &&
+                    overlay_ == Overlay::None && (focus(activeSidebarRow(), 0) ||
+                                                   focus(focusBeforeCheck->row, focusBeforeCheck->column)))
+                    focusControl(*focusBeforeCheck);
                 installedResources_ = std::move(resources);
                 if (installedResources_->recovery) {
                     updateRecovery_ = true;
@@ -141,7 +161,7 @@
                     } else if (result.status == Status::Current) {
                         updateStatus_ = "Keine kompatible GitHub-Version verifiziert.";
                     }
-                    const bool contacted = ready || result.status == Status::Current ||
+                    const bool contacted = ready || result.status == Status::VersionOnly || result.status == Status::Current ||
                         result.status == Status::Missing || result.status == Status::NoPublicRelease;
                     if (contacted || result.status == Status::Network) noteShieldHttps(scope, contacted);
                     nextUpdateCheck_ = SDL_GetTicks64() + (contacted ? 6 * 60 : 15) * 60 * 1000ULL;
@@ -167,6 +187,13 @@
                         closeOverlay();
                     }
                 }
+                if (result.status == Status::SignatureInvalid || result.status == Status::PayloadInvalid) {
+                    updateVerified_ = {Status::Missing};
+                    updateOffer_ = {Status::Missing};
+                    updateNotificationPending_ = false;
+                    queueUpdateDialog(UpdateDialog::SecurityError);
+                    return;
+                }
                 if ((work == UpdateWork::Read || work == UpdateWork::Fetch) && ready) {
                     updateVerified_ = std::move(result);
                     updateStatus_ = work == UpdateWork::Fetch
@@ -187,6 +214,7 @@
             };
         });
         if (!updatesBusy_) {
+            updateCheckFocus_.reset();
             updateWork_.reset();
             updateStatus_ = "Aufgabe konnte nicht gestartet werden.";
         }
@@ -195,7 +223,7 @@
     void pollUpdates(Uint64 tick) {
         if (!canCheckGitHub()) verifiedUpdateScope_.reset();
         if (updatePendingDialog_ && overlay_ == Overlay::None && page_ == Page::Design &&
-                settingsPane_ == 5) {
+                settingsPane_ == UpdatesSettingsPane) {
             const auto dialog = *updatePendingDialog_;
             updatePendingDialog_.reset();
             openUpdateDialog(dialog);
@@ -205,6 +233,8 @@
             startUpdateWork(UpdateWork::Resources, true);
             return;
         }
+        const auto recovery = home_update::currentBootRecovery().status;
+        if (recovery == home_recovery::Status::BootTrial || recovery == home_recovery::Status::Manual) return;
         if (!preferences_.autoUpdate || updateInstalled_.offer || updateRecovery_ ||
                 overlay_ != Overlay::None || page_ != Page::Home || pendingGameHandoff_) return;
         if (updateNotificationPending_ && updateOffer_.offer && !updatesBusy_) {
@@ -225,7 +255,7 @@
             std::string phase;
             switch (work) {
                 case UpdateWork::Resources: phase = "Installierte Ressourcen werden geprüft …"; break;
-                case UpdateWork::Check: phase = "Signierte Updates werden gesucht …"; break;
+                case UpdateWork::Check: phase = "Öffentliche GitHub-Version wird gelesen …"; break;
                 case UpdateWork::Read: phase = "Signatur und SHA-256 werden geprüft …"; break;
                 case UpdateWork::Fetch:
                     phase = "Download · " + std::to_string(percent) + " %";
@@ -259,9 +289,7 @@
     }
 
     bool hasKnownGitHubUpdate() const {
-        if (!installedResources_ || installedResources_->recovery || lastGitHubVersion_.empty()) return false;
-        const auto& installed = installedResources_->version;
-        return home_update::newer(lastGitHubVersion_, installed.empty() ? NEBULOX_RELEASE_VERSION : installed);
+        return hasFreshGitHubVersion() && home_update::newer(lastGitHubVersion_, NEBULOX_RELEASE_VERSION);
     }
 
     void updateSettings(int x) {
@@ -274,32 +302,48 @@
         if (!lastGitHubVersion_.empty() && !currentCheck) checkedVersion += " · frühere Prüfung";
         ui_.label("Geprüfte GitHub-Version", x, 236, 22, Muted, 290);
         ui_.label(checkedVersion, x + 296, 236, 22, White, 502, Graphics::Content::Verbatim);
-        ui_.label("Verfügbares Update", x, 272, 22, Muted, 290);
-        ui_.label(available ? lastGitHubVersion_ : "–", x + 296, 270, available ? 26 : 22,
+        ui_.label("Neuere öffentliche Version", x, 272, 18, Muted, 290);
+        ui_.label(available ? lastGitHubVersion_ + " · nur Versionsinfo" : "–", x + 296, 270, 22,
                   available ? Cyan : Muted, 502, Graphics::Content::Verbatim);
         ui_.label("Updatequelle", x, 314, 18, Muted, 290);
         ui_.label(home_update::Repository, x + 296, 314, 18, White, 502, Graphics::Content::Verbatim);
-        if (updatesBusy_ || updateRecovery_ || updateInstalled_.offer) {
-            drawUpdateProgress(x, 356, 790);
-        } else if (!canCheckGitHub()) {
-            ui_.label("Online-Prüfung derzeit nicht möglich.", x, 356, 18, Muted, 790);
-        } else if (currentCheck && installedResources_ && installedResources_->version == lastGitHubVersion_) {
-            ui_.label("Du bist auf dem neuesten Stand", x, 356, 22, {106, 235, 171, 255}, 790);
-        } else if (!updateStatus_.empty()) {
-            drawUpdateProgress(x, 356, 790);
-        } else if (!currentCheck) {
-            ui_.label("Aktueller GitHub-Stand noch nicht bestätigt.", x, 356, 18, Muted, 790);
+        using namespace update_settings_controls;
+        const auto recovery = home_update::currentBootRecovery().status;
+        const bool trial = recovery == home_recovery::Status::BootTrial;
+        const bool recovering = updateRecovery_ || recovery == home_recovery::Status::Manual;
+        if (trial) {
+            ui_.label("HOME gestartet. Bitte bestätige, dass die Version funktioniert.", x, 350, 18, Cyan, 790);
+        } else if (recovering && updateStatus_.empty()) {
+            ui_.label("Wiederherstellung erforderlich. microSD am PC prüfen.", x, 350, 18, Muted, 790);
+        } else if (updatesBusy_ || !updateStatus_.empty()) {
+            drawUpdateProgress(x, 350, 790);
         }
-        if (updatesBusy_) return;
-        refButton({x, 443, 385, 52}, preferences_.autoUpdate ? "Automatische Prüfung · Ein" : "Automatische Prüfung · Aus",
-                  Action::ReleaseCheck, 0, 1, -1, 0);
-        refButton({x + 405, 443, 385, 52}, "Auf Updates prüfen", Action::ReleaseCheck, 0, 2, -1, 1);
-        if (!updateInstalled_.offer && !updateRecovery_)
-            refButton({x, 517, 385, 52}, "Lokales Update prüfen", Action::ReleaseCheck, 1, 1, -1, 2);
-        if (updateInstalled_.offer)
-            refButton({x + 405, 517, 385, 52}, "Neustart", Action::ReleaseCheck, 1, 2, -1, 4);
-        else if (available && !updateRecovery_)
-            refButton({x + 405, 517, 385, 52}, "Update installieren", Action::ReleaseCheck, 1, 2, -1, 3);
+        if (!home_update::OnlineInstallEnabled)
+            ui_.label("Online-Installation gesperrt. Die Versionsprüfung bleibt verfügbar.", x, 403, 18, Muted, 790);
+        else if (!canCheckGitHub())
+            ui_.label("Online-Prüfung derzeit nicht möglich.", x, 403, 18, Muted, 790);
+
+        for (const auto& control : controls(home_update::OnlineInstallEnabled, updatesBusy_, recovering,
+                                              trial, updateInstalled_.offer.has_value(), available)) {
+            const SDL_Rect box{x + (control.column - 1) * 405, 443 + (control.row - 1) * 64, 385, 52};
+            const char* label = "";
+            switch (control.command) {
+                case Automatic: label = preferences_.autoUpdate ? "Automatische Prüfung · Ein" : "Automatische Prüfung · Aus"; break;
+                case CheckOnline: label = "Auf Updates prüfen"; break;
+                case CheckLocal: label = "Lokales Update prüfen"; break;
+                case InstallOnline: label = "Update installieren"; break;
+                case Restart: label = "Neustart"; break;
+                case ConfirmBoot: break;
+            }
+            if (control.enabled) refButton(box, label, Action::ReleaseCheck, control.row, control.column, -1, control.command);
+            else {
+                ui_.panel(box);
+                ui_.centered(label, {box.x + 8, box.y, box.w - 16, box.h}, 18, Muted);
+            }
+        }
+        if (trial && home_update::canConfirmRecoveryBoot() && !updatesBusy_)
+            refButton({x, 577, 385, 52}, "HOME-Start bestätigen", Action::ReleaseCheck, 3, 1, -1, ConfirmBoot);
+
     }
 
     static constexpr std::size_t UpdateNotesRows = 6;
@@ -328,6 +372,15 @@
         ui_.rect({0, 0, Width, Height}, {0, 5, 12, 170});
         ui_.panel({100, 75, 1080, 570});
         const auto kind = *updateDialog_;
+        if (kind == UpdateDialog::SecurityError) {
+            ui_.label("Update aus Sicherheitsgründen abgelehnt", 135, 105, 34, White, 1010);
+            ui_.line(135, 161, 1145, 161, paletteDivider());
+            ui_.label(updateStatus_, 135, 218, 22, White, 1010);
+            ui_.label("Native HOME bleibt installiert. Verwende ein unverändertes, offiziell signiertes Paket.",
+                      135, 264, 19, Muted, 1010);
+            refButton({135, 566, 260, 50}, "Verstanden", Action::ReleaseCheck, 0, 0, -1, 10);
+            return;
+        }
         const auto detailSource = kind == UpdateDialog::Notes ? updateNotesReturn_ : kind;
         const auto* report = detailSource == UpdateDialog::Confirm ? &updateVerified_ :
             (kind == UpdateDialog::Clean || kind == UpdateDialog::Restart) ? &updateInstalled_ : &updateOffer_;
@@ -404,7 +457,7 @@
                 refButton({135, 566, 270, 50}, "Später", Action::ReleaseCheck, 0, 0, -1, 10);
                 refButton({875, 566, 270, 50}, "Jetzt neu starten", Action::ReleaseCheck, 0, 1, -1, 15);
                 break;
-            case UpdateDialog::Notes: break;
+            case UpdateDialog::Notes: case UpdateDialog::SecurityError: break;
         }
     }
 
@@ -425,19 +478,38 @@
             else if (kind == UpdateDialog::Notes && command == 17) ++updateNotesPage_;
             return;
         }
-        if (page_ != Page::Design || settingsPane_ != 5 || overlay_ != Overlay::None) return;
-        if (command == 0) {
+        if (page_ != Page::Design || settingsPane_ != UpdatesSettingsPane || overlay_ != Overlay::None) return;
+        const auto recovery = home_update::currentBootRecovery().status;
+        if (command == update_settings_controls::ConfirmBoot && home_update::canConfirmRecoveryBoot()) {
+            if (home_update::confirmRecoveryBoot()) {
+                updateRecovery_ = false;
+                updateStatus_ = "HOME-Start bestätigt.";
+            } else {
+                updateRecovery_ = true;
+                updateStatus_ = "HOME-Start konnte nicht bestätigt werden. microSD am PC prüfen.";
+            }
+            notice(updateStatus_);
+            return;
+        }
+        const auto options = update_settings_controls::controls(home_update::OnlineInstallEnabled, updatesBusy_,
+            updateRecovery_ || recovery == home_recovery::Status::Manual, recovery == home_recovery::Status::BootTrial,
+            updateInstalled_.offer.has_value(), hasKnownGitHubUpdate());
+        if (std::ranges::none_of(options, [command](const auto& option) {
+            return option.enabled && option.command == command;
+        })) return;
+
+        if (command == update_settings_controls::Automatic) {
             preferences_.autoUpdate = !preferences_.autoUpdate;
             if (preferences_.autoUpdate) nextUpdateCheck_ = 0;
             else updateNotificationPending_ = false;
             savePreferences();
-        } else if (command == 1) startUpdateWork(UpdateWork::Check);
-        else if (command == 2 && !updateInstalled_.offer && !updateRecovery_) startUpdateWork(UpdateWork::Read);
-        else if (command == 3 && hasKnownGitHubUpdate() && !updateRecovery_) {
+        } else if (command == update_settings_controls::CheckOnline) startUpdateWork(UpdateWork::Check);
+        else if (command == update_settings_controls::CheckLocal) startUpdateWork(UpdateWork::Read);
+        else if (command == update_settings_controls::InstallOnline) {
             if (hasFreshGitHubVersion() && updateOffer_.offer &&
                     updateOffer_.offer->target == lastGitHubVersion_) {
                 openUpdateDialog(UpdateDialog::Offer);
                 startUpdateWork(UpdateWork::Fetch);
             } else startUpdateWork(UpdateWork::Check);
-        } else if (command == 4 && updateInstalled_.offer) openUpdateDialog(UpdateDialog::Restart);
+        } else if (command == update_settings_controls::Restart) openUpdateDialog(UpdateDialog::Restart);
     }

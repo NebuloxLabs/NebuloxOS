@@ -1,0 +1,48 @@
+diff --git a/projects/uSystem/source/main.cpp b/projects/uSystem/source/main.cpp
+index 2d6aca3..ce9bbd8 100644
+--- a/projects/uSystem/source/main.cpp
++++ b/projects/uSystem/source/main.cpp
+@@ -17,6 +17,9 @@
+ #include <queue>
+ #include <unordered_set>
+ 
++extern "C" int nebuloxRecoveryBeforeHome(const char** reason);
++extern "C" bool nebuloxRecoveryMayRelaunchHome();
++
+ extern "C" {
+ 
+     extern u32 __nx_applet_type;
+@@ -451,7 +454,20 @@ namespace {
+         }
+     }
+ 
++    int g_NebuloxRecoveryState = 0;
++    bool g_NebuloxFirstLaunch = true;
++    bool g_NebuloxRelaunchLogged = false;
++
+     Result LaunchMenu(const ul::smi::MenuStartMode st_mode) {
++        if (g_NebuloxRelaunchLogged || g_NebuloxRecoveryState < 0 ||
++            (g_NebuloxRecoveryState == 1 && !g_NebuloxFirstLaunch && !nebuloxRecoveryMayRelaunchHome())) {
++            if (!g_NebuloxRelaunchLogged) {
++                UL_LOG_WARN("[NEBULOX-uSystem-recovery] HOME launch held; use Nyx SD/Windows recovery.");
++                g_NebuloxRelaunchLogged = true;
++            }
++            return 0;
++        }
++        g_NebuloxFirstLaunch = false;
+         g_LastLibraryAppletLaunchedNotMenu = false;
+         UpdateStatus();
+ 
+@@ -1602,6 +1618,12 @@ namespace ams {
+         // Initialize everything
+         Initialize();
+ 
++        if (g_AmsIsEmuMMC.load()) {
++            const char* reason = "unknown";
++            g_NebuloxRecoveryState = nebuloxRecoveryBeforeHome(&reason);
++            UL_LOG_INFO("[NEBULOX-uSystem-recovery] decision=%d reason=%s", g_NebuloxRecoveryState, reason);
++        }
++
+         UL_LOG_INFO("Hello World from uSystem! Launching uMenu...");
+ 
+         // After having initialized everything, launch our menu
