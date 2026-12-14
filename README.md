@@ -8,12 +8,59 @@ NEBULØX OS is a free, independent Nintendo Switch homebrew project. Genesis Edi
 
 **[Official v1.0.7 release](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7)** · [Installation guide](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/INSTALLATION.en.md) · [SHA-256 checksums](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/SHA256SUMS.txt)
 
-## What’s new in 1.0.7
+## Features in 1.0.7
 
-- **Recovery before HOME starts.** A transaction journal and SHA-256 checks allow recovery to restore a verified HOME backup. Switch hardware testing confirmed the signed local transition from Genesis 1.0.6 B, manual boot confirmation, and automatic rollback.
-- **Clearer Wi-Fi scanning.** Compatible entries with the same SSID are grouped, with connection status and signal strength. The Network menu opens native Nintendo Quick Settings for airplane mode.
-- **Date, time and navigation.** Numeric entry, time zone selection, and the native automatic clock setting. 1.0.7 also improves focus navigation, UTF-8 rendering, and the update interface.
-- **Management from HOME.** Back up, restore, transfer and selectively delete saves. Create users, edit nicknames and avatars, and manage parental controls. Homebrew management, a file manager, cheats, MissionControl, overclocking and fan controls are also available.
+### Native HOME
+
+uLaunch-based HOME replacement with Premium Cyber Glass, 3D Coverflow and Glass Grid. Controller and touch input, handheld and TV profiles, animations and menu effects. Custom boot screen and soundtrack, quick menu, favourites, game collections and play statistics. The screenshot album displays existing captures.
+
+### Character and theme engine
+
+Six character designs with distinct artwork, plus Blue, Eclipse, Aurora, Crimson and Galaxy. Supports custom wallpapers, theme previews, translucent glass effects and adjustable animations.
+
+### Recovery and updates
+
+Signed local HOME packages use ECDSA P-256, SHA-256, version checks and compatibility checks. Installation backs up the previous HOME and records a transaction journal. Pre-HOME recovery can restore a verified backup when HOME is missing or damaged, replacement is interrupted, or boot is left unconfirmed. NebuloxBridge is the Windows helper for the tested local migration; NebuloxRecovery is the offline recovery tool. These tools were used in the private acceptance workflow. The GitHub version check is read-only. Online installation is disabled.
+
+### Network Shield 2.0
+
+emuMMC-specific hosts configuration for Atmosphère DNS-MITM. Legacy and asynchronous c-ares DNS checks, configuration validation, status, diagnostics, event log and export. On firmware 23.0.0, both methods blocked all 35 Nintendo domains tested. The result covers the tested DNS paths and targets. Other resolution paths, direct IP connections and future destinations are outside its scope. It provides no guarantee against account or console bans.
+
+### Networking and system settings
+
+Wi-Fi scanning, saved profiles, SSID grouping, signal strength, connection status and network information. Airplane mode through Nintendo Quick Settings. Numeric date and time entry, automatic clock setting, time zones, audio, controllers, system information, and firmware and Atmosphère detection. Sleep, restart and power off.
+
+### Save management
+
+Back up, restore, selectively delete and transfer saves locally between two Switch consoles. Pairing, encrypted TLS transport, SHA-256 integrity verification and progress reporting. Restore is subject to title, version and destination checks.
+
+### File browser and gallery
+
+Browse SD directories, inspect filenames and sizes, and open supported media. USB file access uses separately supplied Haze when available. General copying, deletion and installation in the built-in file browser are unavailable in 1.0.7.
+
+### Cheat System Utility
+
+Import and use local cheat data offline, search online, match by title ID and build ID, and select, enable or disable cheats with persistent states. The installation workflow generates Atmosphère-compatible cheat files from the confirmed selection.
+
+### Homebrew and mods
+
+Find and launch homebrew from the SD card. Integrated download paths for supported components. Manage, verify and install local and online mods for supported titles. Availability depends on the module and context.
+
+### Performance and accessories
+
+Manage and update overclocking, configure performance profiles, view temperatures and available fan readings, and use fan controls. Manage and update MissionControl. Controller compatibility depends on the installed MissionControl version.
+
+### Users and parental controls
+
+Create local users and edit nicknames and avatars through native dialogs. PIN-based parental controls protect selected areas and features, including optional restrictions on save deletion. User deletion is planned for 1.0.8.
+
+### Additional system tools
+
+System and storage overview, diagnostic report and rescue mode. Back up and restore NEBULØX settings, themes and favourites separately.
+
+## Hardware verification
+
+Switch hardware tests confirmed recovery with missing or damaged HOME files, interrupted replacement and missing boot confirmation, rejection of damaged backups and unreadable journals, and the signed local transition with durable confirmation. Wi-Fi grouping and persistence of the date and airplane mode after restart were also confirmed. Release files, corresponding source and licence material were checked with SHA-256. Hardware, host and build results are recorded separately.
 
 ## Hardware gallery
 
@@ -26,7 +73,7 @@ NEBULØX OS is a free, independent Nintendo Switch homebrew project. Genesis Edi
 
 ### Historical hardware captures
 
-Earlier development builds of the local update interface.
+Earlier development captures of local updates and date settings.
 
 <table>
   <tr>
@@ -34,6 +81,10 @@ Earlier development builds of the local update interface.
     <td width="50%"><a href="docs/screenshots/historical-update-restart.jpg"><img src="docs/screenshots/historical-update-restart.jpg" alt="Boot after the local test update" width="420"></a><br><strong>Boot after the local test update</strong><br>Archived capture of 1.0.6-TEST.</td>
   </tr>
 </table>
+
+[![Date, time and time zone](docs/screenshots/historical-date-and-time.jpg)](docs/screenshots/historical-date-and-time.jpg)
+
+**Date, time and time zone.** Archive capture from 1.0.7 development.
 
 ## Six character designs
 
@@ -61,3 +112,13 @@ Full Network Shield 2.0 functionality, including asynchronous c-ares DNS verific
 The GitHub version check is read-only. **Online installation remains disabled pending separate acceptance.** See the [release notes](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7) for the occasional boot-logo hang.
 
 [Media and credits](docs/screenshots/MEDIA.md)
+
+## Roadmap for 1.0.8
+
+[Planned work](docs/ROADMAP-1.0.8.md).
+
+## Project and credits
+
+NEBULØX is an integrated HOME replacement with a custom interface and system tools. NebuloxLabs develops the interface, management features and recovery integration. uLaunch provides the HOME foundation. Atmosphère supplies services including DNS-MITM. Hekate and Nyx are separately sourced boot and maintenance components.
+
+[uLaunch](https://github.com/XorTroll/uLaunch) · [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) · [Hekate / Nyx](https://github.com/CTCaer/hekate) · [libnx](https://github.com/switchbrew/libnx) · [SDL](https://github.com/libsdl-org/SDL)
