@@ -64,27 +64,28 @@ Switch hardware tests confirmed recovery with missing or damaged HOME files, int
 
 ## Hardware gallery
 
-<table>
-  <tr>
-    <td width="50%"><a href="docs/screenshots/airplane-mode.jpg"><img src="docs/screenshots/airplane-mode.jpg" alt="Airplane mode in Network settings" width="420"></a><br><strong>Airplane mode in Network settings</strong><br>Captured during 1.0.7 hardware testing.</td>
-    <td width="50%"><a href="docs/screenshots/system-information.jpg"><img src="docs/screenshots/system-information.jpg" alt="System information" width="420"></a><br><strong>System information</strong><br>Native HOME 1.0.7 on Switch firmware 23.0.0.</td>
-  </tr>
-</table>
-
-### Historical hardware captures
-
-Earlier development captures of local updates and date settings.
+Captured on Nintendo Switch hardware running the private 1.0.7.1 Global Language Fix test build. Personal information has been redacted.
 
 <table>
   <tr>
-    <td width="50%"><a href="docs/screenshots/historical-signature-check.jpg"><img src="docs/screenshots/historical-signature-check.jpg" alt="Signature and SHA-256 checks" width="420"></a><br><strong>Signature and SHA-256 checks</strong><br>Archived capture of 1.0.5 before the local test update.</td>
-    <td width="50%"><a href="docs/screenshots/historical-update-restart.jpg"><img src="docs/screenshots/historical-update-restart.jpg" alt="Boot after the local test update" width="420"></a><br><strong>Boot after the local test update</strong><br>Archived capture of 1.0.6-TEST.</td>
+    <td width="50%"><a href="docs/screenshots/en/01-display-and-appearance.png"><img src="docs/screenshots/en/01-display-and-appearance.png" alt="Display and appearance" width="420"></a><br><strong>Display and appearance</strong><br>Theme Centre, six character designs and visual settings.</td>
+    <td width="50%"><a href="docs/screenshots/en/03-language.png"><img src="docs/screenshots/en/03-language.png" alt="Language selection" width="420"></a><br><strong>Language selection</strong><br>German, English, Spanish, Polish and Russian interface settings.</td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/en/02-network.png"><img src="docs/screenshots/en/02-network.png" alt="Network settings" width="420"></a><br><strong>Network settings</strong><br>Wi-Fi controls, airplane mode through Nintendo Quick Settings and the Network Shield entry.</td>
+    <td width="50%"><a href="docs/screenshots/en/06-users.png"><img src="docs/screenshots/en/06-users.png" alt="User settings" width="420"></a><br><strong>User settings</strong><br>Create and edit local users, with names and profile pictures redacted.</td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/en/04-data-management.png"><img src="docs/screenshots/en/04-data-management.png" alt="Data management" width="420"></a><br><strong>Data management</strong><br>Save transfer, backup, restoration and transfer history.</td>
+    <td width="50%"><a href="docs/screenshots/en/08-updates.png"><img src="docs/screenshots/en/08-updates.png" alt="Updates" width="420"></a><br><strong>Updates</strong><br>Version checks and local update controls. Online installation is disabled.</td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/en/14-controller-center.png"><img src="docs/screenshots/en/14-controller-center.png" alt="Controller Center" width="420"></a><br><strong>Controller Center</strong><br>MissionControl status, controller settings and current input.</td>
+    <td width="50%"><a href="docs/screenshots/en/09-system-information.png"><img src="docs/screenshots/en/09-system-information.png" alt="System information" width="420"></a><br><strong>System information</strong><br>Native HOME, firmware and library versions on the test console.</td>
   </tr>
 </table>
 
-[![Date, time and time zone](docs/screenshots/historical-date-and-time.jpg)](docs/screenshots/historical-date-and-time.jpg)
-
-**Date, time and time zone.** Archive capture from 1.0.7 development.
+[Browse all 22 English hardware screenshots](docs/screenshots/en/README.md)
 
 ## Six character designs
 
