@@ -7,7 +7,7 @@
 namespace localization {
 
 enum class Language : std::uint8_t { German, English, Spanish, Polish, Russian };
-enum class Content : std::uint8_t { Interface, Verbatim, LanguageName };
+enum class Content : std::uint8_t { Interface, Verbatim, LanguageName, Localized };
 
 inline constexpr Language Languages[]{Language::German, Language::English, Language::Spanish,
                                       Language::Polish, Language::Russian};

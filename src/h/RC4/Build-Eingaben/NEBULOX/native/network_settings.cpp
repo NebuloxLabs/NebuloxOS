@@ -1,4 +1,6 @@
 #include "network_settings.hpp"
+#include "wifi_scan_record.hpp"
+#include "wifi_row_match.hpp"
 
 #include <algorithm>
 #include <array>
@@ -132,37 +134,49 @@ Result savedWifiProfiles(std::vector<Profile>& profiles) {
     u32 address = 0;
     const bool haveCurrent = R_SUCCEEDED(nifmGetCurrentNetworkProfile(&current)) &&
         R_SUCCEEDED(nifmGetCurrentIpAddress(&address)) && address;
+    NifmInternetConnectionType currentType{};
+    NifmInternetConnectionStatus currentStatus{};
+    u32 signal{};
+    const auto connectedStrength = haveCurrent &&
+        R_SUCCEEDED(nifmGetInternetConnectionStatus(&currentType, &signal, &currentStatus)) &&
+        currentType == NifmInternetConnectionType_WiFi &&
+        currentStatus == NifmInternetConnectionStatus_Connected && signal <= 3 ?
+        std::optional(static_cast<u8>(signal)) : std::nullopt;
+
     for (s32 i = 0; i < std::clamp<s32>(count, 0, static_cast<s32>(entries.size())); ++i) {
         const auto& entry = entries[static_cast<size_t>(i)];
         if (entry.interfaceType != NifmInternetConnectionType_WiFi) continue;
-        const auto length = std::min<size_t>(entry.ssidLength, sizeof(entry.ssid));
-        const std::string ssid(entry.ssid, length);
+        const auto length = entry.ssidLength <= sizeof(entry.ssid) ? entry.ssidLength : 0;
+        std::string ssid(entry.ssid, length);
+        const bool connected = haveCurrent && std::memcmp(&current.uuid, &entry.id, sizeof(Uuid)) == 0;
+        const auto& wireless = current.wireless_setting_data;
+        if (connected && wireless.ssid_len > 0 && wireless.ssid_len <= 32)
+            ssid.assign(wireless.ssid, wireless.ssid_len);
         auto name = displaySsid(ssid);
         if (name.empty()) name = displaySsid(std::string_view(entry.name, strnlen(entry.name, sizeof(entry.name))));
         if (name.empty()) name = "Gespeichertes WLAN ohne sichtbaren Namen";
-        const bool connected = haveCurrent && std::memcmp(&current.uuid, &entry.id, sizeof(Uuid)) == 0;
         std::optional<bool> secured;
         if (entry.encryption >= 1 && entry.encryption <= 4) secured = entry.encryption != 1;
-        profiles.push_back({entry.id, std::move(name), connected, ssid, secured});
+        const auto securityProfile = secured == false ? u16{0} :
+            static_cast<u16>((entry.authentication << 8) | entry.encryption);
+        profiles.push_back({entry.id, std::move(name), connected, ssid, secured,
+                            connected ? connectedStrength : std::nullopt, securityProfile});
     }
     return 0;
 }
 
 std::vector<WifiRow> wifiRows(const std::vector<Profile>& profiles, const std::vector<AccessPoint>& accessPoints) {
+    const auto groups = wifiGroups(std::span(profiles), std::span(accessPoints));
     std::vector<WifiRow> rows;
-    for (size_t index = 0; index < profiles.size(); ++index) {
-        const auto& profile = profiles[index];
-        const auto found = std::find_if(accessPoints.begin(), accessPoints.end(), [&](const AccessPoint& point) {
-            return point.ssid == profile.ssid && profile.secured == point.secured;
-        });
-        const auto strength = found != accessPoints.end() ? std::optional(found->strength) : std::nullopt;
-        rows.push_back({profile.name, index, strength, profile.secured, profile.connected});
-    }
-    for (const auto& point : accessPoints) {
-        const auto saved = std::any_of(profiles.begin(), profiles.end(), [&](const Profile& profile) {
-            return profile.ssid == point.ssid && profile.secured == point.secured;
-        });
-        if (!saved) rows.push_back({point.name, {}, point.strength, point.secured});
+    rows.reserve(groups.size());
+    for (const auto& group : groups) {
+        const auto* profile = group.profile ? &profiles[*group.profile] : nullptr;
+        const auto* point = group.strongestPoint ? &accessPoints[*group.strongestPoint] : nullptr;
+        const bool found = point && !point->ssid.empty();
+        auto strength = profile ? profile->connectedStrength : std::nullopt;
+        if (!strength && found) strength = point->strength;
+        rows.push_back({profile ? profile->name : point->name, group.profile, strength, group.secured,
+                        profile && profile->connected, !profile && !found, found});
     }
     std::stable_sort(rows.begin(), rows.end(), [](const WifiRow& left, const WifiRow& right) {
         if (left.connected != right.connected) return left.connected;
@@ -205,7 +219,7 @@ Result WifiScan::poll(std::vector<AccessPoint>& accessPoints, bool& complete) {
     if (R_SUCCEEDED(rc) && processing == 1) return 0;
     if (R_SUCCEEDED(rc) && processing != 0) rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
     if (R_SUCCEEDED(rc)) rc = serviceDispatch(&request_, 2); // GetResult
-    std::array<std::array<u8, 0x34>, 128> records{};
+    std::array<ScanRecord, 128> records{};
     s32 count = 0;
     if (R_SUCCEEDED(rc))
         rc = serviceDispatchOut(nifmGetServiceSession_GeneralService(), 35, count, // GetScanData
@@ -219,27 +233,29 @@ Result WifiScan::poll(std::vector<AccessPoint>& accessPoints, bool& complete) {
     stats_.records = static_cast<unsigned>(std::min(count, static_cast<s32>(records.size())));
     for (size_t index = 0; index < stats_.records; ++index) {
         const auto& record = records[static_cast<size_t>(index)];
-        const auto length = record[0];
-        const auto strength = record[0x2c];
-        if (length > 32 || strength > 3 || record[0x30] > 1 || record[0x31] > 1) {
-            ++stats_.invalid;
-            continue;
+        const auto decoded = readScanRecord(record);
+        stats_.shortest = std::min(stats_.shortest, unsigned(decoded.length));
+        stats_.longest = std::max(stats_.longest, unsigned(decoded.length));
+        if (decoded.flagEncodingUnknown) ++stats_.unknownFlags;
+        if (decoded.securityEncodingUnknown) ++stats_.unknownSecurity;
+        switch (decoded.kind) {
+            case ScanRecordKind::BadLength: ++stats_.badLength; continue;
+            case ScanRecordKind::BadSignal: ++stats_.badSignal; continue;
+            case ScanRecordKind::Empty: ++stats_.empty; continue;
+            case ScanRecordKind::Hidden: ++stats_.hidden; continue;
+            case ScanRecordKind::Named: break;
         }
-        if (!record[0x30]) continue;
-        const std::string ssid(reinterpret_cast<const char*>(record.data() + 1), length);
+        const std::string ssid(reinterpret_cast<const char*>(record.data() + 1), decoded.length);
         auto name = displaySsid(ssid);
         if (name.empty()) {
-            ++stats_.unnamed;
+            ++stats_.unreadable;
             continue;
         }
-        const bool secured = record[0x31] != 0;
-        const auto previous = std::find_if(accessPoints.begin(), accessPoints.end(), [&](const AccessPoint& point) {
-            return point.ssid == ssid && point.secured == secured;
-        });
-        if (previous != accessPoints.end()) previous->strength = std::max(previous->strength, strength);
-        else accessPoints.push_back({ssid, std::move(name), strength, secured});
+        ++stats_.named;
+        accessPoints.push_back({ssid, std::move(name), decoded.strength, decoded.secured});
     }
-    if (accessPoints.empty() && stats_.invalid) return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    if (stats_.hidden) accessPoints.push_back({{}, "Verstecktes WLAN", 0, std::nullopt});
+    if (accessPoints.empty() && stats_.invalid()) return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     complete = true;
     return 0;
 }

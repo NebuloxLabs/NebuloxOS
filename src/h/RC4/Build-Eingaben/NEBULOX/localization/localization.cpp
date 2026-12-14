@@ -13,6 +13,16 @@ struct Entry {
 constexpr Entry catalog[]{
 #include "catalog.inc"
 };
+struct GermanOverride {
+    std::string_view original;
+    std::string_view translation;
+};
+constexpr GermanOverride germanOverrides[]{
+    {"Release Notes", "Versionshinweise"},
+    {"Gaming Statistics", "Spielstatistik"},
+    {"Support Center", "Hilfe"},
+    {"Created by NebuloxLabs", "Entwickelt von NebuloxLabs"},
+};
 constexpr Entry patterns[]{
 #include "patterns.inc"
 };
@@ -93,14 +103,21 @@ std::u16string_view requiredGlyphs(Language language) {
 
 std::string_view translate(std::string_view text, Language language, std::string& scratch) {
     const auto value = static_cast<unsigned>(language);
-    if (value == 0 || value >= std::size(Languages) || text.empty()) return text;
+    if (value >= std::size(Languages) || text.empty()) return text;
+    if (language == Language::German) {
+        for (const auto& entry : germanOverrides) {
+            if (entry.original == text) return entry.translation;
+        }
+        return text;
+    }
     const auto column = value - 1;
     const auto match = std::lower_bound(std::begin(catalog), std::end(catalog), text,
         [](const Entry& entry, std::string_view key) { return entry.original < key; });
-    if (match != std::end(catalog) && match->original == text) return match->translation[column];
+    if (match != std::end(catalog) && match->original == text && !match->translation[column].empty())
+        return match->translation[column];
     for (const auto& pattern : patterns) {
         const auto prefix = pattern.original.substr(0, pattern.original.find('{'));
-        if (!text.starts_with(prefix)) continue;
+        if (pattern.translation[column].empty() || !text.starts_with(prefix)) continue;
         const auto expanded = expand(pattern, text, column, scratch);
         if (!expanded.empty()) return expanded;
     }

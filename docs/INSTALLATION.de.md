@@ -1,25 +1,11 @@
-# NEBULØX OS 1.0.6 · Genesis Edition · Overlay B installieren
+# NEBULØX OS 1.0.7.1 · Manuelle Installation
 
-### Wichtiger Hinweis zur Firmware-Kompatibilität
+Dieses Sprachupdate setzt eine funktionierende **NEBULØX OS 1.0.7 Genesis Edition** voraus. Ein bereits privat getesteter Build von 1.0.7.1 kann auf dieselbe Weise ersetzt werden. Alle fünf Sprachen verwenden dasselbe Paket. Die Sprache lässt sich unter **Einstellungen → Sprache** auswählen.
 
-Für den vollständigen Funktionsumfang von NEBULØX Network Shield 2.0 wird Nintendo Switch Systemsoftware 23.0.0 oder neuer benötigt. Auf älterer Firmware fehlt die asynchrone c-ares-DNS-Prüfung. Bei einem Hardwaretest mit Firmware 19.0.0 startete HOME, die Legacy-DNS-Prüfung blockierte 35/35 und c-ares wurde korrekt als „Nicht unterstützt“ angezeigt. Unter Firmware 23.0.0 blockierten beide DNS-Prüfverfahren auf echter Hardware jeweils 35/35 der getesteten Nintendo-Domains. Wir empfehlen mindestens Firmware 23.0.0. Für zukünftige Firmware-Versionen liegt keine pauschale Funktionsbestätigung vor.
+1. Lade das **MANUAL-UPDATE.zip** und `SHA256SUMS.txt` herunter. Vergleiche unter Windows den SHA-256 des ZIPs mit dem Manifest. Verwende dazu `Get-FileHash -Algorithm SHA256 <Pfad-zur-ZIP>`.
+2. Schalte die Switch vollständig aus. Verwende die bestehende SD-Installation und emuMMC. Schließe eine offene HOME-Update-Transaktion vorab über das zugehörige Verfahren ab.
+3. Sichere `ulaunch/bin/uMenu/main` von der SD-Karte außerhalb dieses Pfads. Entpacke das ZIP und kopiere **nur** `ulaunch/bin/uMenu/main` an den gleichnamigen Pfad auf der SD-Karte. Vergleiche den SHA-256 der Datei mit `HOME.sha256`.
+4. Starte die bisherige emuMMC und prüfe unter **Einstellungen → Systeminformationen**, dass Native HOME **1.0.7.1 – Genesis Edition** anzeigt. Die angezeigte Version der installierten Ressourcen kann unverändert bleiben.
+5. Für die Rückkehr zur vorherigen Version schalte die Konsole vollständig aus und kopiere die gesicherte HOME-Datei zurück.
 
-### Wichtig: Datum, Uhrzeit und Netzwerkschutz
-
-Prüfe Datum und Uhrzeit sowohl in Hekate als auch in den Nintendo-Switch-Systemeinstellungen. Stelle dort auch die korrekte Zeitzone ein. Falsche Werte können HTTPS-Verbindungen und Zertifikatsprüfungen, Downloads für MissionControl und Overclocking, DNS-Schutzprüfungen, Network-Shield-Statusmeldungen und Update-Abfragen beeinträchtigen.
-
-Auf echter Hardware funktionierten die beanstandeten Netzwerkfunktionen wieder, nachdem die Konsole von Firmware 21.2.0 auf 23.0.0 aktualisiert und das auf 2019 stehende Systemdatum korrigiert worden war. Die genaue interne Ursache der Network-Shield-Statusmeldung wurde nicht abschließend nachgewiesen. Prüfe bei Netzwerk- oder Downloadproblemen zuerst Firmware-Version, Datum, Uhrzeit und Zeitzone.
-
-Das 11-Dateien-Overlay und der zugehörige HOME-Quellsatz gehören zum selben Release-Kandidaten. Vor der Installation den SHA-256 des ZIPs und anschließend die 11 Einträge gegen das Dateimanifest prüfen.
-
-## CLEAN auf einer funktionierenden Testkarte
-
-1. Bestehende Karte und emuMMC sichern. Für die Neuinstallation eine separate Testkarte mit funktionsfähiger Test-emuMMC verwenden.
-2. Hekate 6.5.5 / Nyx 1.9.5, Atmosphère 1.12.2 mit hbloader 2.4.5, hbmenu 3.6.1 und Haze sowie uLaunch 1.2.6 direkt von Upstream beziehen. Archiv-Hashes und Speicherorte stehen in [UPSTREAM-BEZUG.tsv](UPSTREAM-BEZUG.tsv). Das optionale separate hbmenu-Archiv wird bei vorhandenem Atmosphère-Paket nicht benötigt.
-3. Die versionsgenauen Upstream-Dateien installieren. Das originale Hekate-Payload unter `payload.bin` und `atmosphere/reboot_payload.bin` verwenden. `bootloader/update.bin` kommt unverändert aus dem Hekate-ZIP.
-4. Vorhandene Startprofile und die emuMMC-Hostsdatei sichern. Die 11 Overlay-Dateien in das Wurzelverzeichnis der Karte kopieren. `main`, `main.npdm` und `romfs.bin` stammen dabei aus demselben Overlay.
-5. Test-emuMMC starten. HOME muss den SHA-256 `bfcbeb02092bd6f08581abc42740d05c3e5d6d62a2209bda04aea042721fa17a` haben.
-
-## UPGRADE und Rücksicherung
-
-Auf einer Sicherung des vorgesehenen Ausgangsstands arbeiten. Profile, Avatare, Einstellungen und Spielstände vor und nach dem Upgrade prüfen. Für ein bereits passendes Upstream-Setup das Overlay wie in Schritt 4 anwenden. Bei einem Fehler vollständig ausschalten und den gesicherten Kartenstand wiederherstellen. Der im Komplettpaket optionale USB-Begleiter ist in dieser Overlay-Variante nicht enthalten.
+Der manuelle Austausch erzeugt keine signierte Transaktion und erfordert keine HOME-Startbestätigung. NPDM, RomFS und Recovery-uSystem bleiben Teil der vorhandenen 1.0.7-Installation. Die automatische Online-Installation bleibt gesperrt. Die GitHub-Versionsabfrage führt 1.0.7 weiterhin als »Latest«.

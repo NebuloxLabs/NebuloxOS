@@ -224,6 +224,17 @@
         }
     }
 
+    std::pair<int, int> shieldConfirmFocus_{};
+    bool shieldReturnToDnsCheck_ = false;
+
+    void dismissShieldConfirm() {
+        shieldConfirm_ = 0;
+        row_ = shieldConfirmFocus_.first;
+        column_ = shieldConfirmFocus_.second;
+        navigation_.blockHeld();
+        controlCount_ = 0;
+    }
+
     void openShield() {
         if (!networkSettingsOpen()) return;
         showGlassDialog(Overlay::NetworkShield);
@@ -235,6 +246,7 @@
         shieldDnsPage_ = 0;
         shieldDnsNotice_.clear();
         shieldConfirm_ = 0;
+        shieldReturnToDnsCheck_ = false;
         row_ = column_ = 0;
         runShield(network_shield::Action::Inspect);
     }
@@ -272,6 +284,9 @@
                 profile.link == network_shield::Link::Local && profile.profileId &&
                 wifiConnection_.matchesActive(*profile.profileId, profile.ipv4);
             shieldReport_ = std::move(next);
+            if (shieldAction_ == network_shield::Action::NativeTest &&
+                std::exchange(shieldReturnToDnsCheck_, false) && overlay_ == Overlay::NetworkShield &&
+                shieldView_ == 1 && !shieldConfirm_ && focus(2, 0)) column_ = 1;
             shieldRefreshed_ = SDL_GetTicks();
             if (shieldAction_ == network_shield::Action::Inspect) {
                 finishOnlineCheck(!shieldInvalidated_);
@@ -296,11 +311,10 @@
 
     void shieldCommand(int command) {
         using ShieldAction = network_shield::Action;
-        if (command == 0) { shieldConfirm_ = 0; row_ = column_ = 0; return; }
+        if (command == 0) { dismissShieldConfirm(); return; }
         const int request = shieldConfirm_;
         if (command == 5) {
-            shieldConfirm_ = 0;
-            row_ = column_ = 0;
+            dismissShieldConfirm();
             if ((request == 3 || request == 8) &&
                 (worker_.busy() || download_.busy() || updatesBusy_ || transferWorker_.busy())) {
                 shieldReport_.notice = "Eine andere NEBULØX-Aufgabe läuft. Bitte danach erneut versuchen.";
@@ -319,6 +333,10 @@
                 shieldView_ = 1;
                 shieldDnsPage_ = 0;
                 runShield(ShieldAction::NativeTest);
+                shieldReturnToDnsCheck_ = shieldWorker_.busy() &&
+                    (shieldAction_ == ShieldAction::NativeTest || queuedShieldAction_ == ShieldAction::NativeTest);
+                row_ = 2;
+                column_ = shieldReturnToDnsCheck_ ? 0 : 1;
             }
             if (request == 11) {
                 if (shieldWriting()) return;
@@ -373,8 +391,11 @@
             shieldReport_.notice = "Auto-DNS nach Standby ist aus.";
             return;
         }
+        shieldConfirmFocus_ = {row_, column_};
         shieldConfirm_ = command;
+        navigation_.blockHeld();
         row_ = column_ = 0;
+        controlCount_ = 0;
     }
 
     void shieldDnsDialog() {
@@ -512,7 +533,7 @@
             const auto cares = counts(state.dns.answers[1]);
             const bool current = !shieldOpening_ && currentDns(state);
             const auto result = overview(state.config.status, shieldOpening_ || shieldWriting() ||
-                                         shieldWake_ == ShieldWake::Inspect || shieldWake_ == ShieldWake::Testing,
+                                         shieldWake_ != ShieldWake::Idle,
                                          state.config.policyRecovery || state.config.policyOutdated, current, legacy, cares,
                                          shieldActiveAfterWake_);
             const char* title = "DNS-Schutz nicht bestätigt";
@@ -526,7 +547,11 @@
                 case Overview::Active:
                     title = "DNS-Schutz aktiv";
                     detail = current ? "DNS-Schutzprüfung bestanden" : "Geladene DNS-Regeln nach Standby bestätigt.";
-                    statusColor = {106, 235, 171, 255};
+                    if (current) statusColor = {106, 235, 171, 255};
+                    else {
+                        title = "DNS-Regeln nach Standby bestätigt";
+                        detail = "Eine neue DNS-Messung steht aus.";
+                    }
                     break;
                 case Overview::Configured:
                     title = "DNS-Schutz konfiguriert";
@@ -604,21 +629,24 @@
             row("DNS-Schutz ersetzt keine Firewall. Systemweite Isolation unbestätigt.", 430, Muted);
         } else if (shieldView_ == 2) {
             const char* mode = state.config.mmc == Mmc::Emu ? "emuMMC" : state.config.mmc == Mmc::Sys ? "sysMMC" : "MMC unbekannt";
-            row("Firmware " + known(state.config.firmware) + " · Atmosphère " + known(state.config.atmosphere) + " · " + mode, 215);
+            row("Firmware " + known(state.config.firmware) + " · Atmosphère " +
+                known(state.config.atmosphere) + " · " + ui_.localized(mode), 215);
             const auto& net = state.profile;
-            row("WLAN · " + std::string(!net.wifiKnown ? "Unbekannt" : !net.wifiEnabled ? "Aus" :
+            row(ui_.localized("WLAN") + " · " + ui_.localized(!net.wifiKnown ? "Unbekannt" : !net.wifiEnabled ? "Aus" :
                 net.link == Link::Wifi ? "Verbunden" : "Ein") +
-                "     LAN · " + (net.link == Link::Lan ? "Aktiver NIFM-Pfad" : "Nicht als aktiver Pfad bestätigt"), 244);
-            row("Lokale IPv4 · " + known(net.ipv4) + (net.hasGateway ? " · Gateway gemeldet" : " · Kein Gateway bestätigt") +
-                "     IPv6 · Schnittstellenadresse nicht ermittelt", 273);
-            row("Aktiver IPv4-DNS · " + known(net.dns) + (net.localDns ? " · Im lokalen Subnetz" : ""), 302);
+                "     LAN · " + ui_.localized(net.link == Link::Lan ? "Aktiver NIFM-Pfad" : "Nicht als aktiver Pfad bestätigt"), 244);
+            row(ui_.localized("Lokale IPv4") + " · " + known(net.ipv4) + " · " +
+                ui_.localized(net.hasGateway ? "Gateway gemeldet" : "Kein Gateway bestätigt") +
+                "     " + ui_.localized("IPv6 · Schnittstellenadresse nicht ermittelt"), 273);
+            row(ui_.localized("Aktiver IPv4-DNS") + " · " + known(net.dns) +
+                (net.localDns ? " · " + ui_.localized("Im lokalen Subnetz") : ""), 302);
             row(net.ipv4.empty() ? "Lokales Netz · Keine bestätigte IPv4-Adresse" :
                 "Lokales Netz · IPv4 zugewiesen. Erreichbarkeit eines Gegenübers unbestätigt.", 331);
             row(transferWorker_.busy() ? "Lokaler Transfer · Auftrag läuft" : "Lokaler Transfer · Kein aktiver Auftrag", 360);
             const auto last = verifiedTime(state.lastVerified);
-            row("Letzter verifizierter Labortest · " + (last.empty() ? std::string("Keiner gespeichert") : last), 389);
-            row("Labor Legacy · " + summary(state.legacy, measured), 414);
-            row("Labor c-ares · " + summary(state.cares, measured), 432);
+            row(ui_.localized("Letzter verifizierter Labortest") + " · " + (last.empty() ? ui_.localized("Keiner gespeichert") : last), 389);
+            row(ui_.localized("Labor Legacy") + " · " + summary(state.legacy, measured), 414);
+            row(ui_.localized("Labor c-ares") + " · " + summary(state.cares, measured), 432);
         } else if (shieldView_ == 3) {
             row("Auf SD erwartet · " + known(state.config.expected), 215);
             row("Laut Atmosphère-Startlog · " + known(state.config.selected), 244);

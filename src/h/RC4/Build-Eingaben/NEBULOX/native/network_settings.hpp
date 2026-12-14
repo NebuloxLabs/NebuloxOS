@@ -27,13 +27,15 @@ struct Profile {
     bool connected = false;
     std::string ssid{};
     std::optional<bool> secured{};
+    std::optional<u8> connectedStrength{};
+    u16 securityProfile = 0;
 };
 
 struct AccessPoint {
     std::string ssid;
     std::string name;
     u8 strength;
-    bool secured;
+    std::optional<bool> secured;
 };
 
 struct WifiRow {
@@ -42,6 +44,8 @@ struct WifiRow {
     std::optional<u8> strength;
     std::optional<bool> secured;
     bool connected = false;
+    bool hidden = false;
+    bool found = false;
 };
 
 Result savedWifiProfiles(std::vector<Profile>& profiles);
@@ -51,7 +55,10 @@ std::optional<Uuid> automaticWifiProfile(const std::vector<Profile>& profiles, s
 std::optional<Uuid> newlySavedWifiProfile(const std::vector<Profile>& before, const std::vector<Profile>& after);
 
 struct WifiScanStats {
-    unsigned records = 0, unnamed = 0, invalid = 0;
+    unsigned records = 0, named = 0, hidden = 0, empty = 0, unreadable = 0;
+    unsigned badLength = 0, badSignal = 0, unknownFlags = 0, unknownSecurity = 0;
+    unsigned shortest = 32, longest = 0;
+    unsigned invalid() const { return badLength + badSignal; }
 };
 
 class WifiScan {

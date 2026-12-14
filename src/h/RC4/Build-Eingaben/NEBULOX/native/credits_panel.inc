@@ -50,7 +50,7 @@
         ui_.label("Credits", 101, 77, 34, Cyan, 1076);
         ui_.label("NEBULØX OS " NEBULOX_RELEASE_DISPLAY,
                   101, 119, 26, White, 1076, verbatim);
-        ui_.label("Created by NebuloxLabs", 101, 155, 22, White, 1076, verbatim);
+        ui_.label("Created by NebuloxLabs", 101, 155, 22, White, 1076);
         ui_.line(101, 191, 1176, 191, paletteDivider());
 
         const int begin = creditsPage_ * CreditsVisible;
@@ -63,7 +63,7 @@
             ui_.label(credit.title, 120, y + 10, 22, Cyan, 1037);
             ui_.wrappedLabel(credit.attribution, {120, y + 36, 1037, 42}, 18, White);
             ui_.wrappedLabel(credit.source, {120, y + 80, 1037, 30}, 16, Muted,
-                             index == 0 ? Graphics::Content::Interface : verbatim);
+                             Graphics::Content::Interface);
         }
         refButton({101, 589, 203, 46}, "Zurück", Action::Cancel, 0, 0);
         if (creditsPage_ > 0)

@@ -109,7 +109,7 @@ bool validRecord(const CentralRecord& record) { return record.valid(); }
 Paths centralPaths() {
     const auto* folder = nebulox::sd::Central.security;
     const auto base = std::string(folder) + "/parental-controls";
-    return {folder, base + ".bin", base + ".bak", base + ".tmp", base + ".removed", "Kindersicherung Â· PIN eingeben"};
+    return {folder, base + ".bin", base + ".bak", base + ".tmp", base + ".removed", "Kindersicherung · PIN eingeben"};
 }
 
 template<class T>
@@ -235,7 +235,7 @@ Outcome createVerifier(Record& record, unsigned digits, const char* title, const
 
 Outcome writeNewPin(const Paths& storage) {
     Record record;
-    const auto outcome = createVerifier(record, Digits, "Neue PIN Â· sechs Ziffern", "Neue PIN bestÃ¤tigen");
+    const auto outcome = createVerifier(record, Digits, "Neue PIN · sechs Ziffern", "Neue PIN bestätigen");
     const bool saved = outcome == Outcome::Accepted && save(storage, record);
     wipe(record.key.data(), record.key.size());
     return outcome != Outcome::Accepted ? outcome : saved ? Outcome::Accepted : Outcome::Error;

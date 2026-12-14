@@ -1,4 +1,5 @@
 #include "home_boot.hpp"
+#include "localization.hpp"
 #include "sd_paths.hpp"
 #include "release_version.hpp"
 
@@ -71,24 +72,33 @@ void saveReport() {
     std::fclose(out);
 }
 
-void printFailure() {
+void printFailure(localization::Language language, bool rendererHeapReady) {
+    const auto print = [language](std::string_view message) {
+        std::puts(localization::owned(message, language).c_str());
+    };
     const auto version = hosversionGet();
-    std::printf("NEBULOX HOME " NEBULOX_RELEASE_VERSION ": Initialisierung fehlgeschlagen.\n"
-                "Firmware: %u.%u.%u  Applet: %u\n", version >> 16, (version >> 8) & 0xff, version & 0xff,
+    print("NEBULOX HOME " NEBULOX_RELEASE_DISPLAY ": Initialisierung fehlgeschlagen.");
+    std::printf("Firmware: %u.%u.%u  Applet: %u\n", version >> 16, (version >> 8) & 0xff, version & 0xff,
                 static_cast<unsigned>(appletGetAppletType()));
     if (const auto* failure = journal.failure()) {
-        std::printf("Abbruch in %s / %s\n", failure->phase, failure->function);
-        if (failure->codeKind == CodeKind::Horizon)
-            std::printf("Result: 0x%08X  Modul: %u  Beschreibung: %u\n", failure->code,
-                        resultModule(failure->code), resultDescription(failure->code));
-        else if (failure->codeKind == CodeKind::Native)
-            std::printf("Lokaler Fehlercode: %d\n", static_cast<std::int32_t>(failure->code));
+        char message[192]{};
+        std::snprintf(message, sizeof(message), "Abbruch in %s / %s", failure->phase, failure->function);
+        print(message);
+        if (failure->codeKind == CodeKind::Horizon) {
+            std::snprintf(message, sizeof(message), "Result: 0x%08X  Modul: %u  Beschreibung: %u",
+                          failure->code, resultModule(failure->code), resultDescription(failure->code));
+            print(message);
+        } else if (failure->codeKind == CodeKind::Native) {
+            std::snprintf(message, sizeof(message), "Lokaler Fehlercode: %d", static_cast<std::int32_t>(failure->code));
+            print(message);
+        }
     }
-    std::puts("Ausschalten und HOME-Ueberschreibung wie dokumentiert deaktivieren.\n"
-              "Letzte Startschritte:");
+    print("Ausschalten und HOME-Überschreibung wie dokumentiert deaktivieren.");
+    print("Letzte Startschritte:");
     constexpr std::size_t RecentSteps = 14;
     const auto first = journal.count > RecentSteps ? journal.count - RecentSteps : 0;
     for (std::size_t i = first; i < journal.count; ++i) writeStep(stdout, i, journal.steps[i], true);
+    if (!rendererHeapReady) print("Für den Grafiktest stehen weniger als 192 MiB Heap bereit.");
 }
 
 } // namespace native_home::boot

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace home_nav {
 
@@ -27,14 +28,14 @@ public:
         right_ = direction(right, right_);
         const auto digital = fromPad(pad, edges);
         const auto current = digital != Direction::None || pad ? digital :
-            right_ != Direction::None && right_ != Direction::None && right_ == held_ ? right_ : left_ != Direction::None ? left_ : right_;
+            right_ != Direction::None && right_ == held_ ? right_ : left_ != Direction::None ? left_ : right_;
         if (blocked) requireNeutral();
         if (neutral_ || current == Direction::None) {
             held_ = Direction::None;
             if (!blocked && !pad && left_ == Direction::None && right_ == Direction::None) neutral_ = false;
             return Direction::None;
         }
-        if (held_ != current) {
+        if (held_ != current || (edges & pad & bit(current))) {
             held_ = current;
             last_ = now;
             delay_ = FirstRepeat;
@@ -75,14 +76,37 @@ private:
     bool neutral_ = false;
 };
 
+// Keep the action selected by movement or touch if two controls share a focus cell.
+template<class Control>
+const Control* focused(std::span<const Control> controls, int row, int column, const Control* preferred = nullptr) {
+    const Control* fallback = nullptr;
+    for (const auto& item : controls) {
+        if (item.row != row || item.column != column) continue;
+        if (!fallback) fallback = &item;
+        if (preferred && item.action == preferred->action && item.parameter == preferred->parameter)
+            return &item;
+    }
+    return fallback;
+}
+
 struct Rank {
     int lane, forward, sideways;
     constexpr bool operator<(const Rank& other) const {
+        const int score = forward + (lane ? sideways : 0);
+        const int otherScore = other.forward + (other.lane ? other.sideways : 0);
+        if (score != otherScore) return score < otherScore;
         if (lane != other.lane) return lane < other.lane;
         if (forward != other.forward) return forward < other.forward;
         return sideways < other.sideways;
     }
 };
+
+template<class Rect>
+int distance(Rect from, Rect to) {
+    const int dx = (to.x + to.w / 2) - (from.x + from.w / 2);
+    const int dy = (to.y + to.h / 2) - (from.y + from.h / 2);
+    return std::max(dx, -dx) + std::max(dy, -dy);
+}
 
 template<class Rect>
 std::optional<Rank> rank(Rect from, Rect to, int dx, int dy) {

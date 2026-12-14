@@ -28,6 +28,7 @@
 #include "tv_size.hpp"
 #include "battery_charge.hpp"
 #include "home_navigation.hpp"
+#include "clock_editor.hpp"
 #include "system_memory.hpp"
 #include "cover_touch.hpp"
 #include "overclock_pin.hpp"
@@ -39,6 +40,7 @@
 #include "support_topics.hpp"
 #include "support_install_worker.hpp"
 #include "home_update.hpp"
+#include "update_settings_controls.hpp"
 #include "theme_engine.hpp"
 #include "theme_preview.hpp"
 #include "theme_center_layout.hpp"
@@ -75,11 +77,12 @@ constexpr int GamingStatisticsTool = 6;
 constexpr int BackupCenterTool = 7;
 constexpr int SystemHealthTool = 8;
 constexpr int RescueModeTool = 9;
-constexpr int DataManagementSettingsPane = 6;
-constexpr int ParentalSettingsPane = 7;
-constexpr int SystemInformationSettingsPane = 8;
-constexpr int UserSettingsPane = 9;
-constexpr int DateTimeSettingsPane = 10;
+constexpr int DataManagementSettingsPane = 5;
+constexpr int ParentalSettingsPane = 6;
+constexpr int UserSettingsPane = 7;
+constexpr int DateTimeSettingsPane = 8;
+constexpr int UpdatesSettingsPane = 9;
+constexpr int SystemInformationSettingsPane = 10;
 constexpr SDL_Rect rect(themes::Box box) { return {box.x, box.y, box.w, box.h}; }
 // Keep the wordmark and omit the subtitle beginning at source row 73.
 constexpr SDL_Rect Wordmark{0, 20, 300, 52};
@@ -87,12 +90,12 @@ constexpr SDL_Rect Wordmark{0, 20, 300, 52};
 enum class Page { Home, Detail, System, Design, Apps, AppInfo, Cheats, Files, Gallery, Power, Storage, Favorites, Expansion };
 enum class Overlay { None, Quick, Exit, Users, Controllers, ClockOverride, ClockReset, GameUpdateRequired, WifiProfiles, RemoveGameContent, SaveTools, SupportLinks, SupportInstallConfirm, CheatWorkflow, ModManager, NetworkShield, StorageRemoval, SaveTransfer, Credits, TvSize, HomeUpdate };
 enum class ControllerTab { Status, Config, Help, Models, Credits };
-enum class Action { UserEditSelect, UserEditOpen, UserEditApplet, UserCreate, DateTimeEdit, DateTimeCommit, DateTimeCancel, LibraryView, GridGame, Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
+enum class Action { UserEditSelect, UserEditOpen, UserEditApplet, UserCreate, DateTimeEdit, DateTimeAutomatic, DateTimeField, ZoneSearch, ZoneRow, ZonePage, DateTimeCommit, DateTimeCancel, LibraryView, GridGame, Home, System, Design, Quick, TvSizeOpen, TvSizeCommand, ThemeCategory, ThemeReset, Details, Launch, Manage, Overview, Previous, Next, Replay, Cancel, Quit,
                     Power, Apps, AppInfo, LaunchApp, Cheats, CheatTab, CheatEntry, ApplyCheat, RefreshCheats, Search, GameSection,
                     Music, ReleaseCheck, Files, Gallery, TitleGallery, Video, OpenFile, Parent, Scroll, Reload, Pane, Theme, ActivateTheme, CancelTheme, Preference, Language, Unsupported, Resume, Standby, Restart, Hekate, Shutdown, PairController,
                     ControllerTab, MissionEdit, MissionSave, MissionPage, MissionRefresh, SelectProfile, SystemProfiles, GripOrder, SystemControllers,
                     ClockConfigure, ClockAdjust, ClockApply, ClockResetOpen, ClockResetApply, FanRefresh, FanBoost, FanAutomatic, UsbFileTransfer,
-                    WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ParentalCommand, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveDeleteOpen, SaveDeleteConfirm, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldView, ShieldOperation, ShieldBackup, ShieldRestore, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
+                    FlightModeSettings, WifiToggle, WifiProfiles, WifiProfileSelect, WifiProfilePage, WifiProfileRefresh, WifiSetup, ParentalCommand, RemoveContentSelect, RemoveGameSelect, ForgetGameCard, RemoveConfirm, SaveSelect, SaveDeleteOpen, SaveDeleteConfirm, SaveBackup, SaveRestore, SaveRestoreConfirm, ModToggle, SupportHelp, SupportDownload, SupportCancel, SupportInstallPreview, SupportInstallStart, CheatOnline, CheatSd, CheatPreviewEntry, CheatPreviewPage, CheatCodePage, CheatCommit, CheatInstall, CheatStartup, ModOnline, ModImport, ModOpen, ModBack, ModResult, ModPage, ModTask, ModChange, ModConfirm, ModFiles, ShieldOpen, ShieldView, ShieldOperation, ShieldBackup, ShieldRestore, CheatSelectAll, CheatInstallOnline, CheatDisableAll,
                     StorageOpen, StorageFilter, StorageSort, StorageScope, StorageSearch, StorageRefresh,
                     StorageSelect, StoragePage, StorageRemove, StorageConfirm,
                     Favorites, FavoriteGame, FavoritePage, ToggleFavorite,
@@ -231,6 +234,7 @@ public:
             const u64 buttons = padGetButtonsDown(&pad_);
             if (!boot_) reconcileParental();
             bool touchOwnsInput = touchOwner_.has_value();
+            pendingTap_.reset();
             if (!coverTouchAvailable()) coverTouchActive_ = false;
             SDL_Event event;
             while (SDL_PollEvent(&event)) {
@@ -265,6 +269,7 @@ public:
                 rescueSaveSettings_ = !native_home::returningFromGame() && !native_home::returningFromApplet();
                 firstHomeFrame = false;
             }
+            if (pendingTap_) touch(pendingTap_->first, pendingTap_->second);
             const u64 pressed = navigationInput(buttons, tick, touchOwnsInput);
             if (pendingGameHandoff_) {
                 if (pressed & HidNpadButton_B) cancelPendingGameHandoff();
@@ -381,6 +386,7 @@ private:
     std::string removalDetail_;
     bool removalBusy_ = false;
     bool gameDataBusy_ = false;
+    std::optional<int> saveReloadFocusRow_;
     size_t saveEntry_ = 0;
     std::optional<management::DataOperation> restoreOperation_;
     u64 statsTitle_ = 0;
@@ -545,7 +551,17 @@ private:
     int settingsPane_ = 0;
     int settingsUser_ = -1;
     bool settingsUsersLoaded_ = false;
-    std::optional<u64> pendingClock_;
+    std::optional<clock_editor::Date> clockDraft_;
+    int clockField_ = 0;
+    bool clockFieldEditing_ = false;
+    std::optional<bool> automaticClock_;
+    Uint64 nextAutomaticClockRead_ = 0;
+    struct ZoneEntry { TimeLocationName value; std::string name, label, filter; };
+    std::vector<ZoneEntry> zoneEntries_;
+    std::vector<size_t> zoneMatches_;
+    std::string zoneQuery_;
+    int zonePage_ = 0;
+    bool zonePicker_ = false;
     std::optional<TimeLocationName> pendingZone_;
     TimeLocationName pendingClockZone_{};
     std::string pendingDateTimeLabel_;
@@ -628,10 +644,17 @@ private:
     }
 
     void add(SDL_Rect box, Action action, int row, int column, int parameter = 0) {
+        if (drawingUnderOverlay_) return;
+        if (box.w <= 0 || box.h <= 0 || box.x >= Width || box.y >= Height ||
+            box.x + box.w <= 0 || box.y + box.h <= 0) return;
         if (!hiddenAction(action, parameter) && controlCount_ < controls_.size()) controls_[controlCount_++] = {box, action, row, column, parameter};
     }
 
-    bool focus(int row, int column) const { return row_ == row && column_ == column; }
+    bool drawingUnderOverlay_ = false;
+
+    bool focus(int row, int column) const {
+        return !drawingUnderOverlay_ && row_ == row && column_ == column;
+    }
 
     void button(SDL_Rect box, const std::string& text, Action action, int row, int column, int parameter = 0) {
         if (hiddenAction(action, parameter)) return;
@@ -848,10 +871,11 @@ private:
         ui_.label("OS", 282, 82, 26, Cyan, 70);
         iconButton({Width / 2 - 129, 76, 74, 55}, "", Action::Home, 0, 0, 0);
         iconButton({Width / 2 - 37, 76, 74, 55}, "", Action::Favorites, 0, 1, StarIcon);
-        iconButton({Width / 2 + 55, 76, 74, 55}, "", Action::Power, 0, 2, 5);
-        if (page_ == Page::Home)
-            iconButton({Width / 2 + 147, 76, 74, 55}, "", Action::LibraryView, 0, 3,
+        const bool showView = page_ == Page::Home;
+        if (showView)
+            iconButton({Width / 2 + 55, 76, 74, 55}, "", Action::LibraryView, 0, 2,
                        preferences_.libraryView.enabled ? CoverflowViewIcon : GridViewIcon);
+        iconButton({Width / 2 + (showView ? 147 : 55), 76, 74, 55}, "", Action::Power, 0, showView ? 3 : 2, 5);
         status(1038, 29);
     }
 
@@ -1258,6 +1282,7 @@ private:
     }
 
     void openManagement(Section section) {
+        saveReloadFocusRow_.reset();
         section_ = section;
         if (section == Section::Overview) {
             statsTitle_ = 0;
@@ -1433,8 +1458,11 @@ private:
     }
 
     void cancelSaveRestore() {
+        const bool safety = restoreOperation_ == management::DataOperation::RestoreSafety;
         restoreOperation_.reset();
-        row_ = column_ = 0;
+        row_ = safety ? 1 : 0;
+        column_ = safety ? 0 : 1;
+        navigation_.blockHeld();
         controlCount_ = 0;
     }
 
@@ -1861,6 +1889,11 @@ private:
                 if (page_ == Page::Detail) {
                     const auto pages = reportPageCount();
                     reportPage_ = std::min(reportPage_, pages ? pages - 1 : 0);
+                    if (const auto previous = std::exchange(saveReloadFocusRow_, std::nullopt);
+                        previous && section_ == Section::Saves && focus(1, 0) && !report_.entries.empty()) {
+                        const auto remaining = report_.entries.size() - reportPage_ * EntriesPerPage;
+                        row_ = std::min(*previous, 1 + static_cast<int>(std::min(EntriesPerPage, remaining)));
+                    }
                 }
                 if (!report_.cheatNotice.empty()) notice(report_.cheatNotice);
             }
@@ -2069,13 +2102,15 @@ private:
     // App and SD views are populated from the mounted card on demand.
     void openApps() {
         if (!allowArea(ProtectedArea::Homebrew)) return;
-        show(Page::Apps);
+        const bool refreshing = page_ == Page::Apps;
+        if (!refreshing) show(Page::Apps);
         if (!appsScanned_) {
             apps_ = premium::scanApps(appsAvailable_);
             appsScanned_ = true;
         }
         appNameFocus_.reset();
-        appPage_ = 0;
+        const auto lastPage = apps_.empty() ? 0 : (apps_.size() - 1) / 10;
+        appPage_ = refreshing ? std::min(appPage_, lastPage) : 0;
         appIcons_.clear();
     }
 
@@ -2896,10 +2931,14 @@ private:
         else if (state.connection == Connection::Wifi && state.ipv4.empty())
             connection = "WLAN · keine IPv4 gemeldet";
         const auto wifiEnabled = state.wifiEnabled;
-        infoLine("WLAN", wifiEnabled ? (*wifiEnabled ? "Ein" : "Aus") : premium::Unavailable, x, 165, 798);
-        infoLine("Verbindung", connection, x, 230, 798);
-        infoLine("WLAN-Name", state.ssid.empty() ? premium::Unavailable : state.ssid, x, 295, 798);
-        infoLine("IPv4-Adresse", state.ipv4.empty() ? premium::Unavailable : state.ipv4, x, 360, 798);
+        if (hosversionAtLeast(6, 0, 0)) {
+            refButton({x, 149, 798, 46}, "Flugzeugmodus · Nintendo-Schnelleinstellungen",
+                      Action::FlightModeSettings, 3, 1);
+        }
+        infoLine("WLAN", wifiEnabled ? (*wifiEnabled ? "Ein" : "Aus") : premium::Unavailable, x, 207, 798);
+        infoLine("Verbindung", connection, x, 259, 798);
+        infoLine("WLAN-Name", state.ssid.empty() ? premium::Unavailable : state.ssid, x, 311, 798);
+        infoLine("IPv4-Adresse", state.ipv4.empty() ? premium::Unavailable : state.ipv4, x, 363, 798);
         if (state.canSetWifi && wifiEnabled)
             refButton({x, 443, 352, 56}, *wifiEnabled ? "WLAN ausschalten" : "WLAN einschalten",
                       Action::WifiToggle, 4, 1);
@@ -2915,6 +2954,15 @@ private:
 
     bool networkSettingsOpen() const {
         return page_ == Page::Design && settingsPane_ == 3 && overlay_ == Overlay::None;
+    }
+
+    void openFlightModeSettings() {
+        if (!networkSettingsOpen() || !hosversionAtLeast(6, 0, 0) ||
+            appletGetFocusState() != AppletFocusState_InFocus) return;
+        // The overlay owns the airplane-mode state and applies the native radio exceptions.
+        const auto rc = appletPerformSystemButtonPressingIfInFocus(AppletSystemButtonType_HomeButtonLongPressing);
+        native_home::logLifecycle("flight-mode-quick-settings", "rc=0x%08X", rc);
+        if (R_FAILED(rc)) showActionFailure("Nintendo-Schnelleinstellungen öffnen", rc);
     }
 
     #include "network_shield_panel.inc"
@@ -3934,10 +3982,10 @@ private:
 
     void settingsView() {
         constexpr const char* panes[]{"Design & Darstellung", "Audio", "Controller", "Netzwerk",
-                                     "Sprache", "Updates", "Datenverwaltung", "Kindersicherung", "Systeminformationen",
-                                     "Benutzer", "Datum & Uhrzeit"};
+                                     "Sprache", "Datenverwaltung", "Kindersicherung", "Benutzer",
+                                     "Datum & Uhrzeit", "Updates", "Systeminformationen"};
         viewTitle("Einstellungen");
-        constexpr int icons[]{7, 13, 4, 10, 1, 15, 8, 4, 5, 4, 5};
+        constexpr int icons[]{7, 13, 4, 10, 1, 8, 4, 4, 5, 15, 5};
         sidebar(panes, settingsPane_, {39, 84, 307, 566}, icons);
         ui_.panel({360, 84, 869, 566});
         const int x = 386;
@@ -3948,7 +3996,7 @@ private:
         if (settingsPane_ == 0) {
             themeGallery(x);
             if (previewTheme_) return;
-            refButton(rect(themes::center::tvSize(x)), "Bildschirmgröße anpassen", Action::TvSizeOpen, 0, 5);
+            refButton(rect(themes::center::tvSize(x)), "Bildschirmgröße", Action::TvSizeOpen, 0, 5);
             const auto row = [&](int i, const char* text, const std::string& value, int control, bool effects = false) {
                 const int column = effects ? 4 : 1;
                 const SDL_Rect area{x + (effects ? 426 : 0), 310 + i * 39,
@@ -3983,7 +4031,7 @@ private:
             constexpr const char* gridSizes[]{"Groß · 4", "Standard · 5", "Kompakt · 6"};
             row(3, "Rastergröße", gridSizes[preferences_.libraryView.columns - 4], 17);
             row(4, "Transparenz", std::to_string(preferences_.transparency) + " %", 5);
-            row(5, "Hintergrundbild auswählen", "Datei auswählen", 2);
+            row(5, "Hintergrundbild", "Datei auswählen", 2);
             row(6, "Cover-Glanzreflexionen", state(preferences_.reflections), 7);
             refButton({x + 426, 505, 378, 37}, "Theme- und Hintergrundgalerie", Action::ExpansionWallpaper, 7, 4);
             refButton({x + 426, 544, 378, 37}, "Handheld- und TV-Profile", Action::ExpansionDisplay, 8, 4);
@@ -4009,7 +4057,7 @@ private:
         } else if (settingsPane_ == 3) networkView(x);
         else if (settingsPane_ == 4) {
             languageSettings(x);
-        } else if (settingsPane_ == 5) {
+        } else if (settingsPane_ == UpdatesSettingsPane) {
             updateSettings(x);
         } else if (settingsPane_ == DataManagementSettingsPane) dataManagementView(x);
         else if (settingsPane_ == ParentalSettingsPane) parentalView(x);
@@ -4074,7 +4122,8 @@ private:
 
     void showActionFailure(const char* label, Result rc) {
         char message[96]{};
-        std::snprintf(message, sizeof(message), "%s fehlgeschlagen (0x%08X).", label, rc);
+        const auto action = ui_.localized(label);
+        std::snprintf(message, sizeof(message), "%s fehlgeschlagen (0x%08X).", action.c_str(), rc);
         notice(message);
     }
 
@@ -4407,8 +4456,7 @@ private:
     }
 
     bool spatialPage() const {
-        return overlay_ == Overlay::None && page_ != Page::Home &&
-            (page_ != Page::Detail || interactiveReport());
+        return overlay_ != Overlay::None || page_ != Page::Home;
     }
 
     bool focusCheatControl(Action action) {
@@ -4422,44 +4470,10 @@ private:
         return true;
     }
 
-    bool moveDesignShortcut(const Control& current, int dx, int dy) {
-        if (page_ != Page::Design || settingsPane_ != 0 || overlay_ != Overlay::None || previewTheme_)
-            return false;
-        int row = 0;
-        int column = 0;
-        if (!dy && dx > 0 && current.action == Action::Pane && current.parameter == 0) {
-            row = 1;
-            column = 1;
-        } else if (dy > 0 && (current.action == Action::ThemeCategory || current.action == Action::TvSizeOpen)) {
-            row = 1;
-            column = current.action == Action::ThemeCategory ? 3 : 5;
-        } else if (dy < 0 && current.action == Action::Theme) {
-            row = 0;
-            column = current.column <= 3 ? 3 : 5;
-        } else if (dy > 0 && current.action == Action::Theme) {
-            row = 2;
-            column = current.column <= 3 ? 1 : 4;
-        } else if (dy < 0 && current.action == Action::Preference &&
-                   (current.parameter == 0 || current.parameter == 12)) {
-            row = 1;
-            column = current.parameter == 0 ? 1 : 4;
-        } else return false;
-        const auto end = controls_.begin() + controlCount_;
-        const auto target = std::find_if(controls_.begin(), end, [&](const Control& item) {
-            return item.row == row && item.column == column;
-        });
-        if (target == end) return false;
-        row_ = target->row;
-        column_ = target->column;
-        return true;
-    }
-
     void moveSpatial(int dx, int dy) {
         if (overlay_ == Overlay::Credits && dy) { scrollCredits(dy); return; }
         if ((!dx && !dy) || !controlCount_) return;
-        const Control* current = nullptr;
-        for (size_t i = 0; i < controlCount_; ++i)
-            if (focus(controls_[i].row, controls_[i].column)) { current = &controls_[i]; break; }
+        const Control* current = focusedControl();
         const bool parentalContent = parentalContentFocused();
         if (!current && parentalContent) {
             const auto end = controls_.begin() + controlCount_;
@@ -4472,28 +4486,19 @@ private:
             current = &*first;
         }
         if (!current) { focusControl(controls_[0]); return; }
+        if (current->action == Action::DateTimeField && current->column > 0) clockField_ = current->column - 1;
         const bool currentPaneLocked = current->action == Action::Pane && paneNeedsPin(page_, current->parameter);
         const bool split = splitNavigation();
         const bool inSidebar = split && sidebarControl(*current);
         if (inSidebar && !dy && dx < 0) return;
-        if (inSidebar && !dy && dx > 0 && !currentPaneLocked && restoreContentFocus()) return;
-        if (moveDesignShortcut(*current, dx, dy)) return;
-        if (page_ == Page::Cheats && overlay_ == Overlay::None && cheatTab_ == 0 && !dy) {
-            if (dx > 0 && current->action == Action::RefreshCheats &&
-                focusCheatControl(Action::CheatDisableAll)) return;
-            if (dx < 0 && current->action == Action::CheatDisableAll &&
-                focusCheatControl(Action::RefreshCheats)) return;
-            const bool fromSearch = current->action == Action::Search && cheatEntry_ >= 0;
-            if (dx > 0 && (current->action == Action::CheatEntry || fromSearch)) {
-                if ((current->parameter == cheatEntry_ || fromSearch) &&
-                    (focusCheatControl(Action::ApplyCheat) || focusCheatControl(Action::CheatInstall) ||
-                     focusCheatControl(Action::CheatStartup))) return;
-                focusCheatControl(Action::RefreshCheats);
-                return;
+        if (inSidebar && !dy && dx > 0) {
+            if (currentPaneLocked) return;
+            if (current->row != activeSidebarRow()) {
+                focusActiveSidebar();
+                current = focusedControl();
+                if (!current) return;
             }
-            if (dx < 0 && (current->action == Action::ApplyCheat || current->action == Action::CheatInstall ||
-                           current->action == Action::CheatStartup || current->action == Action::RefreshCheats) &&
-                focusCheatControl(Action::CheatEntry)) return;
+            if (restoreContentFocus()) return;
         }
         if (followPagedList(*current, dy)) return;
         const Control* best = nullptr;
@@ -4508,20 +4513,21 @@ private:
                 if (!dy && sidebar) continue;
             }
             const auto score = home_nav::rank(current->box, candidate.box, dx, dy);
-            if (!score || (split && !inSidebar && !dy && score->lane != 0)) continue;
+            if (!score) continue;
             if (!bestRank || *score < *bestRank) { bestRank = score; best = &candidate; }
         }
-        if (!best && split && !inSidebar && !dy && dx < 0 && !parentalContent) {
+        if (!best && split && !inSidebar && !dy && dx < 0 &&
+            (!parentalContent || (!parentalAdmin_ && !parentalMigration_))) {
             focusSidebar(*current);
             return;
         }
         if (best) {
-            row_ = best->row;
-            column_ = best->column;
+            focusControl(*best);
             if (best->action == Action::CheatPreviewEntry)
                 focusCheatPreview(static_cast<std::size_t>(best->parameter));
             else if (best->action == Action::ControllerTab ||
-                     (best->action == Action::Pane && !paneNeedsPin(page_, best->parameter))) execute(*best);
+                     (best->action == Action::Pane && !paneNeedsPin(page_, best->parameter)))
+                execute(*best);
         }
     }
 
@@ -4536,10 +4542,7 @@ private:
     }
 
     void showGlassDialog(Overlay overlay) {
-        dialogPreviousRow_ = row_;
-        dialogPreviousColumn_ = column_;
         showOverlay(overlay);
-        controlCount_ = 0;
     }
 
     void profileDialog() {
@@ -5071,7 +5074,11 @@ private:
             for (int i = 0; i < 8; ++i) {
                 if (hiddenAction(actions[i], params[i])) continue;
                 const SDL_Rect box{x + 13, 155 + slot++ * 63, 227, 57};
-                if (i == 0) tile(box, names[i], native_home::suspendedTitle() ? "Pausiertes Spiel" : "Kein pausiertes Spiel", actions[i], i, 0);
+                if (i == 0 && !native_home::suspendedTitle()) {
+                    ui_.panel(box);
+                    ui_.label(names[i], box.x + 12, box.y + 3, 18, Muted, box.w - 24);
+                    ui_.label("Kein pausiertes Spiel", box.x + 12, box.y + box.h - 21, 16, Muted, box.w - 24);
+                } else if (i == 0) tile(box, names[i], "Pausiertes Spiel", actions[i], i, 0);
                 else refButton(box, names[i], actions[i], i, 0, icons[i], params[i]);
             }
             return;
@@ -5162,6 +5169,7 @@ private:
             if (detailMotion_.closed()) restorePreviousView();
         }
         trackGameRead();
+        rememberRenderedFocus();
         controlCount_ = 0;
         coverHits_ = {};
         ui_.begin();
@@ -5209,6 +5217,7 @@ private:
             const auto shade = static_cast<Uint8>(105 * detailMotion_.pose().lift);
             ui_.rect({0, 102, Width, 555}, {1, 8, 16, shade});
         }
+        drawingUnderOverlay_ = overlay_ != Overlay::None;
         if (page_ == Page::Home || page_ == Page::Favorites || page_ == Page::Files ||
             page_ == Page::Gallery || page_ == Page::AppInfo) header();
         else if (page_ != Page::Power) status(1038, 27);
@@ -5246,6 +5255,7 @@ private:
             case Page::Gallery: fileView(true); break;
             case Page::Power: power(); break;
         }
+        drawingUnderOverlay_ = false;
         if (character) ui_.rect({0, 660, Width, Height - 660}, {5, 12, 19, 222});
         const auto footerText = character ? White : Muted;
         ui_.line(Margin, 659, 1228, 659, paletteDivider());
@@ -5279,17 +5289,7 @@ private:
             ui_.label(notice_, 68, 672, 18, White, 1140);
         }
         settleListFocus();
-        if (spatialPage()) {
-            bool focused = false;
-            for (size_t i = 0; i < controlCount_; ++i) focused |= focus(controls_[i].row, controls_[i].column);
-            if (!focused && controlCount_) {
-                const auto end = controls_.begin() + controlCount_;
-                const auto match = std::find_if(controls_.begin(), end, [](const Control& item) { return item.row > 0; });
-                const auto& next = match == end ? controls_[0] : *match;
-                row_ = next.row;
-                column_ = next.column;
-            }
-        }
+        settleRenderedFocus();
         rememberContentFocus();
         drawMenuSweep(seconds);
         if (recorder_.recording()) recorder_.capture(renderer_, SDL_GetTicks(), seconds);
@@ -5453,6 +5453,9 @@ private:
             statsCanceled_.store(true, std::memory_order_relaxed);
         if (page_ == Page::Storage && storageRemovalBusy_) return;
         if (page != page_) {
+            updateCheckFocus_.reset();
+            renderedFocus_.reset();
+            explicitFocus_.reset();
             gridTouchOwned_ = gridDragging_ = false;
             shieldOnlineRequest_.reset();
             navigation_.blockHeld();
@@ -5511,6 +5514,7 @@ private:
         overlay_ = overlay;
         row_ = 0;
         column_ = 0;
+        controlCount_ = 0;
     }
 
     void closeOverlay() {
@@ -5826,8 +5830,12 @@ private:
                     shieldOnlineRequest_.reset();
                     activePane = item.parameter;
                     if (page_ == Page::Design) {
+                        updateCheckFocus_.reset();
                         cancelDateTimeEdit();
-                        if (settingsPane_ == DateTimeSettingsPane) dateTimeResult_.clear();
+                        if (settingsPane_ == DateTimeSettingsPane) {
+                            dateTimeResult_.clear();
+                            nextAutomaticClockRead_ = 0;
+                        }
                         if (settingsPane_ == UserSettingsPane) refreshSettingsUsers();
                         previewTheme_.reset();
                         if (settingsPane_ == 0) originalThemeCategory_ = false;
@@ -5885,8 +5893,18 @@ private:
             case Action::UserEditApplet: openSettingsProfileEditor(item.parameter == 1); break;
             case Action::UserCreate: createSettingsUser(); break;
             case Action::DateTimeEdit: editDateTime(item.parameter == 1); break;
+            case Action::DateTimeAutomatic: toggleAutomaticClock(); break;
+            case Action::DateTimeField:
+                if (clockDraft_) {
+                    clockField_ = item.parameter;
+                    clockFieldEditing_ = !clockFieldEditing_;
+                }
+                break;
+            case Action::ZoneSearch: searchZones(); break;
+            case Action::ZoneRow: selectZone(item.parameter); break;
+            case Action::ZonePage: turnZonePage(item.parameter); break;
             case Action::DateTimeCommit: commitDateTimeEdit(); break;
-            case Action::DateTimeCancel: cancelDateTimeEdit(); controlCount_ = 0; break;
+            case Action::DateTimeCancel: finishDateTimeEdit(); break;
             case Action::SelectProfile: launchProfile(item.parameter); break;
             case Action::SystemProfiles: launchWithSystemProfiles(); break;
             case Action::ControllerTab:
@@ -5928,6 +5946,7 @@ private:
             case Action::FanRefresh: sampledPerformancePane_ = -1; break;
             case Action::FanBoost: toggleFanBoost(); break;
             case Action::FanAutomatic: stopFanBoost(); break;
+            case Action::FlightModeSettings: openFlightModeSettings(); break;
             case Action::WifiToggle: toggleWifi(); break;
             case Action::WifiProfiles: showWifiProfiles(); break;
             case Action::ShieldOpen: openShield(); break;
@@ -5962,6 +5981,7 @@ private:
             case Action::SaveBackup: startSave(management::DataOperation::Backup); break;
             case Action::SaveRestore:
                 restoreOperation_ = item.parameter ? management::DataOperation::RestoreSafety : management::DataOperation::Restore;
+                navigation_.blockHeld();
                 row_ = column_ = 0;
                 controlCount_ = 0;
                 break;
@@ -6037,32 +6057,11 @@ private:
         }
     }
 
-    bool rowExists(int row) const {
-        if (overlay_ == Overlay::Quick || page_ == Page::Power)
-            return std::ranges::any_of(std::span(controls_.data(), controlCount_),
-                [row](const Control& item) { return item.row == row; });
-        if (overlay_ == Overlay::Exit) return row == 0;
-        if (page_ == Page::Home && row >= 1 && row <= 3) return row != 1 || library_->count() > 0;
-        if (page_ == Page::Detail && section_ == Section::Overview) {
-            if (row == 10) return detailMotion_.ready() && library_->idAt(selected_);
-            return row >= 1 && (row <= FavoritesDetailRow || (row == TitleGalleryRow && !titlePictures_.empty()));
-        }
-        return page_ == Page::Detail ? row == 1 : row == 0 || row == 1;
-    }
-
-    int maxColumn(int row) const {
-        if (overlay_ == Overlay::Quick) return 0;
-        if (overlay_ == Overlay::Exit) return 1;
-        if (page_ == Page::Home) {
-            if (row == 0) return 3;
-            if (row == 1) return library_->count() - 1;
-            if (row == 3) return homeShortcutCount() - 1;
-            return 0;
-        }
-        if (page_ == Page::Detail && section_ == Section::Overview && row == 10) return 1;
-        if (page_ == Page::Detail)
-            return section_ == Section::Overview ? (row == TitleGalleryRow ? std::max(0, static_cast<int>(std::min<size_t>(4, titlePictures_.size())) - 1) : 0) : (reportPageCount() > 1 ? 2 : 0);
-        return page_ == Page::Design ? 1 : 0;
+    int maxHomeColumn() const {
+        if (row_ == 0) return 3;
+        if (row_ == 1) return std::max(0, library_->count() - 1);
+        if (row_ == 3) return std::max(0, homeShortcutCount() - 1);
+        return 0;
     }
 
     void move(int dx, int dy) {
@@ -6070,55 +6069,39 @@ private:
             adjustTvSize(dx);
             return;
         }
-        if (overlay_ == Overlay::ClockOverride) {
-            if (dy) row_ = std::clamp(row_ - dy, 0, 1);
-            else column_ = std::clamp(column_ + dx, 0, 1);
-            return;
-        }
-        if (spatialPage() || glassDialogOpen()) { moveSpatial(dx, dy); return; }
-        const bool home = page_ == Page::Home && overlay_ == Overlay::None;
-        if (home && gridHome() && row_ == 1 && (dx || dy)) {
+        if (moveDateTime(dx, dy)) return;
+        if (spatialPage()) { moveSpatial(dx, dy); return; }
+        if (gridHome() && row_ == 1 && (dx || dy)) {
             const int target = glass_grid::move(selected_, library_->count(), preferences_.libraryView.columns, dx, dy);
             if (target >= 0) {
                 selectTouchedCover(target);
                 return;
             }
         }
-        if (home && !gridHome()) {
+        if (!gridHome()) {
             const auto next = themes::railMove(themes_.active().layout.rail, {row_, column_}, dx, dy,
                                                selected_, library_->count() > 0, homeShortcutCount());
             if (next) { row_ = next->row; column_ = next->column; return; }
         }
-        if (home && row_ == 1 && dy > 0) {
+        if (row_ == 1 && dy > 0) {
             row_ = 3;
             column_ = 0;
             return;
         }
-        if (home && row_ == 3 && dy < 0 && library_->count() > 0) {
+        if (row_ == 3 && dy < 0 && library_->count() > 0) {
             row_ = 1;
             column_ = selected_;
             return;
         }
         if (dy) {
             int next = row_ + dy;
-            if (overlay_ == Overlay::Quick || (overlay_ == Overlay::None &&
-                ((page_ == Page::Detail && section_ == Section::Overview) || page_ == Page::Power))) {
-                int best = row_;
-                for (const auto& candidate : std::span(controls_.data(), controlCount_))
-                    if ((candidate.row - row_) * dy > 0 &&
-                        (best == row_ || (candidate.row - best) * dy < 0)) best = candidate.row;
-                if (best != row_) { row_ = best; column_ = 0; }
-                return;
-            }
-            if (page_ == Page::Detail && section_ == Section::Overview &&
-                next == TitleGalleryRow && titlePictures_.empty()) next += dy;
-            // The empty home view skips its game tiles and retains the footer action.
-            if (home && next == 1 && library_->count() == 0) next += dy;
-            if (rowExists(next)) {
+            // The empty HOME view has no game row.
+            if (next == 1 && library_->count() == 0) next += dy;
+            if (next >= 0 && next <= 3) {
                 row_ = next;
-                column_ = home && row_ == 1 ? selected_ : 0;
+                column_ = row_ == 1 ? selected_ : 0;
             }
-        } else if (home) {
+        } else {
             if (row_ == 2 && dx > 0) {
                 row_ = 3;
                 column_ = 0;
@@ -6129,8 +6112,8 @@ private:
                 return;
             }
         }
-        column_ = std::clamp(column_ + dx, 0, maxColumn(row_));
-        if (home && row_ == 1) selected_ = column_;
+        column_ = std::clamp(column_ + dx, 0, maxHomeColumn());
+        if (row_ == 1) selected_ = column_;
     }
 
     bool quickMenuAvailable() const { return page_ != Page::Apps && page_ != Page::AppInfo; }
@@ -6162,11 +6145,15 @@ private:
             return;
         }
         if ((pressed & HidNpadButton_B) && page_ == Page::Design && overlay_ == Overlay::None &&
-            settingsPane_ == DateTimeSettingsPane && (pendingClock_ || pendingZone_)) {
-            cancelDateTimeEdit();
-            row_ = 1;
-            column_ = 1;
-            controlCount_ = 0;
+            settingsPane_ == DateTimeSettingsPane && (clockDraft_ || zonePicker_ || pendingZone_)) {
+            finishDateTimeEdit();
+            return;
+        }
+        if ((pressed & HidNpadButton_Plus) && clockDraft_ && dateTimeEditorActive()) {
+            clockFieldEditing_ = false;
+            const auto cell = clock_editor::confirmCell();
+            row_ = cell.row;
+            column_ = cell.column;
             return;
         }
         if (pressed & HidNpadButton_B) {
@@ -6176,6 +6163,7 @@ private:
             else if (overlay_ == Overlay::SaveTools && saveDeletion_) cancelSaveDeletion();
             else if (overlay_ == Overlay::SaveTools && restoreOperation_) cancelSaveRestore();
             else if (overlay_ == Overlay::ModManager) modBack();
+            else if (overlay_ == Overlay::NetworkShield && shieldConfirm_) dismissShieldConfirm();
             else if (overlay_ != Overlay::None) closeOverlay();
             else navigateBack();
         } else if (pressed & HidNpadButton_Minus) {
@@ -6194,7 +6182,6 @@ private:
                    (page_ == Page::Home || page_ == Page::Detail)) {
             if (page_ == Page::Home && native_home::suspendedTitle()) {
                 showOverlay(Overlay::Exit);
-                column_ = 1;
                 controlCount_ = 0;
             } else {
                 launchSelected();
@@ -6204,12 +6191,12 @@ private:
                 show(Page::Detail);
                 return;
             }
-            for (size_t idx = 0; idx < controlCount_; ++idx) {
-                const auto& item = controls_[idx];
-                if (focus(item.row, item.column)) {
-                    execute(item);
-                    break;
-                }
+            if (const auto* target = focusedControl()) {
+                const auto item = *target;
+                if (item.action == Action::Pane && splitNavigation() &&
+                    item.row == activeSidebarRow() && !paneNeedsPin(page_, item.parameter))
+                    moveSpatial(1, 0);
+                else execute(item);
             }
         } else {
             const int dx = !!(pressed & HidNpadButton_Right) - !!(pressed & HidNpadButton_Left);
@@ -6263,7 +6250,7 @@ private:
         const bool coverOwned = std::exchange(coverTouchOwned_, false);
         const bool coverActive = std::exchange(coverTouchActive_, false);
         if (!coverOwned) {
-            if (!coverTouchAvailable() || !inside) touch(event.x, event.y);
+            if (!coverTouchAvailable() || !inside) pendingTap_ = std::pair{event.x, event.y};
             return;
         }
         if (!coverActive || !coverTouchAvailable()) return;
@@ -6286,6 +6273,8 @@ private:
         }
     }
 
+    std::optional<std::pair<float, float>> pendingTap_;
+
     void touch(float x, float y) {
         if (pendingGameHandoff_) {
             if (x * Width >= 730 && x * Width < 952 && y * Height >= 397 && y * Height < 443)
@@ -6296,13 +6285,13 @@ private:
         if ((page_ == Page::Detail && !detailMotion_.ready()) ||
             (overlay_ == Overlay::Quick && (quickProgress_ < 0.88f || !quickOpening_))) return;
         const SDL_Point point{static_cast<int>(Width * x), static_cast<int>(Height * y)};
-        if (touchTvSizeSlider(point)) return;
+        if (touchTvSizeSlider(point) || touchClockField(point)) return;
         for (size_t idx = 0; idx < controlCount_; ++idx) {
-            const auto& item = controls_[idx];
+            const auto item = controls_[idx];
             if (SDL_PointInRect(&point, &item.box)) {
                 if (parentalContentFocused() && item.action != Action::ParentalCommand) return;
-                row_ = item.row;
-                column_ = item.column;
+                focusControl(item);
+                rememberRenderedFocus();
                 if (page_ == Page::Design && settingsPane_ == 0 && item.action == Action::Preference &&
                     item.parameter == 5 && point.x >= 841 && point.x <= 1097) {
                     preferences_.transparency = 50 + std::clamp((point.x - 844) * 50 / 249, 0, 50);
@@ -6416,6 +6405,21 @@ int main() {
                               static_cast<unsigned>(appletGetFocusState()));
     native_home::logMemory("applet-start");
     const Result session = native_home::initialize();
+    if (R_SUCCEEDED(session)) {
+        const auto& recovery = home_update::recoveryAtStartup();
+        if (recovery.status == home_recovery::Status::Restored &&
+            std::string_view(recovery.reason) == "restored-this-start") {
+            consoleInit(nullptr);
+            const auto language = premium::loadPreferences().language;
+            const auto message = localization::owned(
+                "Vorheriges NEBULOX HOME wiederhergestellt. Bitte Konsole geordnet neu starten.", language);
+            std::puts(message.c_str());
+            while (appletMainLoop()) consoleUpdate(nullptr);
+            consoleExit(nullptr);
+            native_home::shutdown();
+            return 0;
+        }
+    }
     const bool rendererHeapReady = native_home::rendererHeapReady();
     boot::native("heap", "rendererHeapReady", rendererHeapReady ? 0 : -1, rendererHeapReady);
     native_home::logLifecycle("startup-prerequisites", "session-rc=0x%08X heap-ready=%u",
@@ -6433,13 +6437,14 @@ int main() {
         return 0;
     }
     native_home::logLifecycle("startup-failed");
+    const auto failureLanguage = R_SUCCEEDED(session) ? premium::loadPreferences().language
+                                                      : localization::Language::English;
     native_home::shutdown();
 
     native_home::logMemory(rendererHeapReady ? "startup-failed" : "renderer-heap-too-small");
     boot::saveReport();
     consoleInit(nullptr);
-    boot::printFailure();
-    if (!rendererHeapReady) std::puts("Fuer den Grafiktest stehen weniger als 192 MiB Heap bereit.");
+    boot::printFailure(failureLanguage, rendererHeapReady);
     PadState pad{};
     padInitializeDefault(&pad);
     while (appletMainLoop()) {

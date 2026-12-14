@@ -1,13 +1,8 @@
 # Lizenzhinweise / License notices
 
-## Deutsch
+Dieses manuelle Sprachupdate enthält ausschließlich die angepasste Native-HOME-Binärdatei auf Basis von uLaunch. Der korrespondierende Quellsatz enthält die Lokalisierungsänderungen, Buildskripte, gepinnten Bibliotheksquellen und die Lizenz- und Urheberrechtshinweise der 1.0.7-Basis. Die bestehenden Teile der 1.0.7-Installation werden weiterverwendet.
 
-Native HOME B wird mit dem korrespondierenden HOME-Quellarchiv bereitgestellt. Dieses enthält den GPLv2-Lizenztext sowie die einschlägigen Lizenz- und Urheberhinweise für SDL2, Mesa, die übrigen Linkbibliotheken und die eingebetteten Schriftressourcen. Die jeweiligen Hinweise in den Quelldateien gelten weiterhin. Die eigene Medienfreigabe von NebuloxLabs ist unter Lizenzen/ASSET_LICENSE.md dokumentiert.
+This manual language update contains the modified uLaunch-based Native HOME executable. The corresponding source includes the localization changes, build scripts, pinned library sources, and the 1.0.7 base license and copyright notices. The update reuses the remaining files from the existing 1.0.7 installation.
 
-Hekate/Nyx, Atmosphère und die separat bezogenen uLaunch-Komponenten werden entsprechend der Installationsanleitung direkt von ihren Projekten bezogen. Sie unterliegen ihren jeweiligen Lizenzen.
-
-## English
-
-Native HOME B is accompanied by its corresponding source archive. It includes the GPLv2 license text and the applicable copyright and license notices for SDL2, Mesa, the remaining linked libraries, and embedded fonts. File-level notices continue to apply. NebuloxLabs documents its media permissions in Lizenzen/ASSET_LICENSE.md.
-
-Obtain Hekate/Nyx, Atmosphère, and the separately sourced uLaunch components directly from their projects as specified in the installation guide. Their respective licenses apply.
+- [1.0.7 baseline release / Basis-Release](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7)
+- [1.0.7 license notices / Lizenzhinweise der Basis](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/LIZENZHINWEISE.md)

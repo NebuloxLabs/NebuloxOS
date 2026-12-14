@@ -1,4 +1,5 @@
 #pragma once
+#include "localization.hpp"
 
 #include <array>
 #include <cstddef>
@@ -39,6 +40,6 @@ void result(const char* phase, const char* function, std::uint32_t code, bool re
 void native(const char* phase, const char* function, int code, bool okay, bool required = true);
 void note(const char* phase, const char* function, Outcome outcome = Outcome::Info);
 void saveReport();
-void printFailure();
+void printFailure(localization::Language language, bool rendererHeapReady);
 
 } // namespace native_home::boot
