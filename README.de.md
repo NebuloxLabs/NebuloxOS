@@ -64,27 +64,28 @@ Bestätigt auf Switch-Hardware sind unter anderem HOME-Wiederherstellung bei feh
 
 ## Hardware-Galerie
 
-<table>
-  <tr>
-    <td width="50%"><a href="docs/screenshots/airplane-mode.jpg"><img src="docs/screenshots/airplane-mode.jpg" alt="Flugzeugmodus im Netzwerkmenü" width="420"></a><br><strong>Flugzeugmodus im Netzwerkmenü</strong><br>Aufnahme aus der 1.0.7-Hardwareabnahme.</td>
-    <td width="50%"><a href="docs/screenshots/system-information.jpg"><img src="docs/screenshots/system-information.jpg" alt="Systeminformationen" width="420"></a><br><strong>Systeminformationen</strong><br>Native HOME 1.0.7 auf Switch-Firmware 23.0.0.</td>
-  </tr>
-</table>
-
-### Historische Hardwareaufnahmen
-
-Aufnahmen früherer Entwicklungsstände für lokale Updates und Datumseinstellungen.
+Hardwareaufnahmen von einer Nintendo Switch mit dem privaten Testbuild **NEBULØX OS 1.0.7.1 – Global Language Fix**. Persönliche Informationen wurden geschwärzt.
 
 <table>
   <tr>
-    <td width="50%"><a href="docs/screenshots/historical-signature-check.jpg"><img src="docs/screenshots/historical-signature-check.jpg" alt="Signatur- und SHA-256-Prüfung" width="420"></a><br><strong>Signatur- und SHA-256-Prüfung</strong><br>Archivaufnahme von 1.0.5 vor dem lokalen Testupdate.</td>
-    <td width="50%"><a href="docs/screenshots/historical-update-restart.jpg"><img src="docs/screenshots/historical-update-restart.jpg" alt="Start nach lokalem Testupdate" width="420"></a><br><strong>Start nach lokalem Testupdate</strong><br>Archivaufnahme von 1.0.6-TEST.</td>
+    <td width="50%"><a href="docs/screenshots/de/01-design-und-darstellung.png"><img src="docs/screenshots/de/01-design-und-darstellung.png" alt="Design und Darstellung" width="420"></a><br><strong>Design und Darstellung</strong><br>Theme Center, sechs Charakter-Designs und Anzeigeoptionen.</td>
+    <td width="50%"><a href="docs/screenshots/de/04-sprache.png"><img src="docs/screenshots/de/04-sprache.png" alt="Sprachauswahl" width="420"></a><br><strong>Sprachauswahl</strong><br>Deutsch, Englisch, Spanisch, Polnisch und Russisch für die Oberfläche.</td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/de/03-netzwerk.png"><img src="docs/screenshots/de/03-netzwerk.png" alt="Netzwerk" width="420"></a><br><strong>Netzwerk</strong><br>WLAN-Einstellungen, Flugzeugmodus über die Nintendo-Schnelleinstellungen und Zugang zu Network Shield.</td>
+    <td width="50%"><a href="docs/screenshots/de/07-benutzer.png"><img src="docs/screenshots/de/07-benutzer.png" alt="Benutzer" width="420"></a><br><strong>Benutzer</strong><br>Lokale Benutzer anlegen und bearbeiten. Namen und Profilbilder sind geschwärzt.</td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/de/05-datenverwaltung.png"><img src="docs/screenshots/de/05-datenverwaltung.png" alt="Datenverwaltung" width="420"></a><br><strong>Datenverwaltung</strong><br>Speicherdaten sichern, wiederherstellen und übertragen. Der Transferverlauf ist separat aufrufbar.</td>
+    <td width="50%"><a href="docs/screenshots/de/09-updates.png"><img src="docs/screenshots/de/09-updates.png" alt="Updates" width="420"></a><br><strong>Updates</strong><br>Versionsabfrage und lokale Update-Prüfung. Die Online-Installation ist gesperrt.</td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/de/15-controller-center.png"><img src="docs/screenshots/de/15-controller-center.png" alt="Controller Center" width="420"></a><br><strong>Controller Center</strong><br>MissionControl-Status und Controller-Verwaltung.</td>
+    <td width="50%"><a href="docs/screenshots/de/10-systeminformationen.png"><img src="docs/screenshots/de/10-systeminformationen.png" alt="Systeminformationen" width="420"></a><br><strong>Systeminformationen</strong><br>Native HOME, Firmware und installierte Ressourcen auf der Testkonsole.</td>
   </tr>
 </table>
 
-[![Datum, Uhrzeit und Zeitzone](docs/screenshots/historical-date-and-time.jpg)](docs/screenshots/historical-date-and-time.jpg)
-
-**Datum, Uhrzeit und Zeitzone.** Archivaufnahme aus der 1.0.7-Entwicklung.
+[Alle 21 deutschen Hardwareaufnahmen ansehen](docs/screenshots/de/README.md)
 
 ## Sechs Charakter-Designs
 
