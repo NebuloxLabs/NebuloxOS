@@ -1,14 +1,26 @@
-[![NEBULØX OS 1.0.7 – Genesis Edition](docs/screenshots/genesis-banner-v1.0.7.svg)](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7)
+[![NEBULØX OS 1.0.8 – Genesis Edition](docs/screenshots/genesis-banner-v1.0.8.svg)](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.8)
 
-# NEBULØX OS 1.0.7 – Genesis Edition
+# NEBULØX OS 1.0.8 – Genesis Edition
 
-[English](README.md)
+[English](README.md) · [![Release v1.0.8](https://img.shields.io/badge/Release-v1.0.8-2183bb)](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.8)
 
 NEBULØX OS ist ein kostenloses, unabhängiges Homebrew-Projekt für Nintendo Switch. Genesis Edition verbindet eine native HOME-Oberfläche mit 3D Coverflow, Glass Grid, sechs Charakter-Designs und einem eigenen Bootscreen mit Soundtrack.
 
-**[Offizieller Release v1.0.7](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7)** · [Installationsanleitung](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/INSTALLATION.de.md) · [SHA-256](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/SHA256SUMS.txt)
+**[Offizieller Release v1.0.8](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.8)** · [Installationsanleitung](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/INSTALLATION.de.md) · [SHA-256](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/SHA256SUMS.txt)
 
-## Funktionen in 1.0.7
+[Manuelles Overlay](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/NEBULOX-OS-1.0.8-GENESIS-OVERLAY.zip)
+
+**Installation:** Manuelles Overlay und Prüfsummen vom Release herunterladen. **Die öffentliche NEBULØX-Online-Installation bleibt gesperrt.**
+
+## Neu in 1.0.8
+
+- Drei- und vierteilige Versionsnummern mit numerischem Vergleich, Verarbeitung stabiler Tags und Downgrade-Schutz.
+- Das System Update Center bündelt NEBULØX, Atmosphère, Hekate/Nyx, Overclocking und MissionControl. Freigegebene Komponentenupdates prüfen Kompatibilität und Dateihashes und sichern die betroffenen Dateien vor dem Austausch. Der Atmosphère-Offline-Helfer bearbeitet die Dateien außerhalb des laufenden Systems.
+- Komponentenabfragen warten auf Netzwerkbereitschaft und wiederholen vorübergehend fehlgeschlagene Anfragen.
+- HOME stellt bei der Rückkehr aus einem suspendierten Spiel das gewählte Theme wieder her. Beim Öffnen der Spieldetails und beim ersten Abwärtsschritt vom gewählten Cover auf HOME ist **Starten** fokussiert.
+- Die Kaltstart-Fokusprüfung fragt Horizon ab, wenn der gespeicherte Hintergrundstatus veraltet sein kann. Die Hekate-/Nyx-Vorprüfung meldet eine package3-Abweichung und erhält die Integritätssperre.
+
+## Funktionen
 
 ### Native HOME
 
@@ -20,7 +32,11 @@ Sechs Charakter-Designs mit eigenen Motiven. Dazu kommen Blue, Eclipse, Aurora, 
 
 ### Recovery und Updates
 
-Signierte lokale HOME-Pakete mit ECDSA P-256, SHA-256, Versions- und Kompatibilitätsprüfung. Die Installation sichert das bisherige HOME und schreibt ein Transaktionsjournal. Vor HOME ausgeführte Recovery kann bei fehlender oder beschädigter HOME-Datei, unterbrochenem Austausch oder fehlender Bootbestätigung ein geprüftes Backup wiederherstellen. NebuloxBridge ist der Windows-Helfer für die getestete lokale Migration; NebuloxRecovery der Offline-Notfallhelfer. Diese Werkzeuge gehören zum privaten Abnahmeablauf. Die GitHub-Versionsabfrage ist lesend. Online-Installation ist gesperrt.
+Signierte lokale HOME-Pakete mit ECDSA P-256, SHA-256, Versions- und Kompatibilitätsprüfung. Die Installation sichert das bisherige HOME und schreibt ein Transaktionsjournal. Vor HOME ausgeführte Recovery kann bei fehlender oder beschädigter HOME-Datei, unterbrochenem Austausch oder fehlender Bootbestätigung ein geprüftes Backup wiederherstellen. NebuloxBridge ist der Windows-Helfer für die getestete lokale Migration; NebuloxRecovery der Offline-Notfallhelfer. Diese Werkzeuge wurden im separaten Abnahmeablauf verwendet. Der öffentliche Release liefert das manuelle Overlay. Die GitHub-Versionsabfrage ist lesend. Online-Installation ist gesperrt.
+
+### System Update Center
+
+Installierte und verfügbare Komponentenversionen, Versionshinweise und freigegebene Updatepfade prüfen. Hekate/Nyx verwendet einen eigenen Pfad getrennt von Atmosphère. Die Installation ist auf verifizierte Konfigurationen beschränkt. Eine erkannte Version allein belegt nicht, dass die zugehörigen Startdateien auf der SD liegen.
 
 ### Network Shield 2.0
 
@@ -36,7 +52,7 @@ Spielstände sichern, wiederherstellen, gezielt löschen und lokal zwischen zwei
 
 ### Dateimanager und Galerie
 
-SD-Verzeichnisse durchsuchen, Dateinamen und Größen prüfen sowie unterstützte Medien anzeigen. Der USB-Dateizugriff nutzt das separat bereitgestellte Haze, sofern verfügbar. Allgemeines Kopieren, Löschen und Installieren im internen Dateibrowser ist in 1.0.7 nicht verfügbar.
+SD-Verzeichnisse durchsuchen, Dateinamen und Größen prüfen sowie unterstützte Medien anzeigen. Der USB-Dateizugriff nutzt das separat bereitgestellte Haze, sofern verfügbar. Allgemeines Kopieren, Löschen und Installieren im internen Dateibrowser ist nicht verfügbar.
 
 ### Cheat System Utility
 
@@ -52,7 +68,7 @@ Overclocking verwalten und aktualisieren, Leistungsprofile konfigurieren, Temper
 
 ### Benutzer und Kindersicherung
 
-Lokale Benutzer erstellen sowie Spitznamen und Profilbilder über native Dialoge bearbeiten. PIN-geschützte Kindersicherung für ausgewählte Systembereiche und Funktionen, einschließlich optionaler Beschränkung der Spielstandlöschung. Benutzerlöschung ist für 1.0.8 geplant.
+Lokale Benutzer erstellen sowie Spitznamen und Profilbilder über native Dialoge bearbeiten. PIN-geschützte Kindersicherung für ausgewählte Systembereiche und Funktionen, einschließlich optionaler Beschränkung der Spielstandlöschung. Sichere Benutzerlöschung bleibt ein Folgevorhaben.
 
 ### Weitere Systemwerkzeuge
 
@@ -60,11 +76,11 @@ System- und Speicherübersicht, Diagnosebericht und Rettungsmodus. NEBULØX-Eins
 
 ## Hardwareabnahme
 
-Bestätigt auf Switch-Hardware sind unter anderem HOME-Wiederherstellung bei fehlender oder beschädigter Datei, unterbrochenem Dateiaustausch und fehlender Startbestätigung, die sichere Ablehnung beschädigter Backups und unlesbarer Journale sowie der signierte lokale Übergang mit dauerhaftem Abschluss. WLAN-Gruppierung und die Persistenz von Datum und Flugzeugmodus nach Neustart wurden ebenfalls bestätigt. Freigabedateien, korrespondierende Quellen und Lizenznachweise wurden per SHA-256 geprüft. Hardware, Host- und Buildtests werden getrennt dokumentiert.
+Für 1.0.8 wurden signierte Versionsübergänge, Startbestätigung und Rücksicherung auf Testaufbauten, der freigegebene Komponentenstand, unterstützte Komponentenupdates und die HOME-Rückkehrkorrektur geprüft. Der private HTTPS-Test bestätigte Download, Installation und dauerhafte Startbestätigung. Die öffentliche NEBULØX-Online-Installation bleibt gesperrt. Release-Dateien und korrespondierende Quellen wurden per SHA-256 verifiziert.
 
 ## Hardware-Galerie
 
-Hardwareaufnahmen von einer Nintendo Switch mit dem privaten Testbuild **NEBULØX OS 1.0.7.1 – Global Language Fix**. Persönliche Informationen wurden geschwärzt.
+Archivierte Switch-Hardwareaufnahmen des 1.0.7.1-Testbuilds „Global Language Fix“. Die Aufnahmen zeigen die frühere Oberfläche. Persönliche Informationen wurden geschwärzt.
 
 <table>
   <tr>
@@ -106,17 +122,15 @@ Originalgrafiken aus der Genesis Edition. Ein Klick öffnet das jeweilige Motiv 
 
 ## Installation und Kompatibilität
 
-Das [manuelle Installationspaket](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/NEBULOX-OS-1.0.7-GENESIS-OVERLAY.zip) ist für eine vorbereitete emuMMC mit Hekate und Atmosphère vorgesehen. Die [deutsche Installationsanleitung](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/INSTALLATION.de.md) beschreibt die Voraussetzungen und die separat bezogenen Komponenten. Das [korrespondierende Quellarchiv](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/NEBULOX-OS-1.0.7-GENESIS-QUELLEN.zip) und die [Lizenzhinweise](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/LIZENZHINWEISE.md) liegen beim Release.
+Das [manuelle Installationspaket](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/NEBULOX-OS-1.0.8-GENESIS-OVERLAY.zip) setzt eine vorhandene funktionsfähige emuMMC voraus. Die [deutsche Installationsanleitung](docs/INSTALLATION.de.md) erklärt Erstinstallation und Aktualisierung. Firmware **23.0.0**, Atmosphère **1.12.3**, Hekate **6.5.6**, Nyx **1.9.5** und uLaunch **1.2.6** bilden den dokumentierten Referenzstand. Details stehen unter [Kompatibilität](COMPATIBILITY.de.md) und [Fehlerbehebung](FAQ.de.md).
 
-Für den vollständigen Funktionsumfang von Network Shield 2.0 mit asynchroner c-ares-DNS-Prüfung ist Nintendo Switch Systemsoftware **23.0.0 oder neuer** erforderlich. Legacy-DNS ist auch auf älterer Firmware nutzbar. Auf Firmware 23.0.0 blockierten beide Prüfverfahren jeweils 35/35 der getesteten Nintendo-Domains. Das Ergebnis gilt für den getesteten Stand. Prüfe bei Netzwerk- oder Downloadproblemen Firmware, Datum, Uhrzeit und Zeitzone in Hekate und den Systemeinstellungen.
+[Korrespondierende Quellen zu 1.0.8](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/NEBULOX-OS-1.0.8-GENESIS-SOURCE.zip) · [Lizenzhinweise](docs/LIZENZHINWEISE.md) · [Medien und Credits](docs/screenshots/MEDIA.md)
 
-Die GitHub-Versionsabfrage ist lesend. **Die Online-Installation bleibt bis zur separaten Abnahme gesperrt.** Hinweise zum sporadischen Bootlogo-Hänger stehen in den [Release Notes](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7).
+Der ältere Quellstand im Repository ist in [SOURCE-SNAPSHOT.md](SOURCE-SNAPSHOT.md) dokumentiert. Die exakten Quellen des veröffentlichten 1.0.8-Builds liegen im korrespondierenden Quellarchiv.
 
-[Medien und Credits](docs/screenshots/MEDIA.md)
+## Release-Verlauf und Roadmap
 
-## Roadmap für 1.0.8
-
-[Geplante Arbeiten](docs/ROADMAP-1.0.8.de.md).
+[Changelog](CHANGELOG.de.md) · [Abgeschlossene Roadmap 1.0.8](docs/ROADMAP-1.0.8.de.md) · [Offene Vorhaben](docs/ROADMAP.de.md)
 
 ## Projekt und Credits
 

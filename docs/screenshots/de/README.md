@@ -2,7 +2,7 @@
 
 [Zur Projekt-README](../../../README.de.md)
 
-Hardwareaufnahmen von einer Nintendo Switch mit dem privaten Testbuild **NEBULØX OS 1.0.7.1 – Global Language Fix**. Persönliche Informationen wurden geschwärzt.
+Archivierte Hardwareaufnahmen von einer Nintendo Switch mit dem privaten Testbuild **NEBULØX OS 1.0.7.1 – Global Language Fix**. Persönliche Informationen wurden geschwärzt. Die Aufnahmen zeigen die damalige Oberfläche.
 
 ## Oberfläche und Einstellungen
 

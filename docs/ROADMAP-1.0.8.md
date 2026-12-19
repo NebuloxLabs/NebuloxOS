@@ -1,11 +1,12 @@
-# NEBULØX OS 1.0.8 · Public roadmap
+# NEBULØX OS 1.0.8 · Completed release roadmap
 
-**Status: planned.** The stable 1.0.7 release is maintained separately.
+**Released on 19 December 2026.**
 
-- **System Update Center.** A single interface for NEBULØX, Atmosphère, Hekate/Nyx, overclocking and MissionControl. The Atmosphère Update Manager is planned for 1.0.8. Hekate and Nyx will have a separate update path.
-- **Secure NEBULØX online updates.** Validate signed packages and existing HOME recovery through a private test channel. Public online installation stays disabled until hardware acceptance.
-- **Recovery guidance.** Automatically open the boot confirmation dialogue and require explicit acknowledgement. Keep the success message visible, warn before restarting an unconfirmed update, and identify the restored version after rollback.
-- **Safe user deletion.** PIN, explicit confirmation, last-user protection and optional backup with a verified restore path.
-- **Boot stability.** Investigate occasional boot-logo hangs, especially when returning to HOME, leaving homebrew or restarting.
+- Three- and four-part version management, signed test transitions and downgrade protection.
+- Verified upstream setup and System Update Center for NEBULØX, Atmosphère, Hekate/Nyx, overclocking and MissionControl.
+- Qualified component updates with integrity checks and backup. Separate offline helper for Atmosphère.
+- More resilient checks and fixes for cold-start focus, theme restoration and the initial action in game details.
+- Private HTTPS testing covered installation and persistent boot confirmation. Public online installation remains disabled.
 
-[Back to the project overview](../README.md)
+Remaining tasks are listed under [Future work](ROADMAP.md).
+[Deutsch](ROADMAP-1.0.8.de.md) · [Release v1.0.8](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.8)

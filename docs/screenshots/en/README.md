@@ -2,7 +2,7 @@
 
 [Back to the project README](../../../README.md)
 
-Captured on Nintendo Switch hardware running the private 1.0.7.1 Global Language Fix test build. Personal information has been redacted.
+Archived Nintendo Switch hardware screenshots from the private 1.0.7.1 Global Language Fix test build. Personal information has been redacted. These images show the interface of that build.
 
 ## HOME and personalisation
 

@@ -1,25 +1,32 @@
-# NEBULØX OS 1.0.6 · Genesis Edition · Install overlay B
+# NEBULØX OS 1.0.8 · Manual installation
 
-### Important firmware compatibility notice
+Download [NEBULOX-OS-1.0.8-GENESIS-OVERLAY.zip](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/NEBULOX-OS-1.0.8-GENESIS-OVERLAY.zip) and [SHA256SUMS.txt](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/SHA256SUMS.txt). Verify the ZIP's SHA-256 before extracting it. German and English use the same package. Change the language under **Settings → Language**.
 
-Full NEBULØX Network Shield 2.0 functionality requires Nintendo Switch system firmware 23.0.0 or later. Older firmware lacks asynchronous c-ares DNS verification. In a hardware test on firmware 19.0.0, HOME booted, Legacy DNS blocked 35/35, and c-ares correctly reported “Not supported.” On firmware 23.0.0, both DNS verification methods each blocked 35/35 of the tested Nintendo domains on real hardware. We recommend firmware 23.0.0 or later. Future firmware versions are subject to separate compatibility verification.
+## Requirements
 
-### Important: Date, Time & Network Protection
+A working emuMMC with Atmosphère, Hekate/Nyx, and uLaunch 1.2.6. The tested setup uses emuMMC firmware 23.0.0, Atmosphère 1.12.3, and Hekate 6.5.6 with Nyx 1.9.5. See [UPSTREAM-BEZUG.tsv](UPSTREAM-BEZUG.tsv) for official downloads and SHA-256 hashes. Before installing NEBULØX for the first time on such an emuMMC, set up the remaining uLaunch files from the official upstream release. When upgrading, complete any pending HOME update transaction first.
 
-Check the date and time in both Hekate and Nintendo Switch System Settings. Set the correct time zone in System Settings as well. Incorrect settings can affect HTTPS connections and certificate validation, MissionControl and overclocking downloads, DNS protection checks, Network Shield status messages, and update checks.
+## Copy the files and boot
 
-On real hardware, the reported network features worked again after updating the console from firmware 21.2.0 to 23.0.0 and correcting a system date set to 2019. The exact internal cause of the Network Shield status message remains unconfirmed. For network or download issues, check the firmware version, date, time, and time zone first.
+1. Fully shut down the Switch and back up your microSD, including existing HOME, recovery, and configuration files.
+2. Extract the ZIP and copy its **contents** to the microSD root. Merge the listed folders with the existing ones and replace only files supplied by the overlay. See [OVERLAY-CONTENTS.sha256](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/OVERLAY-CONTENTS.sha256) for the individual files.
+3. Boot your usual emuMMC profile. Check that the HOME version under **Settings → System information** is 1.0.8.
 
-Use the 11-file overlay and its corresponding HOME sources from the same release candidate. Verify the ZIP and its 11 entries against the SHA-256 manifests.
+```text
+microSD/
+├── atmosphere/contents/0100000000001000/exefs.nsp
+├── bootloader/
+│   ├── nebulox-bootlogo.bmp
+│   └── payloads/NEBULOX-AP03.bin
+├── NEBULOX/                 (included music and theme assets)
+└── ulaunch/bin/uMenu/
+    ├── main
+    ├── main.npdm
+    └── romfs.bin
+```
 
-## CLEAN on a working test card
+Keep your working emuMMC, boot profiles, DNS Shield rules, and settings. The separate configuration examples are optional. Keep existing configuration files when upgrading. The manual overlay does not create an update transaction. Public NEBULØX online installation remains disabled.
 
-1. Back up the current card and emuMMC. Use a separate working test card and emuMMC for the clean installation.
-2. Obtain Hekate 6.5.5 / Nyx 1.9.5, Atmosphère 1.12.2 with hbloader 2.4.5, hbmenu 3.6.1 and Haze, and uLaunch 1.2.6 directly from upstream. See [UPSTREAM-BEZUG.tsv](UPSTREAM-BEZUG.tsv) for archives, hashes and paths. The Atmosphère bundle already supplies the required hbmenu.
-3. Install the specified upstream files. Use the original Hekate payload for `payload.bin` and `atmosphere/reboot_payload.bin`. Leave `bootloader/update.bin` from the official Hekate ZIP in place.
-4. Back up any existing boot profiles and emuMMC hosts configuration. Copy the 11 overlay files to the root of the card. Use `main`, `main.npdm` and `romfs.bin` from this overlay together.
-5. Boot the test emuMMC and verify that HOME has SHA-256 `bfcbeb02092bd6f08581abc42740d05c3e5d6d62a2209bda04aea042721fa17a`.
+The GitHub version check reports available versions. Use the manual package for a public upgrade. Keep existing SD contents, users, save data and emuMMC.
 
-## UPGRADE and recovery
-
-Work from a backup of the intended baseline. Check profiles, avatars, settings and saves before and after the upgrade. On a matching upstream setup, apply the overlay as in step 4. To recover, fully power off and restore the backed-up card state. The optional USB companion from the full bundle is outside this overlay.
+[Other language](INSTALLATION.de.md) · [Release v1.0.8](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.8)

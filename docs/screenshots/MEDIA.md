@@ -1,9 +1,7 @@
 # Medien und Credits / Media and credits
 
-Die Galerie nutzt Hardwareaufnahmen aus der 1.0.7-Abnahme und zwei von NebuloxLabs für die GitHub-Präsentation freigegebene historische Update-Aufnahmen. Die aktuellen Aufnahmen zeigen das Netzwerkmenü bei ausgeschaltetem WLAN sowie die Systeminformationen. Die JPEG-Kopien enthalten keine Kamera-Metadaten. Die sechs Motive stammen aus der freigegebenen Genesis-Edition-Grafiksammlung. Das Release-Banner verwendet die vorhandene NebuloxLabs-Vorlage mit aktualisierter Versionsnummer.
+Die deutschen und englischen Galerien zeigen geschwärzte Hardwareaufnahmen aus dem 1.0.7.1-Testbuild. Die älteren Einzelaufnahmen dokumentieren die 1.0.7-Abnahme und den damaligen Update-Ablauf. Das Banner 1.0.8 ist eine neue Fassung der NebuloxLabs-Genesis-Vorlage. Die sechs Charakter-Motive stammen aus der freigegebenen Genesis-Edition-Grafiksammlung.
 
-The gallery uses captures from 1.0.7 hardware testing and two historical update captures cleared by NebuloxLabs for the GitHub presentation. The current images show Network settings with Wi-Fi off and System Information. The JPEG copies contain no camera metadata. All six designs are cleared Genesis Edition artwork. The release banner uses the existing NebuloxLabs template with the updated version number.
+The German and English galleries show redacted 1.0.7.1 hardware test captures. The older standalone captures document 1.0.7 hardware testing and the update flow at the time. The 1.0.8 banner uses the NebuloxLabs Genesis template. The six character designs are from the approved Genesis Edition artwork.
 
-[Medienfreigabe / Media permissions](https://github.com/NebuloxLabs/NebuloxOS/blob/v1.0.7/Lizenzen/ASSET_LICENSE.md)
-
-Die zusätzliche Archivaufnahme zeigt Datum und Uhrzeit aus der 1.0.7-Entwicklung. / The additional archival capture shows the date and time settings during 1.0.7 development.
+[NebuloxLabs-Medienfreigabe / Media permissions](https://github.com/NebuloxLabs/NebuloxOS/blob/v1.0.7/Lizenzen/ASSET_LICENSE.md) · [Lizenz- und Upstream-Hinweise / License and upstream notices](../LIZENZHINWEISE.md) · [Deutsch](de/README.md) · [English](en/README.md)

@@ -1,14 +1,26 @@
-[![NEBULØX OS 1.0.7 – Genesis Edition](docs/screenshots/genesis-banner-v1.0.7.svg)](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7)
+[![NEBULØX OS 1.0.8 – Genesis Edition](docs/screenshots/genesis-banner-v1.0.8.svg)](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.8)
 
-# NEBULØX OS 1.0.7 – Genesis Edition
+# NEBULØX OS 1.0.8 – Genesis Edition
 
-[Deutsch](README.de.md)
+[Deutsch](README.de.md) · [![Release v1.0.8](https://img.shields.io/badge/Release-v1.0.8-2183bb)](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.8)
 
 NEBULØX OS is a free, independent Nintendo Switch homebrew project. Genesis Edition combines a native HOME interface with 3D Coverflow, Glass Grid, six character themes, and a custom boot screen and soundtrack.
 
-**[Official v1.0.7 release](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7)** · [Installation guide](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/INSTALLATION.en.md) · [SHA-256 checksums](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/SHA256SUMS.txt)
+**[Official v1.0.8 release](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.8)** · [Installation guide](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/INSTALLATION.en.md) · [SHA-256 checksums](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/SHA256SUMS.txt)
 
-## Features in 1.0.7
+[Manual overlay](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/NEBULOX-OS-1.0.8-GENESIS-OVERLAY.zip)
+
+**Installation:** Download the manual overlay and checksums from the release. **Public NEBULØX online installation stays disabled.**
+
+## What's new in 1.0.8
+
+- Three- and four-part version numbers have numeric ordering, stable tag handling and downgrade protection.
+- System Update Center brings together NEBULØX, Atmosphère, Hekate/Nyx, overclocking and MissionControl. Qualified component updates check compatibility and file hashes, then back up affected files before replacement. The Atmosphère offline helper handles files outside the running system.
+- Release checks for components wait for network readiness and retry transient failures.
+- HOME restores the saved theme on return from a suspended game. Newly opened game details and the first downward step from the selected HOME cover lead to **Start**.
+- The cold-start focus check reads Horizon when the cached background state may be stale. Hekate/Nyx preflight reports a package3 mismatch and keeps the integrity block in place.
+
+## Features
 
 ### Native HOME
 
@@ -20,7 +32,11 @@ Six character designs with distinct artwork, plus Blue, Eclipse, Aurora, Crimson
 
 ### Recovery and updates
 
-Signed local HOME packages use ECDSA P-256, SHA-256, version checks and compatibility checks. Installation backs up the previous HOME and records a transaction journal. Pre-HOME recovery can restore a verified backup when HOME is missing or damaged, replacement is interrupted, or boot is left unconfirmed. NebuloxBridge is the Windows helper for the tested local migration; NebuloxRecovery is the offline recovery tool. These tools were used in the private acceptance workflow. The GitHub version check is read-only. Online installation is disabled.
+Signed local HOME packages use ECDSA P-256, SHA-256, version checks and compatibility checks. Installation backs up the previous HOME and records a transaction journal. Pre-HOME recovery can restore a verified backup when HOME is missing or damaged, replacement is interrupted, or boot is left unconfirmed. NebuloxBridge is the Windows helper for the tested local migration; NebuloxRecovery is the offline recovery tool. These tools were used in separate acceptance tests. The public release provides the manual overlay. The GitHub version check is read-only. Online installation is disabled.
+
+### System Update Center
+
+Check installed and available component versions, release notes and qualified update paths. Hekate/Nyx uses a separate path from Atmosphère. Installation is limited to verified configurations. A detected version alone does not establish that the matching boot files are on the SD card.
 
 ### Network Shield 2.0
 
@@ -36,7 +52,7 @@ Back up, restore, selectively delete and transfer saves locally between two Swit
 
 ### File browser and gallery
 
-Browse SD directories, inspect filenames and sizes, and open supported media. USB file access uses separately supplied Haze when available. General copying, deletion and installation in the built-in file browser are unavailable in 1.0.7.
+Browse SD directories, inspect filenames and sizes, and open supported media. USB file access uses separately supplied Haze when available. General copying, deletion and installation in the built-in file browser are unavailable.
 
 ### Cheat System Utility
 
@@ -52,7 +68,7 @@ Manage and update overclocking, configure performance profiles, view temperature
 
 ### Users and parental controls
 
-Create local users and edit nicknames and avatars through native dialogs. PIN-based parental controls protect selected areas and features, including optional restrictions on save deletion. User deletion is planned for 1.0.8.
+Create local users and edit nicknames and avatars through native dialogs. PIN-based parental controls protect selected areas and features, including optional restrictions on save deletion. Safe user deletion remains future work.
 
 ### Additional system tools
 
@@ -60,11 +76,11 @@ System and storage overview, diagnostic report and rescue mode. Back up and rest
 
 ## Hardware verification
 
-Switch hardware tests confirmed recovery with missing or damaged HOME files, interrupted replacement and missing boot confirmation, rejection of damaged backups and unreadable journals, and the signed local transition with durable confirmation. Wi-Fi grouping and persistence of the date and airplane mode after restart were also confirmed. Release files, corresponding source and licence material were checked with SHA-256. Hardware, host and build results are recorded separately.
+The 1.0.8 acceptance covered signed version transitions, boot confirmation and rollback on test setups, the qualified upstream stack, supported component updates and the HOME resume correction. The isolated private HTTPS test confirmed download, installation and persistent boot confirmation. Public NEBULØX online installation is still disabled. Release files and corresponding source were verified by SHA-256.
 
 ## Hardware gallery
 
-Captured on Nintendo Switch hardware running the private 1.0.7.1 Global Language Fix test build. Personal information has been redacted.
+Archived Nintendo Switch captures from the 1.0.7.1 Global Language Fix test build. They show the earlier interface, and personal information has been redacted.
 
 <table>
   <tr>
@@ -106,17 +122,15 @@ Original Genesis Edition artwork. Select any image to open it at full size.
 
 ## Installation and compatibility
 
-The [manual installation overlay](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/NEBULOX-OS-1.0.7-GENESIS-OVERLAY.zip) is intended for a prepared emuMMC using Hekate and Atmosphère. The [English installation guide](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/INSTALLATION.en.md) covers prerequisites and separately sourced components. The [corresponding source archive](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/NEBULOX-OS-1.0.7-GENESIS-QUELLEN.zip) and [license notices](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.7/LIZENZHINWEISE.md) are included with the release.
+Use the [manual installation overlay](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/NEBULOX-OS-1.0.8-GENESIS-OVERLAY.zip) on an existing, working emuMMC. The [English installation guide](docs/INSTALLATION.en.md) explains first installation and upgrades. Firmware **23.0.0**, Atmosphère **1.12.3**, Hekate **6.5.6**, Nyx **1.9.5** and uLaunch **1.2.6** form the documented reference setup. See [Compatibility](COMPATIBILITY.md) and [Troubleshooting](FAQ.md) for scope and known issues.
 
-Full Network Shield 2.0 functionality, including asynchronous c-ares DNS verification, requires Nintendo Switch firmware **23.0.0 or later**. Legacy DNS remains available on older firmware. On firmware 23.0.0, both methods blocked all 35 Nintendo domains tested on hardware. That result applies to the tested setup. If networking or downloads fail, check your firmware, date, time and time zone in Hekate and the system settings.
+[Corresponding 1.0.8 source](https://github.com/NebuloxLabs/NebuloxOS/releases/download/v1.0.8/NEBULOX-OS-1.0.8-GENESIS-SOURCE.zip) · [License notices](docs/LIZENZHINWEISE.md) · [Media and credits](docs/screenshots/MEDIA.md)
 
-The GitHub version check is read-only. **Online installation remains disabled pending separate acceptance.** See the [release notes](https://github.com/NebuloxLabs/NebuloxOS/releases/tag/v1.0.7) for the occasional boot-logo hang.
+The older source snapshot in this repository is documented in [SOURCE-SNAPSHOT.md](SOURCE-SNAPSHOT.md). For the exact source of the released 1.0.8 build, use the corresponding source archive above.
 
-[Media and credits](docs/screenshots/MEDIA.md)
+## Release history and roadmap
 
-## Roadmap for 1.0.8
-
-[Planned work](docs/ROADMAP-1.0.8.md).
+[Changelog](CHANGELOG.md) · [Completed 1.0.8 roadmap](docs/ROADMAP-1.0.8.md) · [Future work](docs/ROADMAP.md)
 
 ## Project and credits
 
